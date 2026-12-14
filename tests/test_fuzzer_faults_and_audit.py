@@ -5,6 +5,7 @@ fault-injection coverage, Audit Surface spec-gaming detection, and Lean proof ga
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from zsc.audit import generate_audit_report
 from zsc.cli import main as cli_main
 from zsc.fuzzer import fuzz_program, run_single_bit_fault_campaign
@@ -85,17 +86,32 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertEqual(rc_locked, 2)
             self.assertFalse(out_c.exists())
 
-            # 2. With a tampered proof file containing `sorry`, C compilation gate still refuses!
+            # 2. With a tampered proof file containing `sorry`, Lean 4 kernel gate rejects (`sorryAx`)!
             bad_proofs = tmp / "TamperedProofs.lean"
-            bad_text = clean_proofs.read_text(encoding="utf-8").replace(
-                "first | bv_decide | simp_all", "sorry", 1
-            )
+            clean_src = clean_proofs.read_text(encoding="utf-8")
+            self.assertIn("zs_discharge", clean_src)
+            bad_text = clean_src.replace("zs_discharge", "sorry", 1)
             bad_proofs.write_text(bad_text, encoding="utf-8")
             rc_sorry = cli_main(["emit-c", str(zs_path), "--proofs", str(bad_proofs), "-o", str(out_c)])
             self.assertEqual(rc_sorry, 2)
             self.assertFalse(out_c.exists())
 
-            # 3. With clean companion `PageAlignProofs.lean`, C compilation gate unlocks!
+            # 3. With a broken tactic proof (zero `sorry`/`axiom` tokens, so a fake regex gate would pass,
+            #    but the real Lean 4 kernel rejects the invalid proof!), C compilation gate MUST refuse!
+            broken_proofs = tmp / "BrokenTacticProofs.lean"
+            broken_text = clean_src.replace("zs_discharge", "rfl", 1)
+            broken_proofs.write_text(broken_text, encoding="utf-8")
+            rc_broken = cli_main(["emit-c", str(zs_path), "--proofs", str(broken_proofs), "-o", str(out_c)])
+            self.assertEqual(rc_broken, 2)
+            self.assertFalse(out_c.exists())
+
+            # 4. If Lean 4 toolchain is unavailable, gate MUST fail closed (never pass via regex)!
+            with patch("zsc.audit.find_lean_toolchain", return_value=None):
+                rc_no_lean = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_proofs), "-o", str(out_c)])
+                self.assertEqual(rc_no_lean, 2)
+                self.assertFalse(out_c.exists())
+
+            # 5. With clean companion `PageAlignProofs.lean`, real Lean 4 kernel + `#print axioms` unlocks C!
             rc_ok = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_proofs), "-o", str(out_c)])
             self.assertEqual(rc_ok, 0)
             self.assertTrue(out_c.exists())

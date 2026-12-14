@@ -63,3 +63,28 @@ Because `compute_cap_tag` and `ValidCapEncoding` lower directly to Lean 4 `BitVe
    - Immediately surfaces concrete bit-flip counterexamples if an integrity hash has a blind spot (e.g., if shifting `perms << 60` truncated high bits!).
 2. **Lean 4 Universal Bit-Vector Proof:**
    - Once `zsc fault-sim` shows 100% detection across random/exhaustive single-bit probes, `bv_decide` in Lean 4 seals the proof universally across all $2^{192}$ `(base, size, perms)` states!
+
+---
+
+## 4. Pattern B: Branchless Single-Word SECDED Hamming(64, 57) Self-Healing Capabilities
+
+Implemented and verified in [secded_ecc.zs](../examples/secded_ecc.zs) and [SecdedTheorems.lean](../lean/Zensin/SecdedTheorems.lean):
+
+- Packs a **57-bit capability payload** (e.g., 44-bit physical page number + 13-bit rights/ASID), **6 Hamming parity bits** (at power-of-two indices $1, 2, 4, 8, 16, 32$), and **1 overall even-parity bit** (at index $0$) into a **single 64-bit machine word**.
+- Computes syndrome `syn` ($0 \dots 63$) and overall parity `ov_p` ($0 \text{ or } 1$) using **branchless, constant-time** 64-bit XOR-shift masks (`0xAAAA...`, `0xCCCC...`, `0xF0F0...`, `0xFF00...`, `0xFFFF0000...`, `0xFFFFFFFF00000000`).
+- **Single-Error Self-Healing + In-Place Memory Scrubbing (`ov_p == 1`):**
+  One branchless expression `cw ^ (1 << syn)` corrects **all 64 bit positions** (`0..63`, including bit `0` where `syn == 0`!) and scrubs `ecc_vault[slot]` in place so consecutive cosmic-ray hits do not accumulate into unrecoverable multi-bit faults.
+- **100% Double-Error Trapping (`ov_p == 0 && syn != 0`):**
+  Every double-bit flip $(i \neq j \in \{0..63\})$ yields `ov_p == 0` and `syn == (i ^ j) != 0` — **2,016 / 2,016 ($\binom{64}{2}$) arbitrary 2-bit corruptions trapped deterministically (`0xDEAD`)**, verified exhaustively across Python, Freestanding C11, and Bare-Metal `#![no_std]` Rust!
+
+---
+
+## 5. Pattern C: Voltage-Glitch / Multi-Branch-Skip Control-Flow Signature Hardening
+
+Implemented and verified in [cfi_glitch_guard.zs](../examples/cfi_glitch_guard.zs) and [CfiGlitchTheorems.lean](../lean/Zensin/CfiGlitchTheorems.lean):
+
+- Physical clock, voltage, or laser fault-injection attacks frequently defeat traditional `if (priv != ROOT) return DENIED;` guards by glitching past the conditional branch instruction (`bne`/`beq`).
+- By assigning each authorization check an **orthogonal, non-overlapping bit slice** inside a running 64-bit control-flow signature `sig` (32-bit domain XOR in bits `0..31`, 4-bit excess-rights mask in bits `32..35`, 16-bit revocation-epoch XOR in bits `40..55`, and basic-block step markers in bits `56..63`):
+  $$(\text{sig} == \text{CFI\_EXPECTED\_COMMIT\_SIG}) \iff (\text{dom\_ok} \land \text{rights\_ok} \land \text{epoch\_ok})$$
+  holds as an **exact 64-bit mathematical bijection** (impossible for simultaneous multi-check violations to XOR-cancel!).
+- Even in `authorize_under_triple_branch_skip_glitch`—where **all three** early-exit `if` branches are physically omitted—`must(caller_dom == target_dom)`, `must((req_rights & ~held_rights) == 0)`, and `must(cap_epoch == active_epoch)` remain 100% universally provable after the final `sig` commit check, using Hamming-distance-64 complementary return tokens (`0xA5C3F0965A3C0F69` vs. `0x5A3C0F69A5C3F096`).

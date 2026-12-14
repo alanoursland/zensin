@@ -4,6 +4,7 @@
    deterministically breaks tag equality (`corrupted_tag != compute_cap_tag ...`),
    guaranteeing 0% silent single-bit privilege escalation. -/
 
+import Std.Tactic.BVDecide
 import Zensin.Generated.CapabilityVault
 
 namespace Zensin.FaultResilience

@@ -81,11 +81,45 @@
 - **`tests/test_riscv_ext_boundary.py`:**
   - Verifies 3-way hardware-in-the-loop CSR (`stvec`, `satp`, `scause`, `sepc`, `sfence.vma`) + NS16550A UART (`"ZS0\n.!"`) equivalence across Python (`register_ext`), GCC Freestanding C11, and `rustc` Bare-Metal `#![no_std]`, plus runtime hardware-axiom violation detection in Python (`39 / 39` tests passing).
 
+### Wave 9 — Branchless SECDED Hamming(64, 57) Self-Healing Capabilities & 2,016-Pair Double-Bit Fault Proofs
+- **`examples/secded_ecc.zs` + `lean/Zensin/SecdedTheorems.lean`:**
+  - Encodes a 57-bit capability payload + 6 Hamming parity bits + 1 overall parity bit inside a single 64-bit word using 100% branchless constant-time ALU bit-slicing (`43 / 43` obligations proven algebraically by `verify-lite`).
+  - Staged universal 64-bit Lean 4 `bv_decide` theorems (`secded_roundtrip_exact`, `secded_heals_any_1bit_flip`, `secded_detects_any_2bit_flip`).
+- **`tests/test_secded_self_healing.py`:**
+  - Exhaustively injects **64 / 64 single-bit flips + 64 post-scrub sequential single-bit flips** (verifying 100% automatic in-place RAM self-healing!) AND **all $\binom{64}{2} = 2,016$ double-bit flips** (verifying **2,016 / 2,016** deterministic `0xDEAD` fault traps with 0 miscorrections!) identically across Python, GCC Freestanding C11, and `rustc` Bare-Metal `#![no_std]` (`42 / 42` tests passing).
+
+### Wave 10 — Developer Quickstart (`zsc/README.md`) & Standalone Interactive HTML Explorer Artifact
+- **`zsc/README.md`:**
+  - Documented the entire `zsc` CLI (`check`, `print`, `grow`, `audit`, `verify-lite`, `fuzz`, `emit-py`, `emit-lean`, `emit-c`, `emit-rs`), file-by-file compiler architecture, and proof scorecard across all 10 example modules (338 extracted proof obligations).
+- **Interactive Artifact (`zensin_explorer.html`):**
+  - Built a standalone theme-adaptive interactive explorer with side-by-side `.zs` $\to$ `Lean 4` / `Freestanding C11` / `#![no_std] Rust` / `Audit Surface` inspection and a live 64-bit `BigInt` SECDED Hamming(64, 57) clickable bit-flip simulator.
+
+### Wave 11 — Lean 4 Unbound-Identifier Audit, `nm -u` Zero-Runtime-Symbol `.o` Verification & Multi-Seed Csmith Soak
+- **Early-Return Pure Function Lowering (`zsc/codegen_lean.py`):**
+  - Caught a subtle Lean 4 emission gap where pure early-return functions (`if c { return A } return B`, such as `classify_two_char_op` in `self_lexer.zs`) were omitted from `.lean` while still referenced in obligations. Added early-return pure functional `if/then/else` lowering plus fallback binder quantification for stateful functions, and regenerated all 18 files in `lean/Zensin/Generated/`.
+- **`tests/test_lean_and_binary_integrity.py`:**
+  - Verifies import-graph resolution, balanced delimiters, `namespace`/`end` pairing, spec freshness, and **zero unbound identifiers** across all 22 `.lean` files in `lean/`.
+  - Runs `nm -u` on compiled `gcc -ffreestanding -O2 -c` and `rustc --emit=obj -C panic=abort -O` x86-64 `.o` object files (`page_align.zs`, `secded_ecc.zs`, `microkernel_ipc.zs`), proving **zero undefined external runtime, libc, heap, or `core::panicking` symbols** in native machine code.
+  - Runs multi-seed Csmith 3-way differential soak campaigns across 3 additional independent PRNG seeds (`46 / 46` tests passing).
+
+### Wave 12 — Voltage-Glitch / Triple-Branch-Skip Control-Flow Signature Hardening
+- **`examples/cfi_glitch_guard.zs` + `lean/Zensin/CfiGlitchTheorems.lean`:**
+  - Folds orthogonal bit-sliced authorization witnesses (`[0..31]` domain XOR, `[32..35]` excess rights, `[40..55]` revocation epoch XOR, `[56..63]` basic-block markers) into a 64-bit control-flow signature `sig`, using Hamming-distance-64 return tokens (`0xA5C3F0965A3C0F69` vs. `0x5A3C0F69A5C3F096`).
+  - Proves (`cfi_signature_bijection_under_triple_branch_skip`) and models (`authorize_under_triple_branch_skip_glitch`) that even if physical voltage/laser fault injection skips **all three** early-exit `if` branches simultaneously, zero XOR cancellation is possible and 100% of unauthorized requests trap with `0xDEAD`.
+- **`tests/test_cfi_glitch_hardening.py`:**
+  - Verified across 1,500+ randomized trials and 3-way native execution (`Python == GCC Freestanding C11 == rustc #![no_std]`), with all 25 `.lean` files passing structural & unbound-identifier checks (`48 / 48` tests passing).
+
 ---
 
-## Upcoming Planned Waves (Next 30-Minute Wakeups)
+## Audit Remediation & TCB Reclassification (Halted Horizontal Waves)
 
-- **Wave 9 — Multi-Bit Fault-Injection (`k=2, 3` Burst Faults) & SECDED Hamming-64 Error-Correcting Capability Study (`examples/hamming_ecc_cap.zs`):**
-  - Push fault-aware semantics even further: implement a genuine **SECDED (Single-Error Correcting, Double-Error Detecting)** capability encoder/decoder in pure `Zs-0`, proving 100% single-bit **automatic self-healing recovery** AND 100% arbitrary double-bit corruption detection!
-- **Wave 10+ — Interactive HTML Architecture & Audit Explorer (`docs/zensin_explorer.html`), Developer Quickstart Guide & Extended Multi-Seed Soak Fuzzing:**
-  - Build a rich standalone visual explorer + top-level developer quickstart (`zsc/README.md`) and run multi-seed compiler soak campaigns.
+1. **Real Lean 4 Kernel (`lake build`) & `#print axioms` Proof Gate (`lean/`, `zsc/audit.py`, `tests/`):**
+   - Replaced Python regex-only proof checks with real Lean 4 (`leanprover/lean4:v4.36.0`) kernel verification (`lake build` + `lake env lean` + `#print axioms`), hard-failing on non-zero kernel exit, `sorryAx`, or any axiom outside `{propext, Quot.sound, Classical.choice, Lean.ofReduceBool, Lean.trustCompiler}`.
+   - Running the real Lean 4 kernel immediately caught a genuine post-store `@slot` VC omission in `zsc/sema.py` (`set_bit_via_ref_ob_1` / `clear_bit_via_ref_ob_1` in `FrameAllocator`); fixed with pre-store ghost snapshotting and strict `RefType` alias invalidation.
+   - All 62 Lake build targets across `lean/` compile with exit code `0`, zero warnings, and zero `sorryAx`.
+2. **Stateful `MemState` Transition Semantics & Non-Interference Proofs (`zsc/codegen_lean.py`, `lean/Zensin/StatefulProofs.lean`):**
+   - Upgraded `zsc/codegen_lean.py` so **95 / 95 functions (0 dropped)** across all 10 `.zs` modules emit executable Lean 4 definitions (`abbrev` for pure helpers; `Option (Ret × MemState)` with `MemRef` lenses, `ExtEnv` hardware hooks, and fuel-bounded loop recursion for all stateful functions).
+   - Machine-checked 9 end-to-end stateful `MemState` correctness, frame/slot non-interference, alloc-free memory restoration, revocation denial, and 1-bit SEU fault-trapping theorems in `lean/Zensin/StatefulProofs.lean`.
+3. **Authoritative Lean 4 Compiler Core & Reclassification of `zsc/` (`lean/Zensin/AST.lean`, `CoreSemantics.lean`, `VCGen.lean`, `CompileC.lean`):**
+   - Formalized `Zs-0` Core IR AST, UB-detecting operational semantics, weakest-precondition VC generator (`vc_soundness`, zero `sorry`), and verified Freestanding C11 `must`-erasure lowering (`compileStmt_simulation`, `verified_c_compilation_sound`, `emitVerifiedC11`) directly inside Lean 4.
+   - Reclassified Python `zsc/` strictly outside the TCB as the untrusted rapid-prototyping front-end, simulator, and Csmith 3-way differential fuzz oracle.

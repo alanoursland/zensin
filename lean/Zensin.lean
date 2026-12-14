@@ -1,4 +1,8 @@
+import Zensin.AST
 import Zensin.CoreSemantics
+import Zensin.VCGen
+import Zensin.CompileC
+import Zensin.Tactics
 import Zensin.Generated.PageAlign
 import Zensin.Generated.PageAlignProofs
 import Zensin.Generated.FrameAllocator
@@ -15,4 +19,11 @@ import Zensin.Generated.SelfLexer
 import Zensin.Generated.SelfLexerProofs
 import Zensin.Generated.RiscvTrapKernel
 import Zensin.Generated.RiscvTrapKernelProofs
+import Zensin.Generated.SecdedEcc
+import Zensin.Generated.SecdedEccProofs
+import Zensin.Generated.CfiGlitchGuard
+import Zensin.Generated.CfiGlitchGuardProofs
 import Zensin.FaultResilience
+import Zensin.SecdedTheorems
+import Zensin.CfiGlitchTheorems
+import Zensin.StatefulProofs

@@ -482,6 +482,10 @@ class SemanticAnalyzer:
                         var_t = decl_t
                     else:
                         var_t = init_t
+                    if not self._is_pure_value_expr(st.init):
+                        ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                        inv_call = set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars
+                        curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & inv_call)]
                     curr_env[st.name] = var_t
                     contract.local_phys_types[st.name] = var_t
                     curr_assigned.add(st.name)
@@ -542,8 +546,10 @@ class SemanticAnalyzer:
                             st.span,
                         )
                     curr_assigned.add(name)
-                    # Drop stale path assumptions mentioning mutated variable
-                    curr_assumptions = [a for a in curr_assumptions if name not in free_idents(a)]
+                    # Drop stale path assumptions mentioning mutated variable (plus ref aliases if referenced)
+                    ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                    inv_id = {name} | (ref_vars if name in contract.referenced_locals else set())
+                    curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & inv_id)]
                     if (
                         self._is_pure_value_expr(st.value)
                         and rhs_t in (U64_TYPE, BOOL_TYPE)
@@ -559,7 +565,9 @@ class SemanticAnalyzer:
                     if isinstance(st.target.base, Ident) and st.target.base.name in self.mems:
                         mem_name = st.target.base.name
                         contract.writes_mem.add(mem_name)
-                        curr_assumptions = [a for a in curr_assumptions if mem_name not in free_idents(a)]
+                        ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                        inv_mem = {mem_name} | ref_vars
+                        curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & inv_mem)]
                     if lhs_t != rhs_t:
                         raise SemanticError(
                             f"Cannot store '{format_type(rhs_t)}' into array slot of type '{format_type(lhs_t)}'",
@@ -579,9 +587,24 @@ class SemanticAnalyzer:
                             f"Cannot store '{format_type(rhs_t)}' through '{format_type(ptr_t)}'",
                             st.span,
                         )
-                    # Conservative alias invalidation for referenced locals and mem arrays
-                    invalid_names = set(contract.referenced_locals) | set(self.mems.keys())
+                    # Conservative alias invalidation across referenced locals, mem arrays, and all refs
+                    ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                    invalid_names = set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars
                     curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & invalid_names)]
+                    if (
+                        isinstance(st.target.operand, Ident)
+                        and self._is_pure_value_expr(st.value)
+                        and rhs_t in (U64_TYPE, BOOL_TYPE)
+                    ):
+                        ptr_name = st.target.operand.name
+                        rhs_post = st.value
+                        if ptr_name in free_idents(st.value):
+                            old_name = f"__old_{ptr_name}_{len(contract.local_phys_types)}"
+                            contract.local_phys_types[old_name] = rhs_t
+                            rhs_post = subst_expr(st.value, {ptr_name: Ident(old_name, st.span)})
+                        curr_assumptions.append(
+                            BinaryExpr("==", st.target, rhs_post, st.span)
+                        )
                 else:
                     raise SemanticError("Invalid assignment target", st.span)
 
@@ -648,7 +671,8 @@ class SemanticAnalyzer:
                         (then_assigned & else_assigned) & set(curr_env.keys())
                     )
                     m_both, w_both = mutated_vars_in_stmts(st.then_body + st.else_body)
-                    inv_set = m_both | ((set(contract.referenced_locals) | set(self.mems.keys())) if w_both else set())
+                    ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                    inv_set = m_both | ((set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars) if w_both else set())
                     preserved = [a for a in curr_assumptions if not (free_idents(a) & inv_set)]
                     preserved_set = set(preserved)
                     outer_scope = set(curr_env.keys()) | set(self.consts.keys()) | set(self.mems.keys())
@@ -692,7 +716,8 @@ class SemanticAnalyzer:
                         tuple(curr_assumptions),
                     )
                 m_loop, w_loop = mutated_vars_in_stmts(st.body)
-                inv_set = m_loop | ((set(contract.referenced_locals) | set(self.mems.keys())) if w_loop else set())
+                ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                inv_set = m_loop | ((set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars) if w_loop else set())
                 preserved_assumptions = tuple(
                     a for a in curr_assumptions if not (free_idents(a) & inv_set)
                 )
@@ -741,6 +766,10 @@ class SemanticAnalyzer:
                 self._infer_expr_type(
                     st.expr, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation, allow_void=True
                 )
+                if not self._is_pure_value_expr(st.expr):
+                    ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
+                    inv_call = set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars
+                    curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & inv_call)]
 
         return curr_assigned, False, tuple(curr_assumptions)
 
@@ -1100,7 +1129,7 @@ class SemanticAnalyzer:
         if isinstance(expr, (IntLit, BoolLit, Ident)):
             return True
         if isinstance(expr, UnaryExpr):
-            if expr.op in ("-", "~", "!"):
+            if expr.op in ("-", "~", "!", "@"):
                 return self._is_pure_value_expr(expr.operand)
             return False
         if isinstance(expr, BinaryExpr):
