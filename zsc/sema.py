@@ -114,27 +114,61 @@ def free_idents(expr: Expr) -> Set[str]:
     return set()
 
 
-def mutated_vars_in_stmts(stmts: Tuple[Stmt, ...]) -> Tuple[Set[str], bool]:
-    """Returns (mutated_ident_names, has_ptr_or_mem_write) across statements."""
+def _expr_contains_call(expr: Optional[Expr]) -> bool:
+    if expr is None or isinstance(expr, (IntLit, BoolLit, Ident)):
+        return False
+    if isinstance(expr, UnaryExpr):
+        return _expr_contains_call(expr.operand)
+    if isinstance(expr, BinaryExpr):
+        return _expr_contains_call(expr.left) or _expr_contains_call(expr.right)
+    if isinstance(expr, IndexExpr):
+        return _expr_contains_call(expr.base) or _expr_contains_call(expr.index)
+    if isinstance(expr, CallExpr):
+        return True
+    return False
+
+
+def mutated_vars_in_stmts(
+    stmts: Tuple[Stmt, ...],
+    impure_expr_pred=None,
+) -> Tuple[Set[str], bool]:
+    """Returns (mutated_ident_names, has_ptr_mem_or_impure_call_write) across statements."""
+    check_impure = impure_expr_pred if impure_expr_pred is not None else _expr_contains_call
     mutated: Set[str] = set()
     indirect_write = False
     for st in stmts:
-        if isinstance(st, AssignStmt):
+        if isinstance(st, LetStmt):
+            if st.init is not None and check_impure(st.init):
+                indirect_write = True
+        elif isinstance(st, AssignStmt):
+            if check_impure(st.value) or check_impure(st.target):
+                indirect_write = True
             if isinstance(st.target, Ident):
                 mutated.add(st.target.name)
             else:
                 indirect_write = True
+        elif isinstance(st, MustStmt):
+            if check_impure(st.expr):
+                indirect_write = True
         elif isinstance(st, IfStmt):
-            m1, w1 = mutated_vars_in_stmts(st.then_body)
-            m2, w2 = mutated_vars_in_stmts(st.else_body)
+            if check_impure(st.cond):
+                indirect_write = True
+            m1, w1 = mutated_vars_in_stmts(st.then_body, check_impure)
+            m2, w2 = mutated_vars_in_stmts(st.else_body, check_impure)
             mutated |= m1 | m2
             indirect_write = indirect_write or w1 or w2
         elif isinstance(st, WhileStmt):
-            m1, w1 = mutated_vars_in_stmts(st.body)
+            if check_impure(st.cond):
+                indirect_write = True
+            m1, w1 = mutated_vars_in_stmts(st.body, check_impure)
             mutated |= m1
             indirect_write = indirect_write or w1
+        elif isinstance(st, ReturnStmt):
+            if st.value is not None and check_impure(st.value):
+                indirect_write = True
         elif isinstance(st, ExprStmt):
-            indirect_write = True
+            if check_impure(st.expr):
+                indirect_write = True
     return mutated, indirect_write
 
 
@@ -180,12 +214,14 @@ class SemanticAnalyzer:
         self.preds: Dict[str, PredDecl] = {}
         self.fns: Dict[str, FnDecl | ExtFnDecl] = {}
         self.contracts: Dict[str, FnContract] = {}
+        self._impure_fns: Set[str] = set()
 
     def check(self) -> CheckedProgram:
         self._collect_top_decls()
         self._check_consts()
         self._check_preds()
         self._build_fn_headers()
+        self._compute_impure_fns()
         for d in self.program.decls:
             if isinstance(d, FnDecl):
                 self._check_fn_body(d)
@@ -534,6 +570,11 @@ class SemanticAnalyzer:
                 rhs_t = self._infer_expr_type(
                     st.value, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
                 )
+                rhs_is_pure = self._is_pure_value_expr(st.value)
+                if not rhs_is_pure:
+                    curr_assumptions = self._invalidate_mutable_assumptions(
+                        curr_assumptions, curr_env, contract
+                    )
                 if isinstance(st.target, Ident):
                     name = st.target.name
                     if name in self.consts:
@@ -551,7 +592,7 @@ class SemanticAnalyzer:
                     inv_id = {name} | (ref_vars if name in contract.referenced_locals else set())
                     curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & inv_id)]
                     if (
-                        self._is_pure_value_expr(st.value)
+                        rhs_is_pure
                         and rhs_t in (U64_TYPE, BOOL_TYPE)
                         and name not in free_idents(st.value)
                     ):
@@ -562,6 +603,10 @@ class SemanticAnalyzer:
                     lhs_t = self._infer_expr_type(
                         st.target, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
                     )
+                    if not self._is_pure_value_expr(st.target.index):
+                        curr_assumptions = self._invalidate_mutable_assumptions(
+                            curr_assumptions, curr_env, contract
+                        )
                     if isinstance(st.target.base, Ident) and st.target.base.name in self.mems:
                         mem_name = st.target.base.name
                         contract.writes_mem.add(mem_name)
@@ -588,12 +633,12 @@ class SemanticAnalyzer:
                             st.span,
                         )
                     # Conservative alias invalidation across referenced locals, mem arrays, and all refs
-                    ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
-                    invalid_names = set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars
-                    curr_assumptions = [a for a in curr_assumptions if not (free_idents(a) & invalid_names)]
+                    curr_assumptions = self._invalidate_mutable_assumptions(
+                        curr_assumptions, curr_env, contract
+                    )
                     if (
                         isinstance(st.target.operand, Ident)
-                        and self._is_pure_value_expr(st.value)
+                        and rhs_is_pure
                         and rhs_t in (U64_TYPE, BOOL_TYPE)
                     ):
                         ptr_name = st.target.operand.name
@@ -633,7 +678,12 @@ class SemanticAnalyzer:
                     st.span,
                     tuple(curr_assumptions),
                 )
-                curr_assumptions.append(st.expr)
+                if self._is_pure_value_expr(st.expr):
+                    curr_assumptions.append(st.expr)
+                else:
+                    curr_assumptions = self._invalidate_mutable_assumptions(
+                        curr_assumptions, curr_env, contract
+                    )
 
             elif isinstance(st, IfStmt):
                 cond_t = self._infer_expr_type(
@@ -644,9 +694,16 @@ class SemanticAnalyzer:
                         f"'if' condition must evaluate to 'bool', got '{format_type(cond_t)}'",
                         st.span,
                     )
-                then_assumptions = tuple(curr_assumptions) + (st.cond,)
-                neg_cond = UnaryExpr("!", st.cond, st.cond.span)
-                else_assumptions = tuple(curr_assumptions) + (neg_cond,)
+                if self._is_pure_value_expr(st.cond):
+                    then_assumptions = tuple(curr_assumptions) + (st.cond,)
+                    neg_cond = UnaryExpr("!", st.cond, st.cond.span)
+                    else_assumptions = tuple(curr_assumptions) + (neg_cond,)
+                else:
+                    curr_assumptions = self._invalidate_mutable_assumptions(
+                        curr_assumptions, curr_env, contract
+                    )
+                    then_assumptions = tuple(curr_assumptions)
+                    else_assumptions = tuple(curr_assumptions)
 
                 then_assigned, then_term, then_end_assump = self._check_stmt_seq(
                     st.then_body, curr_env, curr_assigned, contract, then_assumptions, add_obligation
@@ -670,7 +727,10 @@ class SemanticAnalyzer:
                     curr_assigned = curr_assigned | (
                         (then_assigned & else_assigned) & set(curr_env.keys())
                     )
-                    m_both, w_both = mutated_vars_in_stmts(st.then_body + st.else_body)
+                    m_both, w_both = mutated_vars_in_stmts(
+                        st.then_body + st.else_body,
+                        lambda e: not self._is_pure_value_expr(e),
+                    )
                     ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
                     inv_set = m_both | ((set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars) if w_both else set())
                     preserved = [a for a in curr_assumptions if not (free_idents(a) & inv_set)]
@@ -715,19 +775,27 @@ class SemanticAnalyzer:
                         inv.span,
                         tuple(curr_assumptions),
                     )
-                m_loop, w_loop = mutated_vars_in_stmts(st.body)
+                m_loop, w_loop = mutated_vars_in_stmts(
+                    st.body,
+                    lambda e: not self._is_pure_value_expr(e),
+                )
+                cond_impure = not self._is_pure_value_expr(st.cond)
                 ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
-                inv_set = m_loop | ((set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars) if w_loop else set())
+                inv_set = m_loop | (
+                    (set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars)
+                    if (w_loop or cond_impure)
+                    else set()
+                )
                 preserved_assumptions = tuple(
                     a for a in curr_assumptions if not (free_idents(a) & inv_set)
                 )
-                body_assumptions = preserved_assumptions + tuple(st.invariants) + (st.cond,)
+                cond_true_t = (st.cond,) if not cond_impure else ()
+                cond_false_l = [UnaryExpr("!", st.cond, st.cond.span)] if not cond_impure else []
+                body_assumptions = preserved_assumptions + tuple(st.invariants) + cond_true_t
                 self._check_stmt_seq(
                     st.body, curr_env, curr_assigned, contract, body_assumptions, add_obligation
                 )
-                curr_assumptions = list(preserved_assumptions) + list(st.invariants) + [
-                    UnaryExpr("!", st.cond, st.cond.span)
-                ]
+                curr_assumptions = list(preserved_assumptions) + list(st.invariants) + cond_false_l
 
             elif isinstance(st, ReturnStmt):
                 if st.value is None:
@@ -750,15 +818,24 @@ class SemanticAnalyzer:
                             f"Return type mismatch in '{contract.name}': expected '{format_type(contract.ret_phys_type)}', got '{format_type(val_t)}'",
                             st.span,
                         )
+                    post_assumptions = list(curr_assumptions)
+                    ret_sub_expr = st.value
+                    if not self._is_pure_value_expr(st.value):
+                        post_assumptions = self._invalidate_mutable_assumptions(
+                            post_assumptions, curr_env, contract
+                        )
+                        ret_ghost = f"__ret_val_{len(contract.local_phys_types)}"
+                        contract.local_phys_types[ret_ghost] = val_t
+                        ret_sub_expr = Ident(ret_ghost, st.span)
                     ret_key = contract.ret_name or "__ret"
                     for post in contract.postconditions:
-                        inst_post = subst_expr(post, {ret_key: st.value})
+                        inst_post = subst_expr(post, {ret_key: ret_sub_expr})
                         add_obligation(
                             "RETURN_POSTCOND",
                             inst_post,
                             f"Postcondition '{format_expr(post)}' at return",
                             st.span,
-                            tuple(curr_assumptions),
+                            tuple(post_assumptions),
                         )
                 return curr_assigned, True, tuple(curr_assumptions)
 
@@ -870,12 +947,23 @@ class SemanticAnalyzer:
 
         if isinstance(expr, BinaryExpr):
             lt = self._infer_expr_type(expr.left, env, assigned, contract, path_assumptions, add_obligation)
-            right_assumptions = path_assumptions
-            if expr.op == "&&" and lt == BOOL_TYPE:
-                right_assumptions = path_assumptions + (expr.left,)
-            elif expr.op == "||" and lt == BOOL_TYPE:
-                right_assumptions = path_assumptions + (UnaryExpr("!", expr.left, expr.span),)
+            base_after_left = path_assumptions
+            if contract is not None and not self._is_pure_value_expr(expr.left):
+                base_after_left = tuple(
+                    self._invalidate_mutable_assumptions(list(path_assumptions), env, contract)
+                )
+            right_assumptions = base_after_left
+            if self._is_pure_value_expr(expr.left):
+                if expr.op == "&&" and lt == BOOL_TYPE:
+                    right_assumptions = base_after_left + (expr.left,)
+                elif expr.op == "||" and lt == BOOL_TYPE:
+                    right_assumptions = base_after_left + (UnaryExpr("!", expr.left, expr.span),)
             rt = self._infer_expr_type(expr.right, env, assigned, contract, right_assumptions, add_obligation)
+            post_both = right_assumptions
+            if contract is not None and not self._is_pure_value_expr(expr.right):
+                post_both = tuple(
+                    self._invalidate_mutable_assumptions(list(right_assumptions), env, contract)
+                )
             if expr.op in ("&&", "||"):
                 if lt != BOOL_TYPE or rt != BOOL_TYPE:
                     raise SemanticError(
@@ -910,7 +998,7 @@ class SemanticAnalyzer:
                         cond,
                         f"Divisor nonzero in '{format_expr(expr)}'",
                         expr.span,
-                        path_assumptions,
+                        post_both,
                     )
                 elif expr.op in ("<<", ">>"):
                     cond = BinaryExpr("<", expr.right, IntLit(64), expr.span)
@@ -919,7 +1007,7 @@ class SemanticAnalyzer:
                         cond,
                         f"Shift amount < 64 in '{format_expr(expr)}'",
                         expr.span,
-                        path_assumptions,
+                        post_both,
                     )
             return U64_TYPE
 
@@ -1025,10 +1113,17 @@ class SemanticAnalyzer:
         add_obligation,
         allow_void: bool,
     ) -> TypeExpr:
-        arg_types = [
-            self._infer_expr_type(a, env, assigned, contract, path_assumptions, add_obligation)
-            for a in call.args
-        ]
+        arg_types: List[TypeExpr] = []
+        running_assumptions = path_assumptions
+        for a in call.args:
+            arg_types.append(
+                self._infer_expr_type(a, env, assigned, contract, running_assumptions, add_obligation)
+            )
+            if contract is not None and not self._is_pure_value_expr(a):
+                running_assumptions = tuple(
+                    self._invalidate_mutable_assumptions(list(running_assumptions), env, contract)
+                )
+        path_assumptions = running_assumptions
 
         # Direct call `foo(args)` or predicate evaluation `PageAligned(x)`
         if isinstance(call.callee, Ident):
@@ -1125,6 +1220,114 @@ class SemanticAnalyzer:
             call.span,
         )
 
+    def _invalidate_mutable_assumptions(
+        self,
+        assumptions: List[Expr],
+        env: Dict[str, TypeExpr],
+        contract: FnContract,
+    ) -> List[Expr]:
+        ref_vars = {vn for vn, vt in env.items() if isinstance(vt, RefType)}
+        invalid = set(contract.referenced_locals) | set(self.mems.keys()) | ref_vars
+        return [a for a in assumptions if not (free_idents(a) & invalid)]
+
+    def _compute_impure_fns(self) -> None:
+        """Call-graph fixed-point identifying every function that is `ext`, takes a `#` ref
+        parameter, writes `mem` or `@ptr`, makes an indirect `(@fp)(...)` call, or calls
+        another impure function (independent of declaration order).
+        """
+        impure: Set[str] = set()
+        direct_callees: Dict[str, Set[str]] = {}
+
+        def scan_expr(e: Optional[Expr], callees: Set[str]) -> bool:
+            """Returns True if `e` contains an indirect call or takes `#mem[i]` / `#local`."""
+            if e is None or isinstance(e, (IntLit, BoolLit, Ident)):
+                return False
+            if isinstance(e, UnaryExpr):
+                if e.op == "#":
+                    if isinstance(e.operand, IndexExpr):
+                        return True
+                    if isinstance(e.operand, Ident) and e.operand.name not in self.fns and e.operand.name not in self.preds and e.operand.name not in ("u64", "Word", "bool", "Type"):
+                        return True
+                return scan_expr(e.operand, callees)
+            if isinstance(e, BinaryExpr):
+                l = scan_expr(e.left, callees)
+                r = scan_expr(e.right, callees)
+                return l or r
+            if isinstance(e, IndexExpr):
+                return scan_expr(e.base, callees) or scan_expr(e.index, callees)
+            if isinstance(e, CallExpr):
+                has_ind = False
+                if isinstance(e.callee, Ident):
+                    if e.callee.name in self.fns:
+                        callees.add(e.callee.name)
+                    elif e.callee.name not in self.preds:
+                        has_ind = True
+                else:
+                    has_ind = True
+                    scan_expr(e.callee, callees)
+                for a in e.args:
+                    if scan_expr(a, callees):
+                        has_ind = True
+                return has_ind
+            return False
+
+        def scan_stmts(stmts: Tuple[Stmt, ...], callees: Set[str]) -> bool:
+            writes = False
+            for st in stmts:
+                if isinstance(st, LetStmt):
+                    if scan_expr(st.init, callees):
+                        writes = True
+                elif isinstance(st, AssignStmt):
+                    if not isinstance(st.target, Ident):
+                        writes = True
+                    if scan_expr(st.target, callees) or scan_expr(st.value, callees):
+                        writes = True
+                elif isinstance(st, MustStmt):
+                    if scan_expr(st.expr, callees):
+                        writes = True
+                elif isinstance(st, IfStmt):
+                    if scan_expr(st.cond, callees):
+                        writes = True
+                    if scan_stmts(st.then_body, callees):
+                        writes = True
+                    if scan_stmts(st.else_body, callees):
+                        writes = True
+                elif isinstance(st, WhileStmt):
+                    if scan_expr(st.cond, callees):
+                        writes = True
+                    if scan_stmts(st.body, callees):
+                        writes = True
+                elif isinstance(st, ReturnStmt):
+                    if scan_expr(st.value, callees):
+                        writes = True
+                elif isinstance(st, ExprStmt):
+                    if scan_expr(st.expr, callees):
+                        writes = True
+            return writes
+
+        for fname, fdecl in self.fns.items():
+            fc = self.contracts[fname]
+            if isinstance(fdecl, ExtFnDecl) or fc.is_ext:
+                impure.add(fname)
+                direct_callees[fname] = set()
+                continue
+            if any(isinstance(pt, RefType) for pt in fc.param_phys_types) or isinstance(fc.ret_phys_type, RefType):
+                impure.add(fname)
+            callees: Set[str] = set()
+            if scan_stmts(fdecl.body, callees):
+                impure.add(fname)
+            direct_callees[fname] = callees
+
+        changed = True
+        while changed:
+            changed = False
+            for fname, callees in direct_callees.items():
+                if fname not in impure and (callees & impure):
+                    impure.add(fname)
+                    changed = True
+
+        self._impure_fns = impure
+
     def _is_pure_value_expr(self, expr: Expr) -> bool:
         if isinstance(expr, (IntLit, BoolLit, Ident)):
             return True
@@ -1140,10 +1343,8 @@ class SemanticAnalyzer:
             cname = expr.callee.name
             if cname in self.preds:
                 return all(self._is_pure_value_expr(a) for a in expr.args)
-            if cname in self.contracts:
-                tc = self.contracts[cname]
-                if not tc.is_ext and not tc.writes_mem and not tc.indirect_calls:
-                    return all(self._is_pure_value_expr(a) for a in expr.args)
+            if cname in self.contracts and cname not in self._impure_fns:
+                return all(self._is_pure_value_expr(a) for a in expr.args)
         return False
 
 

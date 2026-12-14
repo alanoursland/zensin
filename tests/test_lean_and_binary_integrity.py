@@ -11,9 +11,9 @@ import tempfile
 import unittest
 from zsc.ast_fuzzer import RandomZsGenerator
 from zsc.audit import (
-    _parse_print_axioms,
+    FOUNDATIONAL_LEAN_AXIOMS,
+    _parse_semantic_axiom_ok,
     find_lean_toolchain,
-    is_allowed_lean_axiom,
     strip_lean_comments,
 )
 from zsc.codegen_c import emit_c
@@ -285,7 +285,17 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         module_gates = tuple(f"{mod}Proofs.verified_module" for _, mod in GENERATED_MAPPING)
         all_targets = core_pure_theorems + stateful_theorems + module_gates
 
-        harness = "import Zensin\n\n" + "\n".join(f"#print axioms {t}" for t in all_targets) + "\n"
+        eval_cmds = []
+        for t in core_pure_theorems:
+            eval_cmds.append(
+                f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{t} false"
+            )
+        for t in stateful_theorems + module_gates:
+            eval_cmds.append(
+                f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{t} true"
+            )
+
+        harness = "import Zensin\n\n" + "\n".join(eval_cmds) + "\n"
         ax_res = subprocess.run(
             [str(lake_bin), "--dir", str(LEAN_DIR), "env", str(lean_bin), "--stdin"],
             input=harness,
@@ -297,23 +307,22 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         self.assertEqual(
             ax_res.returncode,
             0,
-            f"Lean kernel axiom audit failed:\n{combined}",
+            f"Lean kernel semantic axiom & LRAT certificate audit failed:\n{combined}",
         )
 
-        pure_foundational = frozenset({"propext", "Quot.sound", "Classical.choice"})
         for target in all_targets:
             with self.subTest(axiom_audit=target):
-                axioms = _parse_print_axioms(combined, target)
-                self.assertIsNotNone(axioms, f"Missing `#print axioms {target}` output:\n{combined}")
+                axioms = _parse_semantic_axiom_ok(combined, target)
+                self.assertIsNotNone(
+                    axioms, f"Missing `ZENSIN_AXIOM_AUDIT_OK {target}` output:\n{combined}"
+                )
                 assert axioms is not None
                 self.assertNotIn("sorryAx", axioms, f"`sorryAx` detected in {target}!")
-                for ax in axioms:
-                    self.assertTrue(is_allowed_lean_axiom(ax), f"Unauthorized axiom '{ax}' in {target}")
                 if target in core_pure_theorems:
                     for ax in axioms:
                         self.assertIn(
                             ax,
-                            pure_foundational,
+                            FOUNDATIONAL_LEAN_AXIOMS,
                             f"Compiler core theorem {target} must not depend on reflection axiom '{ax}'",
                         )
 

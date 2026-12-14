@@ -155,6 +155,58 @@ class TestSemanticsAndContracts(unittest.TestCase):
         call_pre_obs = [o for o in caller_c.obligations if o.kind == "CALL_PRECOND"]
         self.assertEqual(len(call_pre_obs), 3)
 
+    def test_stateful_call_on_assign_rhs_invalidates_mem_and_ref_assumptions(self) -> None:
+        """Regression test for `sema.py` `AssignStmt`: a stateful call on the RHS of an
+        existing variable assignment (`x = clobber(...)`) — including a forward call to a
+        function declared later in the file — MUST invalidate prior path assumptions over
+        global `mem` arrays, `#`-referenced locals, and `#` pointer dereferences.
+        """
+        checked = self.check_ok(
+            """
+            mem buf[4]
+
+            fn victim() -> u64 {
+                buf[0] = 42
+                must(buf[0] == 42)
+
+                let loc: u64 = 10
+                let p: u64# = #loc
+                @p = 77
+                must(@p == 77)
+
+                let res: u64 = 0
+                // Stateful forward call on RHS of `AssignStmt` (`Ident` target)
+                res = forward_clobber(p)
+
+                // Post-call obligation MUST NOT retain stale `buf[0] == 42`, `loc`, or `@p == 77` assumptions!
+                must((buf[0] == 42) && (loc == 77) && (@p == 77))
+                return res
+            }
+
+            fn forward_clobber(slot: u64#) -> u64 {
+                buf[0] = 999
+                @slot = 888
+                return 1
+            }
+            """
+        )
+        from zsc.sema import free_idents
+
+        victim_obs = checked.fn_contracts["victim"].obligations
+        final_must = [
+            ob
+            for ob in victim_obs
+            if ob.kind == "INTERNAL_MUST" and "buf[0] == 42 && loc == 77" in ob.description
+        ]
+        self.assertEqual(len(final_must), 1)
+        assumed_idents = set()
+        for a in final_must[0].path_assumptions:
+            assumed_idents |= free_idents(a)
+        self.assertNotIn("buf", assumed_idents)
+        self.assertNotIn("loc", assumed_idents)
+        self.assertNotIn("p", assumed_idents)
+        self.assertNotIn("res", assumed_idents)
+
 
 if __name__ == "__main__":
     unittest.main()

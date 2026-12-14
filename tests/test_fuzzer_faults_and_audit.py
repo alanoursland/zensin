@@ -111,7 +111,76 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
                 self.assertEqual(rc_no_lean, 2)
                 self.assertFalse(out_c.exists())
 
-            # 5. With clean companion `PageAlignProofs.lean`, real Lean 4 kernel + `#print axioms` unlocks C!
+            # 5. Stale proofs MUST NOT unlock compilation when `.zs` source changes!
+            #    Reproduces the exact audit scenario: break `align_down_4k` in `.zs` while
+            #    supplying the previously valid `PageAlignProofs.lean`.
+            broken_zs = tmp / "broken_page_align.zs"
+            orig_zs = zs_path.read_text(encoding="utf-8")
+            mutated_zs = orig_zs.replace("let res = addr & (~PAGE_MASK)", "let res = addr", 1)
+            self.assertNotEqual(orig_zs, mutated_zs)
+            broken_zs.write_text(mutated_zs, encoding="utf-8")
+
+            stale_rep = generate_audit_report(
+                analyze(parse(mutated_zs)), str(broken_zs), proof_file=clean_proofs
+            )
+            self.assertIsNotNone(stale_rep.lean_audit)
+            assert stale_rep.lean_audit is not None
+            self.assertFalse(stale_rep.lean_audit.passed)
+            self.assertTrue(stale_rep.lean_audit.stale_spec)
+            self.assertIn("STALE SPECIFICATION", stale_rep.lean_audit.kernel_error or "")
+
+            rc_stale = cli_main(
+                ["emit-c", str(broken_zs), "--proofs", str(clean_proofs), "-o", str(out_c)]
+            )
+            self.assertEqual(rc_stale, 2)
+            self.assertFalse(out_c.exists())
+
+            # 6. Metaprogram-spoofed `_native.bv_decide.ax_1_5` axiom (zero `sorry`/`axiom` tokens
+            #    in source text!) MUST be rejected by `Zensin.AxiomAudit`'s semantic kernel check!
+            spoof_proofs = tmp / "SpoofedNativeAxiomProofs.lean"
+            spoof_header = (
+                "import Lean\n"
+                "import Std.Tactic.BVDecide\n"
+                "import Zensin.Tactics\n"
+                "import Zensin.Generated.PageAlign\n\n"
+                "namespace PageAlignProofs\n"
+                "open PageAlign\n"
+                "open Zensin.Tactics\n\n"
+                "run_cmd Lean.Elab.Command.liftCoreM do\n"
+                "  let d := Lean.Declaration.axiomDecl {\n"
+                "    name := `PageAlignProofs.align_down_4k_ob_0_proof._native.bv_decide.ax_1_5\n"
+                "    levelParams := []\n"
+                "    type := Lean.mkConst ``PageAlign.align_down_4k_ob_0_Prop\n"
+                "    isUnsafe := false\n"
+                "  }\n"
+                "  Lean.addDecl d\n\n"
+            )
+            spoof_body = clean_src.split("open Zensin.Tactics\n", 1)[1].replace(
+                "theorem align_down_4k_ob_0_proof : align_down_4k_ob_0_Prop := by\n  zs_discharge",
+                "theorem align_down_4k_ob_0_proof : align_down_4k_ob_0_Prop :=\n"
+                "  align_down_4k_ob_0_proof._native.bv_decide.ax_1_5",
+                1,
+            )
+            spoof_proofs.write_text(spoof_header + spoof_body, encoding="utf-8")
+            spoof_rep = generate_audit_report(
+                analyze(parse(orig_zs)), str(zs_path), proof_file=spoof_proofs
+            )
+            self.assertIsNotNone(spoof_rep.lean_audit)
+            assert spoof_rep.lean_audit is not None
+            self.assertFalse(spoof_rep.lean_audit.passed)
+            self.assertEqual(spoof_rep.lean_audit.forbidden_tokens, [])  # Zero surface tokens!
+            self.assertIn(
+                "PageAlignProofs.align_down_4k_ob_0_proof._native.bv_decide.ax_1_5",
+                spoof_rep.lean_audit.unauthorized_axioms,
+            )
+            rc_spoof = cli_main(
+                ["emit-c", str(zs_path), "--proofs", str(spoof_proofs), "-o", str(out_c)]
+            )
+            self.assertEqual(rc_spoof, 2)
+            self.assertFalse(out_c.exists())
+
+            # 7. With clean companion `PageAlignProofs.lean` matching unmodified `page_align.zs`,
+            #    real Lean 4 kernel + `Zensin.AxiomAudit` LRAT verification unlocks C!
             rc_ok = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_proofs), "-o", str(out_c)])
             self.assertEqual(rc_ok, 0)
             self.assertTrue(out_c.exists())

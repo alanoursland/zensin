@@ -45,6 +45,9 @@
 12. **[Growing Zensin From Its Seed (`bitfield` & `table` Expander)](growing-the-language.md)**
     - Demonstrating Guy Steele's *Growing a Language* + IDL regex-capture expansion enabled by 1-token local disambiguation, expanding `.zsg` into pure, readable `Zs-0`.
 
+13. **[VS Code Language Support & Proving-IDE Extension Plan (`vscode-zensin`)](vscode-extension-plan.md)**
+    - Four-milestone vertical plan for `editors/vscode-zensin/` (VS Code, Antigravity, Cursor) and `zsc lsp --stdio` (migrating cleanly to `lake exe zsc-lsp`): authority-aware `.zs` TextMate grammar, sub-30ms diagnostics/hover/canonical formatting, bidirectional `Alt+P` `.zs` $\leftrightarrow$ `*Proofs.lean` jumping with real Lean 4 kernel CodeLens status, and a native Audit Surface sidebar TreeView—plus strict anti-sprawl guardrails.
+
 ---
 
 ## Open Questions & Unsettled Decisions

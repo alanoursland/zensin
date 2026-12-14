@@ -3,6 +3,7 @@ import Zensin.CoreSemantics
 import Zensin.VCGen
 import Zensin.CompileC
 import Zensin.Tactics
+import Zensin.AxiomAudit
 import Zensin.Generated.PageAlign
 import Zensin.Generated.PageAlignProofs
 import Zensin.Generated.FrameAllocator
