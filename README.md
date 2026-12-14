@@ -12,45 +12,72 @@ Zensin is a systems programming language built around a **proving compiler**. It
 Historically, formal verification languages have forced developers to clutter operational code with inline proof annotations, ghost variables, loop invariants, and solver hints until 70% of a file is verification scaffolding. At the same time, automated SMT-backed compilers routinely suffer from brittle, non-deterministic solver timeouts.
 
 Zensin separates **program logic** from **program verification** the exact same way modern engineering separates production code from a **test suite**:
-- **Zensin Source (`.zs`):** Clean, direct, readable systems code without mandatory proof clutter.
-- **Lean 4 Proof Suite (`.lean`):** The entire Zensin program converts faithfully into **Lean 4**, where engineers write explicit, deterministic, interactive proofs over assertions, invariants, and system-wide security properties.
+- **Zensin Source (`.zs`):** Clean, direct, readable systems code using `must(...)` as the sole compile-time proof gate (zero runtime overhead once proven; zero inline ghost-variable clutter).
+- **Lean 4 Proof Suite (`proofs/*.lean`):** Routine bit-vector and bounds obligations discharge automatically through Lean 4's kernel (`bv_decide`), while companion `proofs/*.lean` suites hold human- and AI-authored domain invariants and system-wide security theorems.
 
 ### 2. Type Systems Are Proof Systems
 Mainstream languages rely on increasingly complex static type systems (borrow checkers, lifetime annotations, trait bounds, phantom types) because their compilers *lack* a real theorem prover. Those type systems act as rigid, weakened, mandatory inline proof engines—and still fail right when systems code gets hard (forcing `unsafe` blocks at the exact security boundaries of an OS kernel, allocator, or page-table walker).
 
-Because Zensin is backed by the full expressive power of **Lean 4**, static types inside Zensin are **optional**.
-- Types serve as convenient syntactic sugar for Lean proof obligations and physical data layout—never as a bureaucratic wall blocking valid low-level architectures.
-- You can prototype rapidly with minimal annotations, then progressively harden modules with strong domain types and Lean theorems as the architecture stabilizes.
+Because Zensin is backed by the full expressive power of **Lean 4**, static types inside Zensin are **optional** predicate refinements (`pred`).
+- Types serve as convenient syntactic sugar for `must(...)` proof obligations and physical data layout—never as a bureaucratic wall blocking valid low-level architectures.
+- You can prototype rapidly with minimal annotations, then progressively harden modules with strong domain predicates and Lean theorems as the architecture stabilizes.
 
-### 3. Verified Multi-Target Compilation
-Zensin does not rely on an unverified translator that emits Lean alongside separate, disconnected code generators. Instead, Zensin's compiler pipeline is itself formalized and verified inside **Lean 4**:
+### 3. North-Star Compiler Architecture: Verified Multi-Target Lowering
+Our target architecture eliminates unverified translation gaps by hosting Zensin's authoritative IR, VC generator, and backend lowering passes directly inside **Lean 4**:
 
 ```text
-                     ┌───────────────────┐
-                     │   Zensin Source   │
-                     └─────────┬─────────┘
-                               │
-                               ▼
-                ┌─────────────────────────────┐
-                │  Zensin Core IR (in Lean 4) │◄─── Companion Lean 4 Proof Suite
-                └──────────────┬──────────────┘     (Proves Assertions & Security Invariants)
-                               │
-         ┌─────────────────────┼─────────────────────┬─────────────────────┐
-         │ (Verified)          │ (Verified)          │ (Verified)          │ (Future)
-         ▼                     ▼                     ▼                     ▼
-┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐
-│     Python      │   │  Freestanding C │   │      Rust       │   │   Native ISA    │
-│  (Simulation &  │   │  (Bare-Metal &  │   │  (Safe Systems  │   │ (RISC-V / ARM64 │
-│  Fault Fuzzing) │   │   Microkernel)  │   │    Interop)     │   │    / x86-64)    │
-└─────────────────┘   └─────────────────┘   └─────────────────┘   └─────────────────┘
+                      ┌───────────────────┐
+                      │   Zensin Source   │
+                      └─────────┬─────────┘
+                                │
+                                ▼
+                 ┌─────────────────────────────┐
+                 │  Zensin Core IR (in Lean 4) │◄─── Companion Lean 4 Proof Suite
+                 └──────────────┬──────────────┘     (Proves `must` Gates & Security Invariants)
+                                │
+          ┌─────────────────────┼─────────────────────┬─────────────────────┐
+          │ (Target: Verified)  │ (Target: Verified)  │ (Target: Verified)  │ (Future)
+          ▼                     ▼                     ▼                     ▼
+ ┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐
+ │     Python      │   │  Freestanding C │   │   #![no_std]    │   │   Native ISA    │
+ │  (Simulation &  │   │  (Bare-Metal &  │   │      Rust       │   │ (RISC-V / ARM64 │
+ │  Fault Fuzzing) │   │   Microkernel)  │   │ (Safe Interop)  │   │    / x86-64)    │
+ └─────────────────┘   └─────────────────┘   └─────────────────┘   └─────────────────┘
 ```
 
-Every backend shares the same verified lowering mechanism, backed by semantic preservation (simulation) theorems in Lean:
-- **Lean 4:** Exposes the complete semantics of the program so the proof suite can verify functional correctness, safety assertions, and authority confinement.
-- **Python:** Executes with provably equivalent semantics, serving as a rapid prototyping target and high-speed deterministic simulator/fuzzer before touching bare metal.
-- **C (Freestanding, UB-Free Subset):** Targets a strict, deterministic subset of C where every pointer access, cast, and arithmetic bound is justified by proof—turning C into a portable, memory-safe macro-assembler without Undefined Behavior.
-- **Rust:** Enables clean integration with modern systems ecosystems while preserving proven invariants across FFI boundaries.
-- **Native Machine Code (Long-Term):** Direct verified lowering to bare-metal instruction sets (such as RISC-V, ARM64, and x86-64), removing external C/Rust compilers from the Trusted Computing Base (TCB).
+- **Lean 4:** Exposes the complete deterministic state-transition semantics of the program so proof suites verify functional correctness, UB freedom, and authority confinement.
+- **Python:** High-speed deterministic 64-bit simulator, counterexample shrinker, and hardware fault-injection harness before touching bare metal.
+- **C (Freestanding, UB-Free Subset):** Strict, deterministic subset of freestanding C11 where every array index, shift, division, and `must(...)` contract is justified by proof before code emission is unlocked.
+- **Rust (`#![no_std]`):** Zero-panic (`nm -u` verified) bare-metal interop preserving proven invariants across FFI boundaries.
+- **Native Machine Code (Long-Term):** Direct verified lowering to bare-metal ISAs (starting with `rv64`), removing external C/Rust compilers from the Trusted Computing Base (TCB).
+
+---
+
+## Current Status & Trusted Computing Base (TCB) Transparency
+
+> **Early Research Preview — Expert Critique & Design Feedback Welcome.**  
+> To keep formal-methods guarantees 100% honest, the table below separates what is **already mechanized and checked inside the Lean 4 (`v4.36.0`) kernel today** from what still runs in the **unverified Python bootstrap prototype (`zsc/`)**.
+
+| Layer | Current Status | Inside TCB Today? | Details |
+| :--- | :--- | :---: | :--- |
+| **Intra-Procedural Core IR, WP VCGen & C11 Lowering** (`lean/Zensin/{AST,CoreSemantics,VCGen,CompileC}.lean`) | **Mechanized in Lean 4 (`0` `sorry`)** | **Yes (Verified)** | Total UB-trapping `execStmt`, weakest-precondition `wpStmt` (`vc_soundness`), `must`-erasing C11 lowering (`compileStmt_simulation`), and `verified_c_compilation_sound` proven in core Lean 4 (currently covers structured statements, 64-bit `BitVec` ops, `mem` loads/stores, `if`, and fuel-bounded `while`; inter-procedural calls & `#`/`@` lenses are next). |
+| **Proof-Gate Tactic & Transitive LRAT Axiom Auditor** (`lean/Zensin/{Tactics,AxiomAudit}.lean`) | **Mechanized in Lean 4** | **Yes (Kernel-Checked)** | `zs_abstract_mem` / `zs_discharge_or` produce kernel-checked proof terms; `AxiomAudit.lean` walks `Lean.collectAxioms` transitively over `ConstantInfo` and **independently re-executes `Std.Tactic.BVDecide.Reflect.verifyBVExpr`** to reject `sorryAx`, `unsafe`, or forged metaprogram axioms. |
+| **11 Freestanding `.zs` Modules & Domain Security Proofs** (`examples/`, `proofs/`, `editors/vscode-zensin/lsp_tokens.zs`) | **401 / 401 Obligations + Domain Theorems Kernel-Verified** | **Yes (Lean 4 Kernel Gate)** | Includes stateful `MemState` frame-allocator non-interference & roundtrip restoration (`proofs/FrameAllocator.lean`), capability slot isolation & 1-bit SEU trapping (`proofs/CapabilityVault.lean`), universal 64-bit Hamming(64,57) SECDED 1-bit healing & $\binom{64}{2}=2,016$-pair double-bit fault trapping (`proofs/SecdedEcc.lean`), triple-branch-skip CFI bijection (`proofs/CfiGlitchGuard.lean`), and Zensin's own LSP semantic tokenizer (`lsp_tokens.zs`). |
+| **Full-Language `.zs` Front-End, Spec Emitter & Production Codegen** (`zsc/*.py`) | **Unverified Python Bootstrap Prototype** | **Yes (Temporary Gap — Being Retired)** | Until `lean/Zensin/` gains `.zs` parsing, inter-procedural calls, and `#`/`@` reference lowering, `zsc` translates `.zs` into `build/lean/Gen/*.lean` and `#line`-mapped `.c`/`.rs` (quarantined behind `build/manifest.json` until `lake build Gate.<Mod>Gate` exits `0`). Mitigated via 3-way Csmith differential fuzzing (`Python == gcc -ffreestanding -O2 == rustc #![no_std]`) and `nm -u` zero-undefined-symbol `.o` checks. |
+| **Two-Speed Proving IDE & LSP** (`zsc/lsp.py`, `editors/vscode-zensin/`) | **Working VS Code Extension** | Outside TCB | `< 30 ms` diagnostics, obligation hovers, `< 50 ms` 64-bit counterexample shrinking, `Alt+P` `.zs` $\leftrightarrow$ `proofs/*.lean` jumping, Audit Surface anti-spec-gaming sidebar, and `lake build` kernel CodeLens. |
+
+### Quickstart (Reproduce All Proofs & Differential Tests)
+Requires Python `3.9+` (zero `pip` dependencies) and Lean 4 (`elan` / `leanprover/lean4:v4.36.0`; `gcc` and `rustc` optional for 3-way native `.o` & Csmith differential tests):
+
+```powershell
+python -m zsc build
+python -m unittest discover -s tests -v
+```
+
+### Areas Where Early Expert Feedback Is Especially Welcome
+1. **Closing the Front-End TCB in Lean 4:** Cleanest idiom in Lean 4 (`v4.36+`) for unifying fuel-bounded / functional-lens (`MemRef`) inter-procedural semantics with `Std.Tactic.BVDecide`-friendly VCs.
+2. **Composite Types (`struct`/Tuples) vs. `#`/`@` Reference Lenses:** Evaluating candidate designs in [`notes/tuple-hash-at-options.md`](notes/tuple-hash-at-options.md) that preserve 1-token `LL(1)` local disambiguation without reintroducing C pointer-aliasing opacity.
+3. **Hardware Fault-Injection Semantics:** Best formal models for reasoning about mid-execution $k$-bit memory upsets and multi-branch-skip control-flow glitches without exploding proof obligations on non-critical code.
 
 ---
 
@@ -58,8 +85,8 @@ Every backend shares the same verified lowering mechanism, backed by semantic pr
 
 Most verification systems assume an idealized hardware model where memory always returns the exact bytes last written to it. Real-world critical systems face bit-flips (cosmic rays, Rowhammer), voltage glitching, rogue DMA devices, and physical attackers modifying memory mid-execution.
 
-Zensin aims to explore **fault-aware operational semantics**, allowing proof suites and compiler passes to reason about hostile or degraded execution environments:
-- **Provable Corruption Detection:** Verifying that critical state encodings (checksummed capabilities, redundant control-flow state, shadow invariants) detect mid-execution tampering or $k$-bit faults and trigger deterministic traps within bounded steps.
+Zensin explores **fault-aware operational semantics**, allowing proof suites and compiler passes to reason about hostile or degraded execution environments:
+- **Provable Corruption Detection:** Verifying that critical state encodings (checksummed capabilities, SECDED codewords, redundant control-flow signatures) detect mid-execution tampering or $k$-bit faults and trigger deterministic self-healing or traps within bounded steps.
 - **Blast-Radius Containment:** Proving compartmentalization and non-interference boundaries so corrupted state in an untrusted zone cannot silently escalate authority or leak secrets across isolation boundaries.
 
 ---
@@ -72,7 +99,7 @@ A microkernel is the ideal forcing function for Zensin:
 1. **Small Surface Area, Maximum Consequence:** A complete separation/capability microkernel (page tables, capability space, synchronous IPC, scheduler, trap handling) fits in a few thousand lines of freestanding code—requiring zero bloat (no GC, no heavy runtime, no complex string/network stdlib).
 2. **Breaks Conventional Type Checkers:** Kernel primitives inherently involve aliasing physical frames, raw context switches, and hardware state transitions that force languages like Rust into `unsafe` blocks, yet demand airtight mathematical proof in Zensin's Lean suite.
 3. **End-to-End Multi-Target Leverage:**
-   - Run and fuzz the microkernel's capability tables, scheduler, and fault-injection models at high speed via the **Python backend**.
+   - Run and fuzz the microkernel's capability tables, scheduler, and fault-injection models at high speed via the **Python simulator**.
    - Prove crash freedom, capability confinement (unforgeable authority), and partition isolation via the **Lean 4 proof suite**.
    - Boot the exact same proven logic on bare-metal hardware / QEMU via the **freestanding C backend** (and eventually native machine code).
 
@@ -80,30 +107,25 @@ A microkernel is the ideal forcing function for Zensin:
 
 ## High-Level Strategy & Phased Roadmap
 
-### Phase 0: Core Semantics & `Zensin-0` Vertical Slice
-- Define a minimal core language (`Zensin-0`): fixed-width deterministic arithmetic, structs/arrays, explicit memory/pointer primitives, structured control flow, functions, and `assert`.
-- Embed `Zensin-0` AST and operational semantics directly inside **Lean 4**.
-- Guarantee zero Undefined Behavior by definition every operation has an explicit, deterministic mathematical meaning.
+### Phase 0: Core Semantics & `Zs-0` Vertical Slice *(In Progress)*
+- Define a minimal core language (`Zs-0`): fixed-width 64-bit deterministic arithmetic, contiguous `mem` arrays, explicit `#`/`@` reference/dereference primitives, structured control flow, `pred` contracts, functions, and `must(...)`.
+- Embed `Zs-0` AST, total UB-detecting operational semantics, WP VC generation, and C11 lowering directly inside **Lean 4**.
 
-### Phase 1: Dual Prototyping & Proving Loop (Lean + Python)
-- Build the verified translation pass from `Zensin-0` to idiomatic Lean 4 representations so writing a companion `.lean` proof suite feels natural and ergonomic.
-- Build the verified **Python backend** and prove semantic equivalence against the `Zensin-0` operational model.
-- Establish the core developer workflow: write `.zs`, execute/fuzz in Python, prove invariants in Lean.
+### Phase 1: Dual Prototyping & Proving Loop (Lean + Python + IDE) *(In Progress)*
+- Complete the Lean-hosted `.zs` front-end (`lake exe zensin`) so the verified Lean pipeline replaces the Python bootstrap translator (`zsc/`) in the Trusted Computing Base, retaining Python `zsc/` strictly outside the TCB as the high-speed Csmith differential fuzzer and fault simulator.
+- Maintain the two-speed developer workflow (`vscode-zensin`): `< 30 ms` diagnostics & 64-bit counterexample shrinking on edit, backed by background Lean 4 kernel + LRAT proof gating on save.
 
-### Phase 2: Bare-Metal Systems Backend (Freestanding C & Rust)
-- Formalize a strict, deterministic target subset of freestanding C (and Rust).
-- Prove semantic preservation from `Zensin-0` down to emitted C/Rust code, eliminating Undefined Behavior by construction.
-- Introduce optional type/layout annotations as ergonomic sugar that compiles straight into Lean proof obligations and unboxed machine representations.
+### Phase 2: Composite Data Layouts & Multi-File Modules
+- Settle 1-token unambiguous composite records/tuples (`struct`/slices) and their clean interaction with `#`/`@` functional lenses (`MemRef`).
+- Add explicit multi-file `import` / module composition with compositional cross-module contract verification.
 
-### Phase 3: The Microkernel Crucible
-- Implement core microkernel subsystems in Zensin: physical frame allocator, page-table management, capability derivation/revocation, IPC endpoints, and preemptive scheduling.
-- Simulate hardware interrupts and mid-execution memory faults using the Python backend harness.
-- Prove memory safety, authority confinement, and corruption-detection invariants in the kernel's Lean 4 proof suite.
-- Boot the generated freestanding C microkernel + minimal ISA trap stubs on QEMU (targeting RISC-V / ARM64 first).
+### Phase 3: The Microkernel Crucible (`rv64` Bare-Metal Boot)
+- Unify Zensin's physical frame allocator, Sv39 page-table walker, SECDED capability vault, synchronous IPC endpoints, and RISC-V trap handler into a single bootable microkernel image.
+- Prove end-to-end kernel invariants (frame disjointness, capability unforgeability, partition non-interference) in `proofs/` and boot on `qemu-system-riscv64`.
 
-### Phase 4: Native Verified Codegen & Fault-Resilient Lowering
-- Lower Zensin Core IR directly to verified machine code (starting with RISC-V), eliminating third-party C compilers from the Trusted Computing Base.
-- Formalize fault-injection semantics in Lean to verify automated compiler mitigations against mid-execution memory corruption.
+### Phase 4: Native Verified Codegen & Compiler-Inserted Fault Hardening
+- Lower Zensin Core IR directly to verified machine code (starting with `RV64I`/`RV64GC`), removing external C compilers (`gcc`/`clang`) from the TCB.
+- Formalize hardware fault-injection semantics inside Lean 4 to verify automated compiler passes for mid-execution corruption detection.
 
 ---
 
