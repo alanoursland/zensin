@@ -187,7 +187,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
 
                 # 3. Matching `namespace X` / `section X` ... `end X` stack
                 scope_stack = []
-                for sc_m in re.finditer(r"(?m)^\s*(namespace|section|end)\s+([A-Za-z0-9_.]+)", clean):
+                for sc_m in re.finditer(r"(?m)^[ \t]*(namespace|section|end)[ \t]+([A-Za-z0-9_.]+)", clean):
                     kw, sc_name = sc_m.group(1), sc_m.group(2)
                     if kw in ("namespace", "section"):
                         scope_stack.append(sc_name)
@@ -343,9 +343,12 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         build_targets = ["Zensin", *[f"+{m}" for m in proof_mods], *[f"+{g}" for g in gate_mods]]
 
         build_res = subprocess.run(
-            [str(lake_bin), "--dir", str(ROOT_DIR), "build", *build_targets],
+            [str(lake_bin), "build", *build_targets],
+            cwd=str(ROOT_DIR),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(
@@ -355,10 +358,18 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         )
 
         core_pure_theorems = (
+            "Zensin.State.readRef_writeRef_same",
+            "Zensin.State.readRef_writeRef_other",
             "Zensin.vc_soundness",
             "Zensin.compileExpr_correct",
+            "Zensin.compileExprList_correct",
+            "Zensin.compileCallee_correct",
             "Zensin.compileStmt_simulation",
             "Zensin.verified_c_compilation_sound",
+            "Zensin.anfExpr_sound",
+            "Zensin.anfCallee_sound",
+            "Zensin.anfExprList_sound",
+            "Zensin.anf_c_left_to_right_sound",
         )
         authored_theorems = (
             "Proofs.FrameAllocator.alloc_specific_frame_oom_when_taken",
@@ -393,10 +404,13 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
 
         harness = "\n".join(imports) + "\n\n" + "\n".join(eval_cmds) + "\n"
         ax_res = subprocess.run(
-            [str(lake_bin), "--dir", str(ROOT_DIR), "env", str(lean_bin), "--stdin"],
+            [str(lake_bin), "env", str(lean_bin), "--stdin"],
+            cwd=str(ROOT_DIR),
             input=harness,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         combined = ax_res.stdout + "\n" + ax_res.stderr
@@ -421,6 +435,174 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                             FOUNDATIONAL_LEAN_AXIOMS,
                             f"Compiler core theorem {target} must not depend on reflection axiom '{ax}'",
                         )
+
+    @unittest.skipIf(GCC_BIN is None, "gcc missing")
+    def test_milestone_a_verified_lean_core_multi_function_module_proof_and_c11_gcc(self) -> None:
+        """Milestone A End-to-End Gate:
+        Exercises multi-function `Zensin.ModuleIR` (`const`, `mem`, `pred`, `ext fn`, direct calls,
+        `#local` & `#mem[idx]` `MemRef` lenses, and `Zensin.anfStmt` left-to-right nested call
+        lowering) inside Lean 4:
+        1. Evaluates both `execStmt` and `execCStmt (compileModule demoMod)` in Lean 4 and checks
+           exact left-to-right simulation (`(bump_ref(#acc, 10) * 100) + bump_ref(#acc, 20) == 515`).
+        2. Emits Freestanding C11 directly from Lean 4 (`Zensin.emitVerifiedModuleC11`), verifies
+           `pred` and `must` are 100% erased, compiles with `gcc -std=c11 -Wall -Wextra -Werror -pedantic`,
+           and confirms the native binary produces identical results (`550`, `slots[2] == 35`).
+        """
+        toolchain = find_lean_toolchain()
+        self.assertIsNotNone(toolchain)
+        assert toolchain is not None
+        lake_bin, lean_bin = toolchain
+        subprocess.run(
+            [str(lake_bin), "build", "Zensin"],
+            cwd=str(ROOT_DIR),
+            check=True,
+            capture_output=True,
+        )
+
+        lean_driver = """import Zensin
+
+open Zensin
+
+def bumpRefFn : FnIR :=
+  { name := "bump_ref"
+    params := [{ name := "p", ty := .ptr .u64 }, { name := "delta", ty := .u64 }]
+    retType := some .u64
+    body := Stmt.ofList [
+      .letBind "prev" (.deref (.var "p")) .u64,
+      .storeDeref (.var "p") (.binary .add (.var "prev") (.var "delta")),
+      .ret (some (.var "prev"))
+    ] }
+
+def entrySurfaceBody : SurfaceStmt :=
+  .seq (.must (.predCall "ValidIdx" [.var "idx" .u64]))
+  (.seq (.letBind "seed" (.call .u64 (.direct "hw_read_seed") [.wordLit 1#64]) .u64)
+  (.seq (.letBind "acc" (.binary .bitAnd (.var "seed" .u64) (.constVar "MASK" .u64)) .u64)
+  (.seq (.letBind "pair_sum"
+          (.binary .add
+            (.binary .mul
+              (.call .u64 (.direct "bump_ref") [.refVar "acc" .u64, .wordLit 10#64])
+              (.wordLit 100#64))
+            (.call .u64 (.direct "bump_ref") [.refVar "acc" .u64, .wordLit 20#64]))
+          .u64)
+  (.seq (.exprCall (some .u64) (.direct "bump_ref")
+          [.refMem "slots" (.var "idx" .u64) .u64, .var "acc" .u64])
+        (.ret (some (.binary .add (.var "pair_sum" .u64) (.memLoad "slots" (.var "idx" .u64) .u64))))))))
+
+def entryFn : FnIR :=
+  { name := "entry"
+    params := [{ name := "idx", ty := .u64 }]
+    retType := some .u64
+    body := (anfStmt 0 entrySurfaceBody).1 }
+
+def demoMod : ModuleIR :=
+  { consts := [{ name := "MASK", ty := .u64, value := .wordLit 0xFF#64 }]
+    mems   := [{ name := "slots", size := 4#64, elemType := .u64 }]
+    preds  := [{ name := "ValidIdx",
+                 params := [{ name := "i", ty := .u64 }],
+                 body := .binary .lt (.var "i") (.wordLit 4#64) }]
+    extFns := [{ name := "hw_read_seed",
+                 params := [{ name := "ch", ty := .u64 }],
+                 retName := some "seed",
+                 retType := some .u64,
+                 preCond := some (.binary .lt (.var "ch") (.wordLit 2#64)),
+                 postCond := some (.binary .le (.var "seed") (.wordLit 0xFF#64)) }]
+    fns    := [bumpRefFn, entryFn] }
+
+def mockExt : ExtOracle := fun fnName args st =>
+  if fnName == "hw_read_seed" then
+    match args with
+    | [.word ch] => some (some (.word (ch + 4#64)), st)
+    | _ => none
+  else
+    none
+
+#eval show IO Unit from do
+  let some st0 := initModuleState demoMod
+    | throw (IO.userError "initModuleState failed")
+  let callSt : Stmt := .callStmt (.letVar "res" .u64) (.direct "entry") [.wordLit 2#64]
+  let zOut := execStmt demoMod mockExt 16 st0 callSt
+  let cOut := execCStmt (compileModule demoMod) mockExt 16 st0 (compileStmt demoMod callSt)
+  match zOut, cOut with
+  | .next sZ, .next sC =>
+      if sZ.vars "res" != some (.word 550#64) || sC.vars "res" != some (.word 550#64) then
+        throw (IO.userError "unexpected return value")
+      if sZ.mem "slots" 2#64 != 35#64 || sC.mem "slots" 2#64 != 35#64 then
+        throw (IO.userError "unexpected mem state")
+  | _, _ =>
+      throw (IO.userError "simulation did not terminate normally")
+  IO.println "===BEGIN_LEAN_C11==="
+  IO.println (emitVerifiedModuleC11 demoMod)
+  IO.println "===END_LEAN_C11==="
+"""
+        proc = subprocess.run(
+            [str(lake_bin), "env", str(lean_bin), "--stdin"],
+            cwd=str(ROOT_DIR),
+            input=lean_driver,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Lean 4 Milestone A driver failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+        m = re.search(
+            r"===BEGIN_LEAN_C11===\s*(.*?)\s*===END_LEAN_C11===",
+            proc.stdout,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, f"Missing C11 output block:\n{proc.stdout}")
+        assert m is not None
+        emitted_c11 = m.group(1)
+
+        # `pred ValidIdx` and `must(...)` must be 100% erased from the C11 translation unit!
+        self.assertNotIn("ValidIdx", emitted_c11)
+        self.assertNotIn("must", emitted_c11)
+        self.assertIn("extern uint64_t hw_read_seed(uint64_t ZS_UNUSED ch);", emitted_c11)
+
+        c_harness = (
+            emitted_c11
+            + "\n#include <stdio.h>\n#include <inttypes.h>\n"
+            + "uint64_t hw_read_seed(uint64_t ch) { return ch + 4ULL; }\n"
+            + "int main(void) {\n"
+            + "    uint64_t r = entry(2ULL);\n"
+            + '    printf("%" PRIu64 " %" PRIu64 "\\n", r, slots[2]);\n'
+            + "    return 0;\n"
+            + "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            c_file = Path(tmpdir) / "lean_emitted.c"
+            exe_file = Path(tmpdir) / "lean_emitted.exe"
+            c_file.write_text(c_harness, encoding="utf-8")
+            gcc_proc = subprocess.run(
+                [
+                    GCC_BIN,
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pedantic",
+                    "-O2",
+                    str(c_file),
+                    "-o",
+                    str(exe_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                gcc_proc.returncode,
+                0,
+                f"GCC rejected Lean-emitted Freestanding C11:\n{gcc_proc.stderr}\nCode:\n{c_harness}",
+            )
+            run_out = subprocess.run(
+                [str(exe_file)], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            self.assertEqual(run_out, "550 35")
 
     @unittest.skipIf(GCC_BIN is None or RUSTC_BIN is None, "gcc or rustc missing")
     def test_multi_seed_csmith_soak_across_3_independent_seeds(self) -> None:
