@@ -567,15 +567,15 @@ class SemanticAnalyzer:
                         )
 
             elif isinstance(st, AssignStmt):
-                rhs_t = self._infer_expr_type(
-                    st.value, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
-                )
                 rhs_is_pure = self._is_pure_value_expr(st.value)
-                if not rhs_is_pure:
-                    curr_assumptions = self._invalidate_mutable_assumptions(
-                        curr_assumptions, curr_env, contract
-                    )
                 if isinstance(st.target, Ident):
+                    rhs_t = self._infer_expr_type(
+                        st.value, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
+                    )
+                    if not rhs_is_pure:
+                        curr_assumptions = self._invalidate_mutable_assumptions(
+                            curr_assumptions, curr_env, contract
+                        )
                     name = st.target.name
                     if name in self.consts:
                         raise SemanticError(f"Cannot assign to constant '{name}'", st.span)
@@ -607,6 +607,13 @@ class SemanticAnalyzer:
                         curr_assumptions = self._invalidate_mutable_assumptions(
                             curr_assumptions, curr_env, contract
                         )
+                    rhs_t = self._infer_expr_type(
+                        st.value, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
+                    )
+                    if not rhs_is_pure:
+                        curr_assumptions = self._invalidate_mutable_assumptions(
+                            curr_assumptions, curr_env, contract
+                        )
                     if isinstance(st.target.base, Ident) and st.target.base.name in self.mems:
                         mem_name = st.target.base.name
                         contract.writes_mem.add(mem_name)
@@ -622,6 +629,17 @@ class SemanticAnalyzer:
                     ptr_t = self._infer_expr_type(
                         st.target.operand, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
                     )
+                    if not self._is_pure_value_expr(st.target.operand):
+                        curr_assumptions = self._invalidate_mutable_assumptions(
+                            curr_assumptions, curr_env, contract
+                        )
+                    rhs_t = self._infer_expr_type(
+                        st.value, curr_env, curr_assigned, contract, tuple(curr_assumptions), add_obligation
+                    )
+                    if not rhs_is_pure:
+                        curr_assumptions = self._invalidate_mutable_assumptions(
+                            curr_assumptions, curr_env, contract
+                        )
                     if not isinstance(ptr_t, RefType):
                         raise SemanticError(
                             f"Cannot dereference-assign '@{format_expr(st.target.operand)}' of non-hash type '{format_type(ptr_t)}'",

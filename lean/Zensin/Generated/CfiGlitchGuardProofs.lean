@@ -16,11 +16,11 @@ theorem authorize_privileged_op_ob_0_proof : authorize_privileged_op_ob_0_Prop :
 theorem authorize_privileged_op_ob_1_proof : authorize_privileged_op_ob_1_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (76:53): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
+/-- Discharges [UB_BOUNDS] (76:28): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
 theorem authorize_privileged_op_ob_2_proof : authorize_privileged_op_ob_2_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (76:28): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
+/-- Discharges [UB_BOUNDS] (76:53): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
 theorem authorize_privileged_op_ob_3_proof : authorize_privileged_op_ob_3_Prop := by
   zs_discharge
 
@@ -44,11 +44,11 @@ theorem authorize_under_triple_branch_skip_glitch_ob_0_proof : authorize_under_t
 theorem authorize_under_triple_branch_skip_glitch_ob_1_proof : authorize_under_triple_branch_skip_glitch_ob_1_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (108:53): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
+/-- Discharges [UB_BOUNDS] (108:28): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
 theorem authorize_under_triple_branch_skip_glitch_ob_2_proof : authorize_under_triple_branch_skip_glitch_ob_2_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (108:28): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
+/-- Discharges [UB_BOUNDS] (108:53): Index in bounds '0 < 1' for 'glitch_trap_counter' -/
 theorem authorize_under_triple_branch_skip_glitch_ob_3_proof : authorize_under_triple_branch_skip_glitch_ob_3_Prop := by
   zs_discharge
 
@@ -79,5 +79,6 @@ theorem verified_module : CfiGlitchGuard.ProofSuite where
   authorize_under_triple_branch_skip_glitch_ob_4_holds := authorize_under_triple_branch_skip_glitch_ob_4_proof
   authorize_under_triple_branch_skip_glitch_ob_5_holds := authorize_under_triple_branch_skip_glitch_ob_5_proof
   authorize_under_triple_branch_skip_glitch_ob_6_holds := authorize_under_triple_branch_skip_glitch_ob_6_proof
+
 
 end CfiGlitchGuardProofs

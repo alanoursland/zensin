@@ -132,11 +132,11 @@ theorem secded_encode_ob_5_proof : secded_encode_ob_5_Prop := by
 theorem secded_encode_ob_6_proof : secded_encode_ob_6_Prop := by
   zs_discharge
 
-/-- Discharges [CALL_PRECOND] (92:36): Precondition 'ValidData57(payload)' for call to 'secded_encode' -/
+/-- Discharges [UB_BOUNDS] (92:14): Index in bounds 'slot < 16' for 'ecc_vault' -/
 theorem vault_store_cap_ob_0_proof : vault_store_cap_ob_0_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (92:14): Index in bounds 'slot < 16' for 'ecc_vault' -/
+/-- Discharges [CALL_PRECOND] (92:36): Precondition 'ValidData57(payload)' for call to 'secded_encode' -/
 theorem vault_store_cap_ob_1_proof : vault_store_cap_ob_1_Prop := by
   zs_discharge
 
@@ -144,11 +144,11 @@ theorem vault_store_cap_ob_1_proof : vault_store_cap_ob_1_Prop := by
 theorem vault_read_and_heal_ob_0_proof : vault_read_and_heal_ob_0_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (102:33): Index in bounds '0 < 3' for 'ecc_stats' -/
+/-- Discharges [UB_BOUNDS] (102:18): Index in bounds '0 < 3' for 'ecc_stats' -/
 theorem vault_read_and_heal_ob_1_proof : vault_read_and_heal_ob_1_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (102:18): Index in bounds '0 < 3' for 'ecc_stats' -/
+/-- Discharges [UB_BOUNDS] (102:33): Index in bounds '0 < 3' for 'ecc_stats' -/
 theorem vault_read_and_heal_ob_2_proof : vault_read_and_heal_ob_2_Prop := by
   zs_discharge
 
@@ -164,19 +164,19 @@ theorem vault_read_and_heal_ob_4_proof : vault_read_and_heal_ob_4_Prop := by
 theorem vault_read_and_heal_ob_5_proof : vault_read_and_heal_ob_5_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (113:33): Index in bounds '1 < 3' for 'ecc_stats' -/
+/-- Discharges [UB_BOUNDS] (113:18): Index in bounds '1 < 3' for 'ecc_stats' -/
 theorem vault_read_and_heal_ob_6_proof : vault_read_and_heal_ob_6_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (113:18): Index in bounds '1 < 3' for 'ecc_stats' -/
+/-- Discharges [UB_BOUNDS] (113:33): Index in bounds '1 < 3' for 'ecc_stats' -/
 theorem vault_read_and_heal_ob_7_proof : vault_read_and_heal_ob_7_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (119:29): Index in bounds '2 < 3' for 'ecc_stats' -/
+/-- Discharges [UB_BOUNDS] (119:14): Index in bounds '2 < 3' for 'ecc_stats' -/
 theorem vault_read_and_heal_ob_8_proof : vault_read_and_heal_ob_8_Prop := by
   zs_discharge
 
-/-- Discharges [UB_BOUNDS] (119:14): Index in bounds '2 < 3' for 'ecc_stats' -/
+/-- Discharges [UB_BOUNDS] (119:29): Index in bounds '2 < 3' for 'ecc_stats' -/
 theorem vault_read_and_heal_ob_9_proof : vault_read_and_heal_ob_9_Prop := by
   zs_discharge
 
@@ -224,5 +224,6 @@ theorem verified_module : SecdedEcc.ProofSuite where
   vault_read_and_heal_ob_7_holds := vault_read_and_heal_ob_7_proof
   vault_read_and_heal_ob_8_holds := vault_read_and_heal_ob_8_proof
   vault_read_and_heal_ob_9_holds := vault_read_and_heal_ob_9_proof
+
 
 end SecdedEccProofs

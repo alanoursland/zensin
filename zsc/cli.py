@@ -15,7 +15,7 @@ from .fuzzer import fuzz_program
 from .grow import GrowError, grow_source
 from .lexer import LexError
 from .parser import ParseError, parse
-from .printer import print_program
+from .printer import format_source_preserving_comments, print_program
 from .sema import SemanticError, analyze
 from .verify_lite import verify_lite
 
@@ -38,8 +38,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_check = sub.add_parser("check", help="Parse, typecheck, check definite assignment, and extract obligations")
     p_check.add_argument("source", type=Path)
 
-    p_print = sub.add_parser("print", help="Format .zs source canonically via invertible pretty-printer")
+    p_print = sub.add_parser("print", help="Format .zs source canonically while preserving comments")
     p_print.add_argument("source", type=Path)
+    p_print.add_argument("--strip-comments", action="store_true", help="Emit pure AST without comments")
 
     p_grow = sub.add_parser("grow", help="Expand higher-level .zsg (bitfield / table) source into pure Zs-0")
     p_grow.add_argument("source", type=Path)
@@ -108,7 +109,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         prog = parse(src_text)
         if args.cmd == "print":
-            sys.stdout.write(print_program(prog))
+            if args.strip_comments:
+                sys.stdout.write(print_program(prog))
+            else:
+                sys.stdout.write(format_source_preserving_comments(src_text))
             return 0
 
         checked = analyze(prog)
@@ -185,7 +189,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd in ("emit-c", "emit-rs"):
             total_obs = sum(len(c.obligations) for c in checked.fn_contracts.values())
-            if total_obs > 0 and not args.unverified:
+            if not args.unverified and (total_obs > 0 or args.proofs is not None):
                 if args.proofs is None:
                     print(
                         f"COMPILATION GATE LOCKED: {args.source} has {total_obs} proof obligation(s). "

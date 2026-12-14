@@ -43,7 +43,12 @@ from .codegen_py import load_python_module
 from .grow import GrowError, grow_source
 from .lexer import LexError, Token, tokenize
 from .parser import ParseError, parse
-from .printer import format_expr, format_param, format_type, print_program
+from .printer import (
+    format_expr,
+    format_param,
+    format_source_preserving_comments,
+    format_type,
+)
 from .sema import CheckedProgram, FnContract, ProofObligation, SemanticError, analyze
 from .verify_lite import VerifyLiteSummary, verify_lite
 
@@ -437,35 +442,61 @@ class ZensinLanguageServer:
     # Speed 2: Two-Stage Verification (Fast Falsify -> Real Lean 4 Kernel)
     # -----------------------------------------------------------------------
 
-    def _resolve_lean_workspace(self, zs_path: Optional[Path]) -> Path:
+    def _resolve_lean_workspace(self, zs_path: Optional[Path]) -> Optional[Path]:
+        """Resolves a Lake workspace belonging to `zs_path`'s own project tree.
+        Never falls back to the compiler's own `ROOT_DIR / "lean"` for external projects,
+        preventing cross-project filename collisions.
+        """
         if self.lean_workspace_override:
             cand = Path(self.lean_workspace_override)
             if not cand.is_absolute():
                 cand = self.workspace_root / cand
             if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
-                return cand
-        start = zs_path.parent if zs_path is not None else self.workspace_root
-        for anc in [start, *start.parents]:
+                return cand.resolve()
+
+        if zs_path is None:
+            return None
+
+        resolved_zs = zs_path.resolve()
+        for anc in [resolved_zs.parent, *resolved_zs.parents]:
+            if (anc / "lakefile.lean").is_file() or (anc / "lakefile.toml").is_file():
+                return anc
             cand = anc / "lean"
             if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
                 return cand
-        return ROOT_DIR / "lean"
+        return None
 
     def _resolve_companion_lean_paths(self, uri: str) -> Tuple[str, Path, Path, str]:
-        """Returns `(module_name, spec_lean_path, proofs_lean_path, import_prefix)`."""
+        """Returns `(module_name, spec_lean_path, proofs_lean_path, import_prefix)`.
+        Isolates external projects (and duplicate-stem files outside canonical directories)
+        into their own directory so they can never overwrite compiler or sibling specs.
+        """
         zs_path = uri_to_path(uri)
         stem = zs_path.stem if zs_path is not None else "ZsModule"
         mod_name = _to_lean_module_name(stem)
         lean_ws = self._resolve_lean_workspace(zs_path)
-        gen_dir = lean_ws / "Zensin" / "Generated"
-        if gen_dir.is_dir():
-            return (
-                mod_name,
-                gen_dir / f"{mod_name}.lean",
-                gen_dir / f"{mod_name}Proofs.lean",
-                "Zensin.Generated.",
-            )
-        base_dir = zs_path.parent if zs_path is not None else self.workspace_root
+
+        if lean_ws is not None and zs_path is not None:
+            gen_dir = lean_ws / "Zensin" / "Generated"
+            if gen_dir.is_dir():
+                project_root = lean_ws.parent
+                resolved_zs = zs_path.resolve()
+                # Check if another canonical `.zs` file in `examples/` or `editors/vscode-zensin/`
+                # already owns `gen_dir / <Mod>.lean` to prevent intra-project collisions too.
+                canonical_owners = [
+                    (project_root / "examples" / f"{zs_path.name}").resolve(),
+                    (project_root / "editors" / "vscode-zensin" / f"{zs_path.name}").resolve(),
+                ]
+                existing_owner = next((p for p in canonical_owners if p.is_file()), None)
+                if existing_owner is None or existing_owner == resolved_zs:
+                    return (
+                        mod_name,
+                        gen_dir / f"{mod_name}.lean",
+                        gen_dir / f"{mod_name}Proofs.lean",
+                        "Zensin.Generated.",
+                    )
+
+        base_dir = zs_path.resolve().parent if zs_path is not None else self.workspace_root
         return (
             mod_name,
             base_dir / f"{mod_name}.lean",
@@ -726,10 +757,10 @@ class ZensinLanguageServer:
 
     def _fn_verification_badge(self, state: DocumentState, fc: FnContract) -> str:
         n = len(fc.obligations)
-        if n == 0:
-            return "0 obligations (trivially total)"
         if state.lean_audit is not None and state.lean_audit.passed and state.lean_audit.kernel_verified:
             return f"✓ {n}/{n} Lean 4 Kernel Verified"
+        if n == 0:
+            return "0 extracted obligations (Lean 4 kernel not yet run)"
         if state.verify_lite_summary is not None:
             fn_verdicts = [
                 v for v in state.verify_lite_summary.verdicts if v.obligation.fn_name == fc.name
@@ -896,7 +927,7 @@ class ZensinLanguageServer:
         state = self._get_or_load_doc(uri)
         if state is None or state.program is None:
             return []
-        formatted = print_program(state.program)
+        formatted = format_source_preserving_comments(state.text)
         if formatted == state.text:
             return []
         lines = state.text.splitlines()
@@ -944,9 +975,7 @@ class ZensinLanguageServer:
                 "end": {"line": ln0, "character": len(d.name)},
             }
             n_obs = len(fc.obligations)
-            if n_obs == 0:
-                status_title = "0 Obligations (Total)"
-            elif la is not None and la.passed and la.kernel_verified:
+            if la is not None and la.passed and la.kernel_verified:
                 status_title = f"✓ {n_obs}/{n_obs} Lean 4 Kernel Verified"
             elif la is not None and not la.passed:
                 status_title = (
@@ -954,6 +983,8 @@ class ZensinLanguageServer:
                     if la.stale_spec
                     else f"⚠ Lean 4 Kernel Proof Failed ({n_obs} obs)"
                 )
+            elif n_obs == 0:
+                status_title = "0 Obligations (Unverified — Save/Sync to Run Lean 4 Kernel)"
             else:
                 status_title = f"Pre-checked ({n_obs} obs — Save to Run Lean 4 Kernel Gate)"
 
@@ -1168,11 +1199,10 @@ class ZensinLanguageServer:
                 "cSource": "/* Cannot emit C11 preview: fix syntax or semantic errors in .zs first. */\n",
             }
         c_body = emit_c(state.checked)
-        total_obs = sum(len(c.obligations) for c in state.checked.fn_contracts.values())
         la = state.lean_audit
-        is_kernel_verified = (total_obs == 0) or (
-            la is not None and la.passed and la.kernel_verified
-        )
+        # Strict Truth Rule: NEVER label C11 output as Lean 4 Kernel Verified unless
+        # the real Lean 4 kernel actually ran and verified the module (even when 0 obligations)!
+        is_kernel_verified = bool(la is not None and la.passed and la.kernel_verified)
         if is_kernel_verified:
             banner = (
                 "/* =========================================================================\n"

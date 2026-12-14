@@ -278,27 +278,27 @@ abbrev secded_encode_ob_6_Prop : Prop :=
   ∀ (payload : Word) (base : Word) (p1 : Word) (p2 : Word) (p4 : Word) (p8 : Word) (p16 : Word),
     ((ValidData57 payload) = true) → ((base == (scatter_57_to_64 payload)) = true) → ((p1 == ((parity64 (base &&& SYN_MASK_0)) <<< (1#64))) = true) → ((p2 == ((parity64 (base &&& SYN_MASK_1)) <<< (2#64))) = true) → ((p4 == ((parity64 (base &&& SYN_MASK_2)) <<< (4#64))) = true) → ((p8 == ((parity64 (base &&& SYN_MASK_3)) <<< (8#64))) = true) → ((p16 == ((parity64 (base &&& SYN_MASK_4)) <<< (0x10#64))) = true) → (((0x20#64) < (0x40#64)) = true)
 
-/-- [CALL_PRECOND] at 92:36: Precondition 'ValidData57(payload)' for call to 'secded_encode' -/
+/-- [UB_BOUNDS] at 92:14: Index in bounds 'slot < 16' for 'ecc_vault' -/
 abbrev vault_store_cap_ob_0_Prop : Prop :=
   ∀ (slot : Word) (payload : Word),
-    ((ValidVaultSlot slot) = true) → ((ValidData57 payload) = true) → ((ValidData57 payload) = true)
+    ((ValidVaultSlot slot) = true) → ((ValidData57 payload) = true) → ((slot < (0x10#64)) = true)
 
-/-- [UB_BOUNDS] at 92:14: Index in bounds 'slot < 16' for 'ecc_vault' -/
+/-- [CALL_PRECOND] at 92:36: Precondition 'ValidData57(payload)' for call to 'secded_encode' -/
 abbrev vault_store_cap_ob_1_Prop : Prop :=
   ∀ (slot : Word) (payload : Word),
-    ((ValidVaultSlot slot) = true) → ((ValidData57 payload) = true) → ((slot < (0x10#64)) = true)
+    ((ValidVaultSlot slot) = true) → ((ValidData57 payload) = true) → ((ValidData57 payload) = true)
 
 /-- [UB_BOUNDS] at 96:23: Index in bounds 'slot < 16' for 'ecc_vault' -/
 abbrev vault_read_and_heal_ob_0_Prop : Prop :=
   ∀ (slot : Word),
     ((ValidVaultSlot slot) = true) → ((slot < (0x10#64)) = true)
 
-/-- [UB_BOUNDS] at 102:33: Index in bounds '0 < 3' for 'ecc_stats' -/
+/-- [UB_BOUNDS] at 102:18: Index in bounds '0 < 3' for 'ecc_stats' -/
 abbrev vault_read_and_heal_ob_1_Prop : Prop :=
   ∀ (slot : Word) (out_payload : Word) (cw : Word) (syn : Word) (ov_p : Word),
     ((ValidVaultSlot slot) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → (((ov_p == (0#64)) && (syn == (0#64))) = true) → ((out_payload == (gather_64_to_57 cw)) = true) → (((0#64) < (3#64)) = true)
 
-/-- [UB_BOUNDS] at 102:18: Index in bounds '0 < 3' for 'ecc_stats' -/
+/-- [UB_BOUNDS] at 102:33: Index in bounds '0 < 3' for 'ecc_stats' -/
 abbrev vault_read_and_heal_ob_2_Prop : Prop :=
   ∀ (slot : Word) (out_payload : Word) (cw : Word) (syn : Word) (ov_p : Word),
     ((ValidVaultSlot slot) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → (((ov_p == (0#64)) && (syn == (0#64))) = true) → ((out_payload == (gather_64_to_57 cw)) = true) → (((0#64) < (3#64)) = true)
@@ -318,22 +318,22 @@ abbrev vault_read_and_heal_ob_5_Prop : Prop :=
   ∀ (mem : MemState) (slot : Word) (cw : Word) (syn : Word) (ov_p : Word) (healed_cw : Word),
     ((ValidVaultSlot slot) = true) → ((cw == (mem.ecc_vault slot)) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → ((!((ov_p == (0#64)) && (syn == (0#64)))) = true) → ((ov_p == (1#64)) = true) → ((syn < (0x40#64)) = true) → ((healed_cw == (cw ^^^ ((1#64) <<< syn))) = true) → ((slot < (0x10#64)) = true)
 
-/-- [UB_BOUNDS] at 113:33: Index in bounds '1 < 3' for 'ecc_stats' -/
+/-- [UB_BOUNDS] at 113:18: Index in bounds '1 < 3' for 'ecc_stats' -/
 abbrev vault_read_and_heal_ob_6_Prop : Prop :=
   ∀ (slot : Word) (out_payload : Word) (cw : Word) (syn : Word) (ov_p : Word) (healed_cw : Word),
     ((ValidVaultSlot slot) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → ((!((ov_p == (0#64)) && (syn == (0#64)))) = true) → ((ov_p == (1#64)) = true) → ((syn < (0x40#64)) = true) → ((healed_cw == (cw ^^^ ((1#64) <<< syn))) = true) → ((out_payload == (gather_64_to_57 healed_cw)) = true) → (((1#64) < (3#64)) = true)
 
-/-- [UB_BOUNDS] at 113:18: Index in bounds '1 < 3' for 'ecc_stats' -/
+/-- [UB_BOUNDS] at 113:33: Index in bounds '1 < 3' for 'ecc_stats' -/
 abbrev vault_read_and_heal_ob_7_Prop : Prop :=
   ∀ (slot : Word) (out_payload : Word) (cw : Word) (syn : Word) (ov_p : Word) (healed_cw : Word),
     ((ValidVaultSlot slot) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → ((!((ov_p == (0#64)) && (syn == (0#64)))) = true) → ((ov_p == (1#64)) = true) → ((syn < (0x40#64)) = true) → ((healed_cw == (cw ^^^ ((1#64) <<< syn))) = true) → ((out_payload == (gather_64_to_57 healed_cw)) = true) → (((1#64) < (3#64)) = true)
 
-/-- [UB_BOUNDS] at 119:29: Index in bounds '2 < 3' for 'ecc_stats' -/
+/-- [UB_BOUNDS] at 119:14: Index in bounds '2 < 3' for 'ecc_stats' -/
 abbrev vault_read_and_heal_ob_8_Prop : Prop :=
   ∀ (slot : Word) (out_payload : Word) (cw : Word) (syn : Word) (ov_p : Word),
     ((ValidVaultSlot slot) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → ((!((ov_p == (0#64)) && (syn == (0#64)))) = true) → ((!(ov_p == (1#64))) = true) → ((out_payload == (0#64)) = true) → (((2#64) < (3#64)) = true)
 
-/-- [UB_BOUNDS] at 119:14: Index in bounds '2 < 3' for 'ecc_stats' -/
+/-- [UB_BOUNDS] at 119:29: Index in bounds '2 < 3' for 'ecc_stats' -/
 abbrev vault_read_and_heal_ob_9_Prop : Prop :=
   ∀ (slot : Word) (out_payload : Word) (cw : Word) (syn : Word) (ov_p : Word),
     ((ValidVaultSlot slot) = true) → ((syn == (secded_syndrome cw)) = true) → ((syn < (0x40#64)) = true) → ((ov_p == (parity64 cw)) = true) → ((ov_p <= (1#64)) = true) → ((!((ov_p == (0#64)) && (syn == (0#64)))) = true) → ((!(ov_p == (1#64))) = true) → ((out_payload == (0#64)) = true) → (((2#64) < (3#64)) = true)

@@ -1720,66 +1720,77 @@ def sync_lean_proof_file(
 
     wanted_by_id: Dict[str, ProofObligation] = {ob.id: ob for ob in all_obs}
 
-    # Locate `theorem verified_module` ... `end <Module>Proofs`
-    vm_match = re.search(
-        r"(?m)^(?:/--[^\n]*-/\s*\n)?\s*(?:theorem|def)\s+verified_module\b",
+    # Separate `end <Module>Proofs` and anything after it so trailing content is 100% preserved
+    end_match = re.search(
+        rf"(?m)^\s*end\s+{re.escape(module_name)}Proofs\b.*",
         existing_proof_text,
     )
-    if vm_match is None:
-        # Fallback: append before `end <Module>Proofs`
-        end_match = re.search(
-            rf"(?m)^\s*end\s+{re.escape(module_name)}Proofs\b",
-            existing_proof_text,
-        )
-        prefix_body = (
-            existing_proof_text[: end_match.start()]
-            if end_match is not None
-            else existing_proof_text
-        )
+    if end_match is not None:
+        inside_ns = existing_proof_text[: end_match.start()]
+        post_ns_tail = existing_proof_text[end_match.start() :]
     else:
-        prefix_body = existing_proof_text[: vm_match.start()]
+        inside_ns = existing_proof_text
+        post_ns_tail = f"end {module_name}Proofs\n"
 
-    # Parse `prefix_body` for existing `<ob_id>_proof` blocks while keeping everything else intact
+    top_decl_boundary_re = re.compile(
+        r"(?m)^(?:/--|\s*(?:private\s+|protected\s+|noncomputable\s+|@\[[^\]]+\]\s*)*"
+        r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|macro|elab|syntax|section|namespace|end|open|#check|#print|#eval|example)\b)"
+    )
+
+    # Locate ONLY the `theorem verified_module` block inside `inside_ns`, preserving both
+    # `before_vm` AND any custom theorems/lemmas placed AFTER `verified_module` (`after_vm`).
+    vm_match = re.search(
+        r"(?m)^(?:/--[^\n]*-/\s*\n)?\s*(?:theorem|def)\s+verified_module\b",
+        inside_ns,
+    )
+    if vm_match is None:
+        before_vm = inside_ns
+        after_vm = ""
+    else:
+        before_vm = inside_ns[: vm_match.start()]
+        next_after_vm = top_decl_boundary_re.search(inside_ns[vm_match.end() :])
+        vm_block_end = (
+            (vm_match.end() + next_after_vm.start())
+            if next_after_vm is not None
+            else len(inside_ns)
+        )
+        after_vm = inside_ns[vm_block_end:]
+
     ob_decl_re = re.compile(
         r"(?m)^(?P<doc>/--\s*Discharges\s*\[[^\n]*?-/\s*\n)?(?P<head>\s*(?:theorem|lemma|def)\s+(?P<ob_id>[A-Za-z0-9_]+_ob_\d+)_proof\s*:\s*[A-Za-z0-9_]+_Prop\s*:=)"
     )
-    matches = list(ob_decl_re.finditer(prefix_body))
 
     seen_ids: Set[str] = set()
     pruned_ids: List[str] = []
-    rebuilt_chunks: List[str] = []
-    cursor = 0
 
-    for idx, m in enumerate(matches):
-        # Preserve any arbitrary user text/lemmas between cursor and this obligation theorem
-        if m.start() > cursor:
-            rebuilt_chunks.append(prefix_body[cursor : m.start()])
+    def reconcile_region(region: str) -> str:
+        matches = list(ob_decl_re.finditer(region))
+        if not matches:
+            return region
+        chunks: List[str] = []
+        cursor = 0
+        for m in matches:
+            if m.start() > cursor:
+                chunks.append(region[cursor : m.start()])
+            search_from = m.end()
+            next_top = top_decl_boundary_re.search(region[search_from:])
+            block_end = (search_from + next_top.start()) if next_top is not None else len(region)
+            ob_id = m.group("ob_id")
+            if ob_id in wanted_by_id:
+                seen_ids.add(ob_id)
+                ob = wanted_by_id[ob_id]
+                fresh_doc = f"/-- Discharges [{ob.kind}] ({ob.span}): {ob.description} -/\n"
+                proof_tail = region[m.start("head") : block_end]
+                chunks.append(fresh_doc + proof_tail)
+            else:
+                pruned_ids.append(ob_id)
+            cursor = block_end
+        if cursor < len(region):
+            chunks.append(region[cursor:])
+        return "".join(chunks)
 
-        # Determine where this obligation theorem block ends: at the start of the next
-        # top-level declaration (`theorem`, `lemma`, `private`, `def`, `macro`, `/--`) or end of `prefix_body`
-        search_from = m.end()
-        next_top = re.search(
-            r"(?m)^(?:/--|\s*(?:private\s+)?(?:theorem|lemma|def|abbrev|macro|elab|section|end)\b)",
-            prefix_body[search_from:],
-        )
-        block_end = (search_from + next_top.start()) if next_top is not None else len(prefix_body)
-        ob_id = m.group("ob_id")
-
-        if ob_id in wanted_by_id:
-            seen_ids.add(ob_id)
-            ob = wanted_by_id[ob_id]
-            fresh_doc = f"/-- Discharges [{ob.kind}] ({ob.span}): {ob.description} -/\n"
-            proof_tail = prefix_body[m.start("head") : block_end]
-            rebuilt_chunks.append(fresh_doc + proof_tail)
-        else:
-            pruned_ids.append(ob_id)
-
-        cursor = block_end
-
-    if cursor < len(prefix_body):
-        rebuilt_chunks.append(prefix_body[cursor:])
-
-    base_prefix = "".join(rebuilt_chunks).rstrip() + "\n\n"
+    rebuilt_before = reconcile_region(before_vm).rstrip()
+    rebuilt_after = reconcile_region(after_vm).strip()
 
     added_ids: List[str] = []
     new_stubs: List[str] = []
@@ -1801,9 +1812,14 @@ def sync_lean_proof_file(
     else:
         for ob in all_obs:
             vm_lines.append(f"  {ob.id}_holds := {ob.id}_proof")
-    vm_lines.append("")
-    vm_lines.append(f"end {module_name}Proofs")
 
-    stubs_s = ("\n".join(new_stubs) + "\n") if new_stubs else ""
-    synced = base_prefix + stubs_s + "\n".join(vm_lines) + "\n"
+    parts: List[str] = [rebuilt_before]
+    if new_stubs:
+        parts.append("\n".join(new_stubs).rstrip())
+    parts.append("\n".join(vm_lines))
+    if rebuilt_after:
+        parts.append(rebuilt_after)
+    parts.append(post_ns_tail.rstrip())
+
+    synced = "\n\n".join(p for p in parts if p) + "\n"
     return synced, added_ids, pruned_ids

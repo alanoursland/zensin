@@ -446,6 +446,168 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
         self.assertIn("theorem double_small_ob_0_proof : double_small_ob_0_Prop := by", synced)
         self.assertIn("double_small_ob_0_holds := double_small_ob_0_proof", synced)
 
+    def test_lsp_formatting_preserves_all_comments(self) -> None:
+        """Regression test: `textDocument/formatting` (and `zsc print`) must NEVER delete
+        header, inline, intra-block, trailing EOL, or EOF comments.
+        """
+        from zsc.printer import extract_comment_texts
+
+        messy_commented = (
+            "// Module header line 1\n"
+            "/* Nested /* block */ header comment */\n"
+            "const LIMIT:u64=100 // max threshold\n"
+            "pred Small(x:u64){\n"
+            "  // inside pred body\n"
+            "  x<LIMIT\n"
+            "}\n"
+            "fn clamp(v:u64)->u64{\n"
+            "  // check upper bound\n"
+            "  if v>=LIMIT{\n"
+            "    return LIMIT // clamp high\n"
+            "  }else{\n"
+            "    // already within range\n"
+            "    return v\n"
+            "  }\n"
+            "  // trailing comment before fn close\n"
+            "}\n"
+            "// EOF footer note\n"
+        )
+        srv = ZensinLanguageServer(background_lean=False)
+        uri = "file:///virtual/commented.zs"
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "version": 1, "text": messy_commented}},
+            }
+        )
+        edits = srv.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "textDocument/formatting", "params": {"textDocument": {"uri": uri}}}
+        )["result"]
+        self.assertEqual(len(edits), 1)
+        formatted = edits[0]["newText"]
+
+        self.assertEqual(extract_comment_texts(formatted), extract_comment_texts(messy_commented))
+        self.assertEqual(parse(formatted), parse(messy_commented))
+        self.assertIn("const LIMIT: u64 = 100  // max threshold", formatted)
+        self.assertIn("    // inside pred body", formatted)
+        self.assertIn("        // already within range", formatted)
+        self.assertIn("// EOF footer note", formatted)
+
+    def test_sync_proofs_preserves_custom_declarations_after_verified_module(self) -> None:
+        """Regression test: custom helper theorems or corollaries placed AFTER
+        `verified_module` (either inside `namespace <Mod>Proofs` or after `end <Mod>Proofs`)
+        must NEVER be deleted during `--sync-proofs`.
+        """
+        src_v1 = "fn inc(x: u64) -> (r: u64)\nwhere (x < 100, r > 0) {\n    return x + 1\n}\n"
+        src_v2 = (
+            src_v1
+            + "\nfn dec_pos(y: u64) -> (r: u64)\nwhere (y > 5, r >= 5) {\n    return y - 1\n}\n"
+        )
+        proofs_with_trailing = (
+            "import Std.Tactic.BVDecide\n"
+            "import CustomMod\n\n"
+            "namespace CustomModProofs\n"
+            "open CustomMod\n\n"
+            "/-- Discharges [RETURN_POSTCOND] (3:5): Postcondition 'r > 0' at return -/\n"
+            "theorem inc_ob_0_proof : inc_ob_0_Prop := by\n"
+            "  intros; bv_decide\n\n"
+            "theorem verified_module : CustomMod.ProofSuite where\n"
+            "  inc_ob_0_holds := inc_ob_0_proof\n\n"
+            "theorem custom_corollary_after_vm : CustomMod.ProofSuite := verified_module\n\n"
+            "end CustomModProofs\n\n"
+            "theorem custom_outside_namespace_helper : True := True.intro\n"
+        )
+        synced, added, pruned = sync_lean_proof_file(
+            analyze(parse(src_v2)), proofs_with_trailing, module_name="CustomMod"
+        )
+        self.assertEqual(added, ["dec_pos_ob_0"])
+        self.assertEqual(pruned, [])
+        self.assertIn("theorem custom_corollary_after_vm : CustomMod.ProofSuite := verified_module", synced)
+        self.assertIn("theorem custom_outside_namespace_helper : True := True.intro", synced)
+        # Ensure `custom_corollary_after_vm` still appears AFTER `verified_module` and BEFORE `end CustomModProofs`
+        self.assertLess(synced.index("theorem verified_module"), synced.index("custom_corollary_after_vm"))
+        self.assertLess(synced.index("custom_corollary_after_vm"), synced.index("end CustomModProofs"))
+        self.assertLess(synced.index("end CustomModProofs"), synced.index("custom_outside_namespace_helper"))
+
+    def test_external_project_sync_never_collides_with_compiler_lean_workspace(self) -> None:
+        """Regression test: synchronizing an external project file sharing a filename
+        with a compiler example (e.g. `page_align.zs`) must NEVER fall back to or overwrite
+        `lean/Zensin/Generated/PageAlign.lean`.
+        """
+        compiler_spec = LEAN_GEN_DIR / "PageAlign.lean"
+        compiler_proofs = LEAN_GEN_DIR / "PageAlignProofs.lean"
+        orig_spec_bytes = compiler_spec.read_bytes()
+        orig_proofs_bytes = compiler_proofs.read_bytes()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ext_proj = Path(tmpdir) / "unrelated_project"
+            ext_proj.mkdir(parents=True, exist_ok=True)
+            ext_zs = ext_proj / "page_align.zs"
+            ext_zs.write_text(
+                "fn unrelated_helper(x: u64) -> (r: u64)\nwhere (x < 10, r < 20) {\n    return x + 1\n}\n",
+                encoding="utf-8",
+            )
+            ext_uri = path_to_uri(ext_zs)
+
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"rootUri": path_to_uri(ext_proj)},
+                }
+            )
+            sync_res = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "zensin/syncProofStubs", "params": {"uri": ext_uri}}
+            )["result"]
+
+            local_spec = ext_proj / "PageAlign.lean"
+            local_proofs = ext_proj / "PageAlignProofs.lean"
+            self.assertTrue(local_spec.is_file())
+            self.assertTrue(local_proofs.is_file())
+            self.assertEqual(uri_to_path(sync_res["specUri"]).resolve(), local_spec.resolve())
+            self.assertEqual(uri_to_path(sync_res["proofsUri"]).resolve(), local_proofs.resolve())
+            self.assertIn("import PageAlign\n", local_proofs.read_text(encoding="utf-8"))
+
+            # Compiler's own `lean/Zensin/Generated/PageAlign*.lean` MUST remain 100% untouched!
+            self.assertEqual(compiler_spec.read_bytes(), orig_spec_bytes)
+            self.assertEqual(compiler_proofs.read_bytes(), orig_proofs_bytes)
+
+    def test_zero_obligation_module_is_not_labeled_lean_verified_before_lean_runs(self) -> None:
+        """Regression test: a program with 0 extracted obligations must NOT be labeled
+        `Lean 4 Kernel Verified` when Lean 4 has never been invoked on it.
+        """
+        srv = ZensinLanguageServer(background_lean=False)
+        uri = "file:///virtual/zero_obs.zs"
+        srv.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": uri,
+                        "version": 1,
+                        "text": "fn identity_word(x: u64) -> u64 {\n    return x\n}\n",
+                    }
+                },
+            }
+        )
+        preview = srv.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "zensin/previewVerifiedC", "params": {"uri": uri}}
+        )["result"]
+        self.assertFalse(preview["verified"])
+        self.assertIn("[UNVERIFIED PREVIEW", preview["cSource"])
+        self.assertNotIn("[LEAN 4 KERNEL VERIFIED", preview["cSource"])
+
+        lenses = srv.handle_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "textDocument/codeLens", "params": {"textDocument": {"uri": uri}}}
+        )["result"]
+        for lens in lenses:
+            self.assertNotIn("✓", lens["command"]["title"])
+            self.assertNotIn("Lean 4 Kernel Verified", lens["command"]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()
