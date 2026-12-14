@@ -1011,6 +1011,126 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
             )
             self.assertTrue(ver["kernelVerified"])
 
+    def test_imports_with_trailing_and_inline_comments_work_in_unsaved_verification(self) -> None:
+        """Regression test (Review Round 3 Finding #2): `import` declarations with leading block
+        comments, trailing `-- ...` comments, or multi-line `/- ... -/` comments in `proofs/*.lean`
+        must be stripped cleanly without leaving stray `import` tokens or broken comments during
+        unsaved in-memory verification.
+        """
+        from zsc.audit import strip_lean_import_decls
+
+        sample = (
+            "/- header -/ import Lean -- line comment\n"
+            "import Std.Tactic.BVDecide /- multi-line\n"
+            "   still inside comment -/\n"
+            "import Gen.Demo -- generated spec\n"
+        )
+        imps, stripped = strip_lean_import_decls(sample)
+        self.assertEqual(imps, ["Lean", "Std.Tactic.BVDecide", "Gen.Demo"])
+        self.assertNotIn("import Lean", stripped)
+        self.assertNotIn("import Std.Tactic.BVDecide", stripped)
+        self.assertNotIn("import Gen.Demo", stripped)
+        self.assertIn("/- header -/", stripped)
+        self.assertIn("still inside comment -/", stripped)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "commented_imports_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            zs_file = proj / "src" / "comment_imp.zs"
+            zs_file.write_text(
+                "fn low_bit(x: u64) -> (r: u64)\nwhere (r <= 1) {\n    return x & 1\n}\n",
+                encoding="utf-8",
+            )
+            (proj / "proofs" / "BitOneHelper.lean").write_text(
+                "import Std.Tactic.BVDecide -- tactic import\n\n"
+                "namespace BitOneHelper\n"
+                "theorem bit1_le (x : BitVec 64) : ((x &&& 1#64) <= 1#64) = true := by bv_decide\n"
+                "end BitOneHelper\n",
+                encoding="utf-8",
+            )
+            (proj / "proofs" / "CommentImp.lean").write_text(
+                "/- lead -/ import Lean -- metaprogramming API\n"
+                "import Std.Tactic.BVDecide /- bitvector SAT\n"
+                "   multi-line note -/\n"
+                "import BitOneHelper -- shared helper module\n"
+                "import Gen.CommentImp -- generated model\n\n"
+                "namespace Proofs.CommentImp\n"
+                "open Gen.CommentImp\n\n"
+                "theorem low_bit_ob_0_proof : Gen.CommentImp.low_bit_ob_0_Prop := by\n"
+                "  intro x\n"
+                "  exact BitOneHelper.bit1_le x\n\n"
+                "end Proofs.CommentImp\n",
+                encoding="utf-8",
+            )
+
+            uri = path_to_uri(zs_file)
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(proj)}}
+            )
+            unsaved_src = "// unsaved edit\n" + zs_file.read_text(encoding="utf-8")
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "version": 1, "text": unsaved_src}},
+                }
+            )
+            ver = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(
+                ver["status"],
+                "verified",
+                f"Comment-bearing imports broke unsaved verification: {ver.get('kernelError')}",
+            )
+            self.assertTrue(ver["kernelVerified"])
+
+    def test_extension_lean_toolchain_probe_executes_lake_version(self) -> None:
+        """Regression test (Review Round 3 Finding #3): `hasUsableLeanToolchain` in `extension.ts`
+        must execute `lake --version` asynchronously rather than returning `true` merely because
+        `~/.elan/bin/lake(.exe)` exists on disk without an active or installed toolchain.
+        """
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node not available")
+
+        ext_js_path = EXT_DIR / "out" / "extension.js"
+        ext_js_src = ext_js_path.read_text(encoding="utf-8")
+        self.assertIn("hasUsableLeanToolchain", ext_js_src)
+        self.assertIn('["--version"]', ext_js_src)
+
+        probe_script = (
+            "const Module = require('module');\n"
+            "const origLoad = Module._load;\n"
+            "let mockShouldSucceed = false;\n"
+            "Module._load = function(req, parent, isMain) {\n"
+            "  if (req === 'vscode') return {};\n"
+            "  if (req === 'vscode-languageclient/node') return { LanguageClient: class {} };\n"
+            "  if (req === './auditTreeView' || req === './proofBridge') return {};\n"
+            "  if (req === 'fs') return { existsSync: () => true, promises: { readdir: async () => [] } };\n"
+            "  if (req === 'child_process') return {\n"
+            "    execFile: (_cmd, _args, _opts, cb) => cb(mockShouldSucceed ? null : new Error('no toolchain'))\n"
+            "  };\n"
+            "  return origLoad.apply(this, arguments);\n"
+            "};\n"
+            f"const ext = require({json.dumps(str(ext_js_path))});\n"
+            "(async () => {\n"
+            "  const rFail = await ext.hasUsableLeanToolchain();\n"
+            "  mockShouldSucceed = true;\n"
+            "  const rPass = await ext.hasUsableLeanToolchain();\n"
+            "  if (rFail !== false || rPass !== true) { process.exit(1); }\n"
+            "})().catch((e) => { console.error(e); process.exit(1); });\n"
+        )
+        proc = subprocess.run([node_bin, "-e", probe_script], capture_output=True, text=True)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"hasUsableLeanToolchain Node probe failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1726,6 +1726,7 @@ def emit_lean_gate(
     gate_module: Optional[str] = None,
     authored_proof_import: Optional[str] = None,
     authored_proof_namespaces: Tuple[str, ...] = (),
+    extra_proof_modules: Tuple[str, ...] = (),
     source_label: Optional[str] = None,
     source_sha256: Optional[str] = None,
 ) -> str:
@@ -1802,6 +1803,12 @@ def emit_lean_gate(
             lines.append(f"  {ob.id}_holds := {ob.id}_gate")
     lines.append("")
 
+    for dep_mod in extra_proof_modules:
+        if dep_mod and dep_mod != authored_proof_import:
+            lines.append(
+                "#eval show Lean.Meta.MetaM Unit from do "
+                f"let _ ← Zensin.AxiomAudit.verifyModuleAxioms `{dep_mod} true; pure ()"
+            )
     proof_mod_arg = f"(some `{authored_proof_import})" if authored_proof_import else "none"
     lines.append(
         "#eval show Lean.Meta.MetaM Unit from "

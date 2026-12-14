@@ -374,6 +374,81 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertIn("beta_only", beta_c_txt)
             self.assertNotIn("alpha_only", beta_c_txt)
 
+    def test_modifying_imported_proof_helper_invalidates_cache_and_quarantines(self) -> None:
+        """Regression test (Review Round 3 Finding #1): modifying a shared helper Lean module
+        imported by `proofs/<Module>.lean` (without touching `.zs` or `proofs/<Module>.lean`)
+        must miss `build/manifest.json` cache, quarantine `build/c/<stem>.c` when the helper
+        becomes invalid or contains `sorry`, and re-unlock when fixed.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "proof_dep_cache_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            consumer_zs = proj / "src" / "consumer.zs"
+            consumer_zs.write_text(
+                "fn mask_nibble(x: u64) -> (r: u64)\nwhere (r <= 15) {\n    return x & 15\n}\n",
+                encoding="utf-8",
+            )
+            helper_lean = proj / "proofs" / "HelperLemmas.lean"
+            clean_helper = (
+                "import Std.Tactic.BVDecide\n\n"
+                "namespace HelperLemmas\n"
+                "theorem nibble_bound (x : BitVec 64) : ((x &&& 15#64) <= 15#64) = true := by\n"
+                "  bv_decide\n"
+                "end HelperLemmas\n"
+            )
+            helper_lean.write_text(clean_helper, encoding="utf-8")
+
+            consumer_proof = proj / "proofs" / "Consumer.lean"
+            consumer_proof.write_text(
+                "import Std.Tactic.BVDecide\n"
+                "import HelperLemmas\n"
+                "import Gen.Consumer\n\n"
+                "namespace Proofs.Consumer\n"
+                "open Gen.Consumer\n\n"
+                "theorem mask_nibble_ob_0_proof : Gen.Consumer.mask_nibble_ob_0_Prop := by\n"
+                "  intro x\n"
+                "  exact HelperLemmas.nibble_bound x\n\n"
+                "end Proofs.Consumer\n",
+                encoding="utf-8",
+            )
+
+            # 1. Clean build passes; second build hits cache
+            r1 = build_single_module(consumer_zs)
+            self.assertTrue(r1.verified, r1.error_message)
+            self.assertFalse(r1.cache_hit)
+            c_out = proj / "build" / "c" / "consumer.c"
+            self.assertTrue(c_out.is_file())
+
+            r2 = build_single_module(consumer_zs)
+            self.assertTrue(r2.verified)
+            self.assertTrue(r2.cache_hit)
+
+            # 2. Modify ONLY `proofs/HelperLemmas.lean` (replace proof with `sorry`)!
+            #    `consumer.zs` and `proofs/Consumer.lean` are 100% untouched.
+            helper_lean.write_text(
+                clean_helper.replace("bv_decide", "sorry", 1),
+                encoding="utf-8",
+            )
+            r_tampered = build_single_module(consumer_zs)
+            self.assertFalse(
+                r_tampered.cache_hit,
+                "Modified imported helper module falsely hit `manifest.json` cache!",
+            )
+            self.assertFalse(r_tampered.verified)
+            self.assertFalse(
+                c_out.exists(),
+                "Quarantine failed: `consumer.c` remained on disk after imported helper was tampered!",
+            )
+
+            # 3. Restore `HelperLemmas.lean` -> re-verifies and restores `consumer.c`
+            helper_lean.write_text(clean_helper, encoding="utf-8")
+            r_restored = build_single_module(consumer_zs)
+            self.assertTrue(r_restored.verified, r_restored.error_message)
+            self.assertFalse(r_restored.cache_hit)
+            self.assertTrue(c_out.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

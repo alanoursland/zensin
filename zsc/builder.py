@@ -30,6 +30,7 @@ from .audit import (
     find_lean_toolchain,
     generate_audit_report,
     strip_lean_comments,
+    strip_lean_import_decls,
 )
 from .codegen_c import emit_c
 from .codegen_lean import emit_lean_gate, emit_lean_spec
@@ -442,6 +443,77 @@ def _unlink_verified_outputs(layout: ProjectLayout, stem: str) -> bool:
     return removed
 
 
+def compute_transitive_proof_closure(
+    proof_file: Path,
+    layout: ProjectLayout,
+) -> Tuple[str, Tuple[str, ...], List[Tuple[int, str]]]:
+    """Computes a composite SHA-256 over `proof_file` AND all transitively imported local
+    workspace `.lean` helper modules, returning `(closure_sha256, local_dep_modules, dep_forbidden_tokens)`.
+    Modifying or deleting any shared lemma file automatically changes `closure_sha256` and
+    invalidates dependent modules' manifest caches.
+    """
+    resolved_primary = proof_file.resolve()
+    search_bases = (
+        layout.proofs_dir,
+        layout.lake_workspace_dir,
+        layout.project_root / "lean",
+    )
+    skip_pkgs = {"Std", "Init", "Lean", "Zensin", "Gen", "Gate"}
+
+    visited_files: Dict[Path, str] = {}
+    dep_modules: List[str] = []
+    missing_imports: List[str] = []
+    dep_forbidden: List[Tuple[int, str]] = []
+
+    queue: List[Path] = [resolved_primary]
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited_files or not cur.is_file():
+            continue
+        raw = cur.read_text(encoding="utf-8")
+        visited_files[cur] = sha256_text(raw)
+        clean = strip_lean_comments(raw)
+        if cur != resolved_primary:
+            for line_no, line in enumerate(clean.splitlines(), start=1):
+                for bad in ("sorry", "sorryAx", "admit", "axiom"):
+                    if re.search(rf"\b{bad}\b", line):
+                        dep_forbidden.append((line_no, bad))
+
+        for imp in re.findall(r"(?m)^[ \t]*import\s+([A-Za-z0-9_.]+)", clean):
+            top_pkg = imp.split(".", 1)[0]
+            if top_pkg in skip_pkgs:
+                continue
+            imp_rel = Path(*imp.split(".")).with_suffix(".lean")
+            resolved_dep = next(
+                (
+                    (base / imp_rel).resolve()
+                    for base in search_bases
+                    if (base / imp_rel).is_file()
+                ),
+                None,
+            )
+            if resolved_dep is not None:
+                if imp not in dep_modules:
+                    dep_modules.append(imp)
+                if resolved_dep not in visited_files:
+                    queue.append(resolved_dep)
+            else:
+                if imp not in missing_imports:
+                    missing_imports.append(imp)
+
+    # Fast single-file preservation when zero local dependencies exist; composite hash otherwise
+    if len(visited_files) == 1 and not missing_imports:
+        return visited_files[resolved_primary], (), []
+
+    h = hashlib.sha256()
+    for fpath in sorted(visited_files.keys(), key=lambda p: _rel_posix(p, layout.project_root)):
+        rel_key = _rel_posix(fpath, layout.project_root)
+        h.update(f"file:{rel_key}:{visited_files[fpath]}\n".encode("utf-8"))
+    for miss in sorted(missing_imports):
+        h.update(f"missing:{miss}\n".encode("utf-8"))
+    return h.hexdigest(), tuple(dep_modules), dep_forbidden
+
+
 def quarantine_if_dirty(
     source_path: Path,
     *,
@@ -450,9 +522,9 @@ def quarantine_if_dirty(
     workspace_hint: Optional[Path] = None,
 ) -> bool:
     """Checks `source_path` (or `source_text_override`) and optional `proofs/<Module>.lean`
-    against `build/manifest.json`. If hashes differ or `force_quarantine=True`, immediately
-    unlinks `build/c/<stem>.c` and `build/rs/<stem>.rs` and marks the module unverified.
-    Returns True if outputs were quarantined/invalidated.
+    (including all transitive local proof dependencies) against `build/manifest.json`.
+    If hashes differ or `force_quarantine=True`, immediately unlinks `build/c/<stem>.c`
+    and `build/rs/<stem>.rs` and marks the module unverified.
     """
     resolved_src = source_path.resolve()
     layout = resolve_project_layout(resolved_src, workspace_hint=workspace_hint)
@@ -469,7 +541,11 @@ def quarantine_if_dirty(
         src_sha = ""
 
     proof_file = layout.proofs_dir / f"{mod_name}.lean"
-    proof_sha = sha256_file(proof_file) if proof_file.is_file() else None
+    proof_sha = (
+        compute_transitive_proof_closure(proof_file, layout)[0]
+        if proof_file.is_file()
+        else None
+    )
     comp_hash = compute_compiler_hash()
 
     dirty = (
@@ -791,7 +867,14 @@ def _build_single_layout_group(
 
         raw_src = sp.read_text(encoding="utf-8")
         src_sha = sha256_text(raw_src)
-        proof_sha = sha256_file(proof_cand) if has_proof else None
+        proof_dep_mods: Tuple[str, ...] = ()
+        proof_dep_forbidden: List[Tuple[int, str]] = []
+        if has_proof:
+            proof_sha, proof_dep_mods, proof_dep_forbidden = compute_transitive_proof_closure(
+                proof_cand, layout
+            )
+        else:
+            proof_sha = None
         prev = manifest.get("modules", {}).get(mod_name)
 
         # 1. Check cache hit BEFORE touching outputs (strictly per-module compiler_hash & ABI flags!)
@@ -890,6 +973,7 @@ def _build_single_layout_group(
             authored_ns, custom_overrides, authored_theorems, forbidden_tokens = (
                 _inspect_authored_proof_file(proof_cand, known_ob_ids)
             )
+            forbidden_tokens.extend(proof_dep_forbidden)
 
         spec_mod = f"Gen.{mod_name}"
         gen_text = emit_lean_spec(
@@ -905,6 +989,7 @@ def _build_single_layout_group(
             gate_module=gate_mod,
             authored_proof_import=mod_name if has_proof else None,
             authored_proof_namespaces=authored_ns,
+            extra_proof_modules=proof_dep_mods,
             source_label=rel_src,
             source_sha256=src_sha,
         )
@@ -1211,7 +1296,14 @@ def verify_in_memory_module(
     proof_cand = layout.proofs_dir / f"{mod_name}.lean"
     has_proof = proof_cand.is_file()
     src_sha = sha256_text(source_text)
-    proof_sha = sha256_file(proof_cand) if has_proof else None
+    proof_dep_mods: Tuple[str, ...] = ()
+    proof_dep_forbidden: List[Tuple[int, str]] = []
+    if has_proof:
+        proof_sha, proof_dep_mods, proof_dep_forbidden = compute_transitive_proof_closure(
+            proof_cand, layout
+        )
+    else:
+        proof_sha = None
 
     all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
     known_ob_ids = {ob.id for ob in all_obs}
@@ -1224,6 +1316,7 @@ def verify_in_memory_module(
         authored_ns, custom_overrides, authored_theorems, forbidden_tokens = (
             _inspect_authored_proof_file(proof_cand, known_ob_ids)
         )
+        forbidden_tokens.extend(proof_dep_forbidden)
 
     res = ModuleBuildResult(
         module_name=mod_name,
@@ -1263,32 +1356,16 @@ def verify_in_memory_module(
         "Zensin.Tactics",
         "Zensin.AxiomAudit",
     ]
-    local_ws_imports: List[str] = []
+    local_ws_imports: List[str] = list(proof_dep_mods)
     proof_inline = ""
     if has_proof:
         raw_proof = proof_cand.read_text(encoding="utf-8")
-        clean_proof = strip_lean_comments(raw_proof)
-        for imp in re.findall(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean_proof):
+        extracted_imps, stripped_proof = strip_lean_import_decls(raw_proof)
+        for imp in extracted_imps:
             if imp == f"Gen.{mod_name}":
                 continue
             if imp not in merged_imports:
                 merged_imports.append(imp)
-            top_pkg = imp.split(".", 1)[0]
-            if top_pkg not in ("Std", "Init", "Lean", "Zensin"):
-                imp_rel = Path(*imp.split(".")).with_suffix(".lean")
-                if any(
-                    (base / imp_rel).is_file()
-                    for base in (
-                        layout.proofs_dir,
-                        layout.lake_workspace_dir,
-                        layout.project_root / "lean",
-                    )
-                ):
-                    if imp not in local_ws_imports:
-                        local_ws_imports.append(imp)
-
-        # Strip top-level `import ...` lines (hoisted into `merged_imports`) and redirect `Gen.<Mod>`
-        stripped_proof = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw_proof)
         proof_inline = re.sub(rf"\bGen\.{re.escape(mod_name)}\b", spec_mod, stripped_proof)
 
     # Reconfigure Lake if new `.lean` modules were added to `proofs/` (e.g. a custom helper library)
@@ -1332,9 +1409,8 @@ def verify_in_memory_module(
         source_label=rel_src,
         source_sha256=src_sha,
     )
-    gate_no_imps = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw_gate).replace(
-        "(some `__InlineProof)", "none"
-    )
+    _, gate_stripped = strip_lean_import_decls(raw_gate)
+    gate_no_imps = gate_stripped.replace("(some `__InlineProof)", "none")
 
     import_header = "\n".join(f"import {imp}" for imp in merged_imports)
     stdin_parts = [

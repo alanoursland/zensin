@@ -34,42 +34,82 @@ class VerifiedCPreviewProvider implements vscode.TextDocumentContentProvider {
   }
 }
 
-function findPythonExecutable(): string | undefined {
-  const candidates = process.platform === "win32" ? ["py", "python", "python3"] : ["python3", "python"];
-  for (const cmd of candidates) {
-    try {
-      const res = cp.spawnSync(cmd, ["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"], {
-        timeout: 2500,
+function execFileOk(
+  cmd: string,
+  args: string[],
+  timeoutMs = 2500,
+  cwd?: string
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    cp.execFile(
+      cmd,
+      args,
+      {
+        cwd,
+        timeout: timeoutMs,
         windowsHide: true
-      });
-      if (res.status === 0) {
-        return cmd;
+      },
+      (err) => {
+        resolve(!err);
       }
-    } catch {
-      // Try next candidate
+    );
+  });
+}
+
+async function findPythonExecutable(): Promise<string | undefined> {
+  const candidates =
+    process.platform === "win32"
+      ? ["py", "python", "python3"]
+      : ["python3", "python"];
+  for (const cmd of candidates) {
+    const ok = await execFileOk(cmd, [
+      "-c",
+      "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"
+    ]);
+    if (ok) {
+      return cmd;
     }
   }
   return undefined;
 }
 
-function hasLeanToolchain(): boolean {
+export async function hasUsableLeanToolchain(): Promise<boolean> {
   const exe = process.platform === "win32" ? "lake.exe" : "lake";
   const elanHome = process.env.ELAN_HOME || path.join(os.homedir(), ".elan");
-  if (fs.existsSync(path.join(elanHome, "bin", exe))) {
+  const elanLake = path.join(elanHome, "bin", exe);
+
+  // 1. Run `lake --version` asynchronously to confirm an active toolchain actually executes
+  //    (rejecting an empty `elan` proxy shim when zero toolchains are installed).
+  if (await execFileOk("lake", ["--version"])) {
     return true;
   }
-  try {
-    const res = cp.spawnSync("lake", ["--version"], { timeout: 2500, windowsHide: true });
-    return res.status === 0;
-  } catch {
-    return false;
+  if (await execFileOk(elanLake, ["--version"])) {
+    return true;
   }
+
+  // 2. Also detect toolchains installed under `~/.elan/toolchains/*` when no global `elan default`
+  //    is set (since Zensin workspaces pin `lean-toolchain`).
+  try {
+    const toolchainsDir = path.join(elanHome, "toolchains");
+    const entries = await fs.promises.readdir(toolchainsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        const tcLake = path.join(toolchainsDir, entry.name, "bin", exe);
+        if (await execFileOk(tcLake, ["--version"])) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // `~/.elan/toolchains` not present
+  }
+  return false;
 }
 
-function resolveServerCommand(
+async function resolveServerCommand(
   extensionPath: string,
   workspaceRoot: string | undefined
-): { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; pythonMissing: boolean } {
+): Promise<{ command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; pythonMissing: boolean }> {
   const cfg = vscode.workspace.getConfiguration("zensin");
   const custom = cfg.get<string[]>("server.command", []);
 
@@ -92,7 +132,7 @@ function resolveServerCommand(
   if (custom.length > 0) {
     return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot, env, pythonMissing: false };
   }
-  const pyCmd = findPythonExecutable();
+  const pyCmd = await findPythonExecutable();
   if (!pyCmd) {
     const fallback = process.platform === "win32" ? "python" : "python3";
     return { command: fallback, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot, env, pythonMissing: true };
@@ -100,9 +140,30 @@ function resolveServerCommand(
   return { command: pyCmd, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot, env, pythonMissing: false };
 }
 
+async function checkAndPromptLeanToolchain(cfg: vscode.WorkspaceConfiguration): Promise<void> {
+  if (cfg.get<string>("verifyOnSave", "lean-kernel") !== "lean-kernel") {
+    return;
+  }
+  if (await hasUsableLeanToolchain()) {
+    return;
+  }
+  const choice = await vscode.window.showInformationMessage(
+    "Zensin: Lean 4 toolchain (elan / lake) not found yet. Fast diagnostics & hovers are active; install Lean 4 to unlock kernel proof verification.",
+    "Open Lean 4 Setup Guide"
+  );
+  if (choice === "Open Lean 4 Setup Guide") {
+    const cmds = await vscode.commands.getCommands(true);
+    if (cmds.includes("lean4.doc.showSetupGuide")) {
+      await vscode.commands.executeCommand("lean4.doc.showSetupGuide");
+    } else {
+      await vscode.env.openExternal(vscode.Uri.parse("https://lean-lang.org/install/"));
+    }
+  }
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  const srv = resolveServerCommand(context.extensionPath, wsFolder);
+  const srv = await resolveServerCommand(context.extensionPath, wsFolder);
   const cfg = vscode.workspace.getConfiguration("zensin");
 
   if (srv.pythonMissing) {
@@ -116,23 +177,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return;
   }
 
-  if (cfg.get<string>("verifyOnSave", "lean-kernel") === "lean-kernel" && !hasLeanToolchain()) {
-    void vscode.window
-      .showInformationMessage(
-        "Zensin: Lean 4 toolchain (elan / lake) not found yet. Fast diagnostics & hovers are active; install Lean 4 to unlock kernel proof verification.",
-        "Open Lean 4 Setup Guide"
-      )
-      .then(async (choice) => {
-        if (choice === "Open Lean 4 Setup Guide") {
-          const cmds = await vscode.commands.getCommands(true);
-          if (cmds.includes("lean4.doc.showSetupGuide")) {
-            await vscode.commands.executeCommand("lean4.doc.showSetupGuide");
-          } else {
-            await vscode.env.openExternal(vscode.Uri.parse("https://lean-lang.org/install/"));
-          }
-        }
-      });
-  }
+  // Non-blocking async background check for a usable Lean 4 toolchain:
+  void checkAndPromptLeanToolchain(cfg);
 
   const serverOptions: ServerOptions = {
     command: srv.command,

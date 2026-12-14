@@ -150,6 +150,23 @@ def _normalize_newlines(s: str) -> str:
     return s.replace("\r\n", "\n").strip()
 
 
+def strip_lean_import_decls(raw: str) -> Tuple[List[str], str]:
+    """Extracts all non-comment top-level `import <Module>` names from `raw` and blanks out ONLY
+    the `import <Module>` tokens themselves (preserving leading `/- ... -/`, trailing `-- ...`,
+    multi-line `/- ... -/` comments, and exact line numbers).
+    """
+    clean = strip_lean_comments(raw)
+    chars = list(raw)
+    imports: List[str] = []
+    for m in re.finditer(r"(?m)^[ \t]*(?P<stmt>import\s+(?P<mod>[A-Za-z0-9_.]+))", clean):
+        imp_name = m.group("mod")
+        imports.append(imp_name)
+        for idx in range(m.start("stmt"), m.end("stmt")):
+            if chars[idx] != "\n":
+                chars[idx] = " "
+    return imports, "".join(chars)
+
+
 def _resolve_imported_spec_file(
     imports: List[str],
     spec_ns: str,
@@ -408,14 +425,9 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 if imp not in merged_imps:
                     merged_imps.append(imp)
             imp_header = "\n".join(f"import {imp}" for imp in merged_imps)
-            raw_body = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw)
-            gate_harness = (
-                imp_header
-                + "\n\n"
-                + raw_body
-                + "\n\n"
-                + re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", inline_gate)
-            )
+            _, raw_body = strip_lean_import_decls(raw)
+            _, gate_body_no_imps = strip_lean_import_decls(inline_gate)
+            gate_harness = imp_header + "\n\n" + raw_body + "\n\n" + gate_body_no_imps
         axiom_proc = subprocess.run(
             [str(lake_bin), "--dir", str(resolved_root), "env", str(lean_bin), "--stdin"],
             input=gate_harness,
