@@ -275,6 +275,72 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertEqual(r_custom_ok.authored_theorems, ["clamp_idempotent_at_255"])
             self.assertTrue(c_out.is_file())
 
+    def test_partial_build_after_compiler_upgrade_invalidates_untouched_modules(self) -> None:
+        """Regression test (Review Finding #2): a partial build (`zsc build mod_a.zs`) after a
+        compiler upgrade must NOT allow untouched sibling modules (`mod_b.zs`) to get stale cache
+        hits, and must immediately quarantine `mod_b`'s old C/Rust artifacts.
+        """
+        from zsc.builder import build_project
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "upgrade_proj"
+            (proj / "src").mkdir(parents=True)
+            mod_a = proj / "src" / "mod_a.zs"
+            mod_b = proj / "src" / "mod_b.zs"
+            mod_a.write_text("fn fa(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            mod_b.write_text("fn fb(x: u64) -> u64 {\n    return x | 1\n}\n", encoding="utf-8")
+
+            # 1. Build both modules under initial compiler hash
+            s1 = build_project([mod_a, mod_b])
+            self.assertTrue(s1.all_verified)
+            b_c_out = proj / "build" / "c" / "mod_b.c"
+            self.assertTrue(b_c_out.is_file())
+
+            # 2. Simulate compiler upgrade and run a PARTIAL build of `mod_a` only!
+            with patch("zsc.builder.compute_compiler_hash", return_value="upgraded_compiler_hash_v2"):
+                ra = build_single_module(mod_a)
+                self.assertTrue(ra.verified)
+                self.assertFalse(ra.cache_hit)
+
+                # `mod_b` was untouched, so its old C output MUST be quarantined immediately
+                # and `manifest.json` MUST mark `ModB` unverified!
+                self.assertFalse(
+                    b_c_out.exists(),
+                    "Stale mod_b.c remained unlocked after compiler upgrade during partial build!",
+                )
+                mf = load_manifest(proj / "build" / "manifest.json")
+                self.assertFalse(mf["modules"]["ModB"]["verified"])
+
+                # 3. Building `mod_b` now MUST miss the cache (`cache_hit == False`) and rebuild under v2!
+                rb = build_single_module(mod_b)
+                self.assertTrue(rb.verified)
+                self.assertFalse(rb.cache_hit, "Untouched module falsely hit cache after compiler upgrade!")
+                self.assertTrue(b_c_out.is_file())
+                mf2 = load_manifest(proj / "build" / "manifest.json")
+                self.assertEqual(mf2["modules"]["ModB"]["compiler_hash"], "upgraded_compiler_hash_v2")
+
+    def test_rust_ffi_c_flag_is_part_of_build_cache_key(self) -> None:
+        """Regression test (Review Finding #4): toggling `ffi_c_rust` (`--ffi-c`) must miss the
+        manifest cache and re-emit `build/rs/<stem>.rs` with `#[no_mangle] pub unsafe extern "C"`.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "rust_abi_proj"
+            (proj / "src").mkdir(parents=True)
+            zs_file = proj / "src" / "abi_mod.zs"
+            zs_file.write_text("fn export_me(x: u64) -> u64 {\n    return x ^ 0xFF\n}\n", encoding="utf-8")
+
+            r_no_ffi = build_single_module(zs_file, targets=("rs",), ffi_c_rust=False)
+            self.assertTrue(r_no_ffi.verified)
+            rs_path = proj / "build" / "rs" / "abi_mod.rs"
+            self.assertNotIn('extern "C"', rs_path.read_text(encoding="utf-8"))
+
+            r_with_ffi = build_single_module(zs_file, targets=("rs",), ffi_c_rust=True)
+            self.assertTrue(r_with_ffi.verified)
+            self.assertFalse(r_with_ffi.cache_hit, "--ffi-c falsely hit cached non-FFI Rust output!")
+            rs_ffi_text = rs_path.read_text(encoding="utf-8")
+            self.assertIn("#[no_mangle]", rs_ffi_text)
+            self.assertIn('extern "C"', rs_ffi_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -197,36 +197,79 @@ def _is_zensin_repo_root(cand: Path) -> bool:
     )
 
 
-def resolve_project_layout(anchor: Path) -> ProjectLayout:
+def _is_canonical_zensin_repo_member(resolved: Path, repo_root: Path) -> bool:
+    """Returns True ONLY for canonical Zensin repository directories/files (`examples/`,
+    `editors/vscode-zensin/`, `proofs/`, `build/lean/{Gen,Gate}`), NEVER for nested
+    standalone projects or temporary workspaces located inside subdirectories of `repo_root`.
+    """
+    if resolved == repo_root:
+        return True
+    parent = resolved.parent
+    return parent in (
+        repo_root / "examples",
+        repo_root / "editors" / "vscode-zensin",
+        repo_root / "proofs",
+        repo_root / "build" / "lean" / "Gen",
+        repo_root / "build" / "lean" / "Gate",
+    )
+
+
+def _is_relative_to(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_project_layout(
+    anchor: Path,
+    *,
+    workspace_hint: Optional[Path] = None,
+) -> ProjectLayout:
     """Resolves `ProjectLayout` for a `.zs` file or workspace directory without ever crossing
-    from an external folder into Zensin's own repository or `bundled/` directory.
+    from an external or nested folder into Zensin's own repository or `bundled/` directory.
     """
     resolved = anchor.resolve()
     start_dir = resolved if resolved.is_dir() else resolved.parent
+    resolved_hint = (
+        workspace_hint.resolve()
+        if (workspace_hint is not None and workspace_hint.exists())
+        else None
+    )
 
-    # 1. Check if `start_dir` is inside the Zensin repository itself
+    # 1. Check if `resolved` is a canonical member of the Zensin repository itself
+    #    (and `workspace_hint` was not explicitly scoped to a nested subproject!)
     for anc in [start_dir, *start_dir.parents]:
         if _is_zensin_repo_root(anc):
-            build_dir = anc / "build"
-            return ProjectLayout(
-                project_root=anc,
-                build_dir=build_dir,
-                proofs_dir=anc / "proofs",
-                lake_workspace_dir=anc,
-                gen_dir=build_dir / "lean" / "Gen",
-                gate_dir=build_dir / "lean" / "Gate",
-                lake_dir=build_dir / "lean" / ".lake",
-                manifest_path=build_dir / "manifest.json",
-                is_standalone=False,
+            hint_is_subproject = (
+                resolved_hint is not None
+                and resolved_hint != anc
+                and _is_relative_to(resolved_hint, anc)
+                and _is_relative_to(resolved, resolved_hint)
             )
+            if not hint_is_subproject and _is_canonical_zensin_repo_member(resolved, anc):
+                build_dir = anc / "build"
+                return ProjectLayout(
+                    project_root=anc,
+                    build_dir=build_dir,
+                    proofs_dir=anc / "proofs",
+                    lake_workspace_dir=anc,
+                    gen_dir=build_dir / "lean" / "Gen",
+                    gate_dir=build_dir / "lean" / "Gate",
+                    lake_dir=build_dir / "lean" / ".lake",
+                    manifest_path=build_dir / "manifest.json",
+                    is_standalone=False,
+                )
+            break
 
-    # 2. Standalone external project: look upward locally (max 4 levels, never crossing filesystem root
-    #    or matching `zsc`'s own package folder) for `build/manifest.json`, `proofs/`, or `lakefile.lean`.
+    # 2. Standalone or nested external project: walk upward locally (stopping immediately at
+    #    `workspace_hint`, any enclosing Zensin repo root, `zsc` package dir, or filesystem root).
     project_root: Optional[Path] = None
     zsc_ancestors = {ZSC_PKG_DIR, ZSC_PKG_DIR.parent}
-    chain = [start_dir, *list(start_dir.parents)[:3]]
+    chain = [start_dir, *list(start_dir.parents)[:4]]
     for anc in chain:
-        if anc in zsc_ancestors or anc.parent == anc:
+        if anc in zsc_ancestors or _is_zensin_repo_root(anc) or anc.parent == anc:
             break
         if (
             (anc / "build" / "manifest.json").is_file()
@@ -235,16 +278,29 @@ def resolve_project_layout(anchor: Path) -> ProjectLayout:
         ):
             project_root = anc
             break
+        if resolved_hint is not None and anc == resolved_hint:
+            project_root = resolved_hint
+            break
 
     if project_root is None:
-        if resolved.is_dir():
+        if (
+            resolved_hint is not None
+            and not _is_zensin_repo_root(resolved_hint)
+            and _is_relative_to(resolved, resolved_hint)
+        ):
+            project_root = resolved_hint
+        elif resolved.is_dir():
             project_root = resolved
-        elif start_dir.name in ("src", "examples") and start_dir.parent != start_dir:
+        elif (
+            start_dir.name in ("src", "examples")
+            and start_dir.parent != start_dir
+            and not _is_zensin_repo_root(start_dir.parent)
+            and start_dir.parent not in zsc_ancestors
+        ):
             project_root = start_dir.parent
         else:
             project_root = start_dir
 
-    # Check if the external project happens to provide its own root `lakefile.lean` + `lean/Zensin/`
     has_own_zensin = _is_zensin_repo_root(project_root)
     build_dir = project_root / "build"
     lake_ws = project_root if has_own_zensin else (build_dir / "lean")
@@ -390,6 +446,7 @@ def quarantine_if_dirty(
     *,
     source_text_override: Optional[str] = None,
     force_quarantine: bool = False,
+    workspace_hint: Optional[Path] = None,
 ) -> bool:
     """Checks `source_path` (or `source_text_override`) and optional `proofs/<Module>.lean`
     against `build/manifest.json`. If hashes differ or `force_quarantine=True`, immediately
@@ -397,7 +454,7 @@ def quarantine_if_dirty(
     Returns True if outputs were quarantined/invalidated.
     """
     resolved_src = source_path.resolve()
-    layout = resolve_project_layout(resolved_src)
+    layout = resolve_project_layout(resolved_src, workspace_hint=workspace_hint)
     stem = resolved_src.stem
     mod_name = to_lean_module_name(stem)
     manifest = load_manifest(layout.manifest_path)
@@ -418,7 +475,7 @@ def quarantine_if_dirty(
         force_quarantine
         or entry is None
         or not entry.get("verified", False)
-        or manifest.get("compiler_hash") != comp_hash
+        or entry.get("compiler_hash") != comp_hash
         or entry.get("source_sha256") != src_sha
         or entry.get("proof_sha256") != proof_sha
     )
@@ -615,19 +672,36 @@ def build_project(
     line_directives: bool = True,
     ffi_c_rust: bool = False,
     force: bool = False,
+    workspace_hint: Optional[Path] = None,
 ) -> BuildSummary:
     """Builds one or more `.zs` (or `.zsg`) modules in a shared `ProjectLayout`."""
     if not sources:
         raise ValueError("No `.zs` source files found to build.")
 
     resolved_sources = [p.resolve() for p in sources]
-    layout = resolve_project_layout(resolved_sources[0])
+    layout = resolve_project_layout(resolved_sources[0], workspace_hint=workspace_hint)
     ensure_lake_workspace(layout)
 
     manifest = load_manifest(layout.manifest_path)
     comp_hash = compute_compiler_hash()
     toolchain_str = _load_runtime_asset("lean-toolchain").strip()
     target_set = set(targets)
+
+    # Invalidate & quarantine ANY module in `manifest.json` built with an older `compiler_hash`,
+    # even during partial `zsc build <single_file.zs>` invocations!
+    stale_compiler_invalidated = False
+    for existing_mod, existing_entry in list(manifest.get("modules", {}).items()):
+        if isinstance(existing_entry, dict) and existing_entry.get("compiler_hash") != comp_hash:
+            src_rel = existing_entry.get("source_path") or existing_mod
+            existing_stem = Path(src_rel).stem
+            _unlink_verified_outputs(layout, existing_stem)
+            if existing_entry.get("verified") or existing_entry.get("emitted_targets"):
+                existing_entry["verified"] = False
+                existing_entry["status"] = "quarantined"
+                existing_entry["emitted_targets"] = {}
+                stale_compiler_invalidated = True
+    if stale_compiler_invalidated:
+        save_manifest(layout.manifest_path, manifest)
 
     # Detect duplicate module names within the same project build
     seen_mods: Dict[str, Path] = {}
@@ -675,15 +749,16 @@ def build_project(
         proof_sha = sha256_file(proof_cand) if has_proof else None
         prev = manifest.get("modules", {}).get(mod_name)
 
-        # 1. Check cache hit BEFORE touching outputs
+        # 1. Check cache hit BEFORE touching outputs (strictly per-module compiler_hash & ABI flags!)
         is_cached = (
             not force
             and prev is not None
             and prev.get("verified") is True
-            and manifest.get("compiler_hash") == comp_hash
+            and prev.get("compiler_hash") == comp_hash
             and prev.get("source_sha256") == src_sha
             and prev.get("proof_sha256") == proof_sha
-            and prev.get("line_directives", True) == line_directives
+            and prev.get("line_directives") == line_directives
+            and prev.get("ffi_c_rust") == ffi_c_rust
             and gen_lean_path.is_file()
             and gate_lean_path.is_file()
             and _gate_olean_exists(layout, mod_name)
@@ -856,6 +931,7 @@ def build_project(
                         target_set=target_set,
                         line_directives=line_directives,
                         ffi_c_rust=ffi_c_rust,
+                        comp_hash=comp_hash,
                         manifest=manifest,
                     )
             elif len(dirty_queue) == 1:
@@ -877,6 +953,7 @@ def build_project(
                             target_set=target_set,
                             line_directives=line_directives,
                             ffi_c_rust=ffi_c_rust,
+                            comp_hash=comp_hash,
                             manifest=manifest,
                         )
                     else:
@@ -947,6 +1024,7 @@ def _finalize_module_after_lake(
     target_set: Set[str],
     line_directives: bool,
     ffi_c_rust: bool,
+    comp_hash: str,
     manifest: Dict[str, Any],
 ) -> None:
     verified_sym = f"{res.gate_module}.verified_module"
@@ -1018,6 +1096,7 @@ def _finalize_module_after_lake(
 
     res.emitted_targets = emitted_paths
     manifest.setdefault("modules", {})[res.module_name] = {
+        "compiler_hash": comp_hash,
         "source_path": rel_src,
         "source_sha256": res.source_sha256,
         "proof_path": (
@@ -1032,6 +1111,7 @@ def _finalize_module_after_lake(
         "verified": True,
         "status": "verified",
         "line_directives": line_directives,
+        "ffi_c_rust": ffi_c_rust,
         "verified_axioms": res.verified_axioms,
         "emitted_targets": emitted_manifest,
     }
@@ -1044,6 +1124,7 @@ def build_single_module(
     line_directives: bool = True,
     ffi_c_rust: bool = False,
     force: bool = False,
+    workspace_hint: Optional[Path] = None,
 ) -> ModuleBuildResult:
     summary = build_project(
         [source_path],
@@ -1051,5 +1132,167 @@ def build_single_module(
         line_directives=line_directives,
         ffi_c_rust=ffi_c_rust,
         force=force,
+        workspace_hint=workspace_hint,
     )
     return summary.results[0]
+
+
+def verify_in_memory_module(
+    source_path: Path,
+    source_text: str,
+    checked: CheckedProgram,
+    *,
+    workspace_hint: Optional[Path] = None,
+) -> ModuleBuildResult:
+    """Verifies an unsaved in-memory editor buffer (`source_text` / `checked`) directly in the
+    Lean 4 kernel via `lake env lean --stdin` WITHOUT trusting stale on-disk `.zs` contents
+    and WITHOUT unlocking `build/c/` or marking `build/manifest.json` verified on disk.
+    """
+    resolved_src = source_path.resolve()
+    layout = resolve_project_layout(resolved_src, workspace_hint=workspace_hint)
+    ensure_lake_workspace(layout)
+    if resolved_src.is_file():
+        quarantine_if_dirty(
+            resolved_src,
+            source_text_override=source_text,
+            workspace_hint=workspace_hint,
+        )
+
+    stem = resolved_src.stem
+    mod_name = to_lean_module_name(stem)
+    gate_mod = f"__LiveGate_{mod_name}"
+    spec_mod = f"__LiveGen_{mod_name}"
+    gen_lean_path = layout.gen_dir / f"{mod_name}.lean"
+    gate_lean_path = layout.gate_dir / f"{mod_name}Gate.lean"
+    proof_cand = layout.proofs_dir / f"{mod_name}.lean"
+    has_proof = proof_cand.is_file()
+    src_sha = sha256_text(source_text)
+    proof_sha = sha256_file(proof_cand) if has_proof else None
+
+    all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
+    known_ob_ids = {ob.id for ob in all_obs}
+
+    authored_ns: Tuple[str, ...] = ()
+    custom_overrides: List[str] = []
+    authored_theorems: List[str] = []
+    forbidden_tokens: List[Tuple[int, str]] = []
+    if has_proof:
+        authored_ns, custom_overrides, authored_theorems, forbidden_tokens = (
+            _inspect_authored_proof_file(proof_cand, known_ob_ids)
+        )
+
+    res = ModuleBuildResult(
+        module_name=mod_name,
+        stem=stem,
+        source_path=resolved_src,
+        source_sha256=src_sha,
+        proof_path=proof_cand if has_proof else None,
+        proof_sha256=proof_sha,
+        gen_lean_path=gen_lean_path,
+        gate_lean_path=gate_lean_path,
+        gate_module=gate_mod,
+        verified=False,
+        quarantined=True,
+        obligations_total=len(all_obs),
+        custom_overrides=custom_overrides,
+        authored_theorems=authored_theorems,
+        forbidden_tokens=forbidden_tokens,
+        checked=checked,
+    )
+
+    toolchain = find_lean_toolchain()
+    if toolchain is None:
+        res.error_message = "Lean 4 kernel (lake/lean) not found on PATH or ~/.elan/bin."
+        return res
+    lake_bin, lean_bin = toolchain
+
+    dep_ok, dep_out = _invoke_lake_build(
+        lake_bin,
+        layout.lake_workspace_dir,
+        ["+Zensin.Tactics", "+Zensin.AxiomAudit"],
+    )
+    if not dep_ok:
+        res.error_message = f"Lean 4 dependency build failed:\n{dep_out}"
+        return res
+
+    rel_src = _rel_posix(resolved_src, layout.project_root)
+    gen_code = emit_lean_spec(
+        checked,
+        module_name=spec_mod,
+        source_label=rel_src,
+        source_sha256=src_sha,
+    )
+
+    proof_inline = ""
+    extra_audit_lines: List[str] = []
+    if has_proof:
+        raw_proof = proof_cand.read_text(encoding="utf-8")
+        # Strip top-level `import ...` lines and redirect `Gen.<Mod>` to `__LiveGen_<Mod>`
+        stripped_proof = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw_proof)
+        proof_inline = re.sub(rf"\bGen\.{re.escape(mod_name)}\b", spec_mod, stripped_proof)
+        ns_prefix = f"{authored_ns[0]}." if authored_ns else ""
+        for thm in authored_theorems:
+            extra_audit_lines.append(
+                f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{ns_prefix}{thm} true"
+            )
+
+    raw_gate = emit_lean_gate(
+        checked,
+        mod_name,
+        spec_module=spec_mod,
+        gate_module=gate_mod,
+        authored_proof_import="__InlineProof" if has_proof else None,
+        authored_proof_namespaces=authored_ns,
+        source_label=rel_src,
+        source_sha256=src_sha,
+    )
+    gate_no_imps = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw_gate).replace(
+        "(some `__InlineProof)", "none"
+    )
+
+    stdin_parts = [
+        "import Std.Tactic.BVDecide",
+        "import Zensin.Tactics",
+        "import Zensin.AxiomAudit",
+        "",
+        gen_code,
+    ]
+    if proof_inline.strip():
+        stdin_parts.append(proof_inline)
+    if extra_audit_lines:
+        stdin_parts.extend(extra_audit_lines)
+    stdin_parts.append(gate_no_imps)
+    harness = "\n\n".join(stdin_parts) + "\n"
+
+    try:
+        proc = subprocess.run(
+            [str(lake_bin), "env", str(lean_bin), "--stdin"],
+            cwd=str(layout.lake_workspace_dir),
+            input=harness,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        rc = proc.returncode
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        res.error_message = f"Lean 4 in-memory verification failed: {exc}"
+        return res
+
+    verified_sym = f"{gate_mod}.verified_module"
+    parsed_axs = _parse_semantic_axiom_ok(out, verified_sym)
+    if rc != 0 or parsed_axs is None or forbidden_tokens:
+        res.unauthorized_axioms = _extract_unauthorized_from_error(out)
+        if any(t in ("sorry", "sorryAx") for _, t in forbidden_tokens) and "sorryAx" not in res.unauthorized_axioms:
+            res.unauthorized_axioms.append("sorryAx")
+        res.failed_obligations = _map_gate_errors_to_obligations(
+            harness, Path("<stdin>"), out.replace("<stdin>:", f"{gate_lean_path.name}:")
+        )
+        res.error_message = f"Lean 4 kernel / AxiomAudit rejected unsaved buffer:\n{out}"
+        return res
+
+    res.verified = True
+    res.verified_axioms = parsed_axs
+    return res

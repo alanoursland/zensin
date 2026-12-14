@@ -713,6 +713,174 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
                     if pipe is not None:
                         pipe.close()
 
+    def test_unsaved_buffer_cannot_inherit_on_disk_verified_status(self) -> None:
+        """Regression test (Review Finding #1): when a file on disk is clean and verified,
+        breaking the buffer in memory WITHOUT saving (using a 64-bit magic needle that survives
+        Stage-A `verify_lite` random probes and reaches Stage-B `_run_stage_b_lean_kernel`)
+        must NEVER receive `verified` status from the stale on-disk file, and must quarantine C!
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "unsaved_check_proj"
+            (proj / "src").mkdir(parents=True)
+            zs_file = proj / "src" / "needle.zs"
+            clean_disk_src = "fn check_magic(x: u64) -> u64 {\n    return x\n}\n"
+            zs_file.write_text(clean_disk_src, encoding="utf-8")
+            uri = path_to_uri(zs_file)
+
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(proj)}}
+            )
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "version": 1, "text": clean_disk_src}},
+                }
+            )
+            ver_clean = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(ver_clean["status"], "verified")
+            c_out = proj / "build" / "c" / "needle.c"
+            self.assertTrue(c_out.is_file())
+
+            # Modify buffer IN MEMORY ONLY (do NOT write to `zs_file` on disk!) with an internal
+            # `let y = x; must(y != 0x1337_BEEF_CAFE_9871)` 64-bit SAT needle that Stage-A random
+            # probing defers (`0` falsified, `1` deferred) to Stage-B Lean 4 `bv_decide`.
+            unsaved_broken_src = (
+                "fn check_magic(x: u64) -> u64 {\n"
+                "    let y = x\n"
+                "    must(y != 0x1337_BEEF_CAFE_9871)\n"
+                "    return y\n"
+                "}\n"
+            )
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": uri, "version": 2},
+                        "contentChanges": [{"text": unsaved_broken_src}],
+                    },
+                }
+            )
+            self.assertFalse(c_out.exists(), "Stale needle.c must be quarantined on unsaved buffer change!")
+
+            ver_unsaved = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 3, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(
+                ver_unsaved["status"],
+                "failed",
+                "Unsaved broken buffer falsely inherited verified status from clean on-disk source!",
+            )
+            self.assertFalse(ver_unsaved["kernelVerified"])
+
+            preview_c = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 4, "method": "zensin/previewVerifiedC", "params": {"uri": uri}}
+            )["result"]
+            self.assertFalse(preview_c["verified"])
+
+    def test_nested_subproject_inside_zensin_repo_never_overwrites_parent_artifacts(self) -> None:
+        """Regression test (Review Finding #3): a standalone project nested INSIDE a subdirectory
+        of `E:\\Projects\\zensin` (e.g., when `TEMP` or a scratch project resides under `ROOT_DIR`)
+        must resolve its own `<nested>/build/` and `<nested>/proofs/` and NEVER overwrite
+        `ROOT_DIR / "build"` or `ROOT_DIR / "proofs"`.
+        """
+        from zsc.builder import build_project, discover_default_sources, resolve_project_layout
+
+        # Ensure parent `PageAlign.lean` exists and snapshot its exact bytes
+        build_project(discover_default_sources(ROOT_DIR))
+        parent_gen_spec = ROOT_DIR / "build" / "lean" / "Gen" / "PageAlign.lean"
+        parent_manifest = ROOT_DIR / "build" / "manifest.json"
+        orig_spec_bytes = parent_gen_spec.read_bytes()
+        orig_manifest_bytes = parent_manifest.read_bytes()
+
+        nested_base = ROOT_DIR / "build" / "_tmp_nested_isolation_test"
+        shutil.rmtree(nested_base, ignore_errors=True)
+        try:
+            nested_proj = nested_base / "unrelated_nested_project"
+            (nested_proj / "src").mkdir(parents=True, exist_ok=True)
+            nested_zs = nested_proj / "src" / "page_align.zs"
+            nested_zs.write_text(
+                "fn nested_only_fn(x: u64) -> (r: u64)\nwhere (x < 10, r < 20) {\n    return x + 1\n}\n",
+                encoding="utf-8",
+            )
+
+            layout = resolve_project_layout(nested_zs)
+            self.assertEqual(layout.project_root.resolve(), nested_proj.resolve())
+            self.assertTrue(layout.is_standalone)
+
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(nested_proj)}}
+            )
+            sync_res = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "zensin/extractObligationOverride",
+                    "params": {"uri": path_to_uri(nested_zs), "obligationId": "nested_only_fn_ob_0"},
+                }
+            )["result"]
+
+            self.assertEqual(
+                uri_to_path(sync_res["specUri"]).resolve(),
+                (nested_proj / "build" / "lean" / "Gen" / "PageAlign.lean").resolve(),
+            )
+            self.assertEqual(
+                uri_to_path(sync_res["proofsUri"]).resolve(),
+                (nested_proj / "proofs" / "PageAlign.lean").resolve(),
+            )
+            # Parent repo `build/lean/Gen/PageAlign.lean`, `build/manifest.json`, and `proofs/` MUST be untouched!
+            self.assertEqual(parent_gen_spec.read_bytes(), orig_spec_bytes)
+            self.assertEqual(parent_manifest.read_bytes(), orig_manifest_bytes)
+            self.assertFalse((ROOT_DIR / "proofs" / "PageAlign.lean").exists())
+        finally:
+            shutil.rmtree(nested_base, ignore_errors=True)
+
+    def test_file_uris_with_hash_percent_and_spaces_roundtrip_and_sync(self) -> None:
+        """Regression test (Review Finding #5): file paths containing `#`, `%`, and spaces
+        (such as temporary directories with `#`) must percent-encode cleanly in `path_to_uri`
+        and round-trip losslessly through `uri_to_path` and LSP requests.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            weird_proj = Path(tmpdir) / "tmp#hash dir%25" / "proj#1"
+            (weird_proj / "src").mkdir(parents=True, exist_ok=True)
+            weird_zs = weird_proj / "src" / "page_align.zs"
+            weird_zs.write_text(
+                "fn hash_dir_fn(x: u64) -> (r: u64)\nwhere (x < 8, r < 16) {\n    return x + 1\n}\n",
+                encoding="utf-8",
+            )
+
+            encoded_uri = path_to_uri(weird_zs)
+            self.assertIn("%23", encoded_uri)
+            self.assertNotIn("#", encoded_uri)
+            decoded_path = uri_to_path(encoded_uri)
+            self.assertIsNotNone(decoded_path)
+            assert decoded_path is not None
+            self.assertEqual(decoded_path.resolve(), weird_zs.resolve())
+
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(weird_proj)}}
+            )
+            sync_res = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "zensin/extractObligationOverride",
+                    "params": {"uri": encoded_uri, "obligationId": "hash_dir_fn_ob_0"},
+                }
+            )["result"]
+            self.assertTrue((weird_proj / "build" / "lean" / "Gen" / "PageAlign.lean").is_file())
+            self.assertTrue((weird_proj / "proofs" / "PageAlign.lean").is_file())
+            self.assertEqual(
+                uri_to_path(sync_res["proofsUri"]).resolve(),
+                (weird_proj / "proofs" / "PageAlign.lean").resolve(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

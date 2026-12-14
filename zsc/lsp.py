@@ -20,7 +20,7 @@ import re
 import sys
 import threading
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlsplit
 
 from .ast_nodes import (
     AssignStmt,
@@ -46,7 +46,9 @@ from .builder import (
     load_manifest,
     quarantine_if_dirty,
     resolve_project_layout,
+    sha256_file,
     sha256_text,
+    verify_in_memory_module,
 )
 from .codegen_c import emit_c
 from .codegen_lean import (
@@ -109,19 +111,20 @@ SEMANTIC_TOKEN_MODIFIERS: List[str] = [
 def uri_to_path(uri: str) -> Optional[Path]:
     if not uri.startswith("file://"):
         return None
-    parsed = urlparse(uri)
+    parsed = urlsplit(uri)
+    if parsed.scheme != "file":
+        return None
     raw_path = unquote(parsed.path)
-    # Windows `file:///e:/Projects/...` or `file:///E:/Projects/...`
-    if os.name == "nt" and re.match(r"^/[A-Za-z]:", raw_path):
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw_path = f"//{unquote(parsed.netloc)}{raw_path}"
+    elif os.name == "nt" and re.match(r"^/[A-Za-z]:", raw_path):
         raw_path = raw_path[1:]
     return Path(raw_path)
 
 
 def path_to_uri(path: Path) -> str:
-    resolved = path.resolve().as_posix()
-    if not resolved.startswith("/"):
-        resolved = "/" + resolved
-    return f"file://{resolved}"
+    """Converts `path` to an RFC 8089 percent-encoded `file://` URI (escaping `#`, `?`, `%`, spaces)."""
+    return path.resolve().as_uri()
 
 
 def _to_lean_module_name(stem: str) -> str:
@@ -429,7 +432,11 @@ class ZensinLanguageServer:
         # Quarantine stale `build/c/<stem>.c` immediately if buffer diverges from verified manifest!
         zs_disk = uri_to_path(uri)
         if zs_disk is not None and zs_disk.is_file():
-            quarantine_if_dirty(zs_disk, source_text_override=text)
+            quarantine_if_dirty(
+                zs_disk,
+                source_text_override=text,
+                workspace_hint=self.workspace_root,
+            )
 
         if run_fast_falsify and checked is not None and not is_grow:
             self._run_stage_a_falsification(state)
@@ -481,13 +488,17 @@ class ZensinLanguageServer:
         self, uri: str
     ) -> Tuple[str, ProjectLayout, Path, Path, Path]:
         """Returns `(module_name, layout, gen_spec_path, gate_path, authored_proofs_path)`.
-        Uses `resolve_project_layout` so external projects build and store proofs strictly inside
-        their own `<project>/build/` and `<project>/proofs/` directories, never colliding with
-        the compiler's own workspace.
+        Uses `resolve_project_layout` with `workspace_hint=self.workspace_root` so external and
+        nested projects build and store proofs strictly inside their own `<project>/build/` and
+        `<project>/proofs/` directories, never colliding with the compiler's own workspace.
         """
         zs_path = uri_to_path(uri)
-        anchor = zs_path if (zs_path is not None and zs_path.parent.exists()) else self.workspace_root
-        layout = resolve_project_layout(anchor)
+        anchor = (
+            zs_path
+            if (zs_path is not None and zs_path.parent.exists())
+            else self.workspace_root
+        )
+        layout = resolve_project_layout(anchor, workspace_hint=self.workspace_root)
         stem = zs_path.stem if zs_path is not None else "ZsModule"
         mod_name = _to_lean_module_name(stem)
         spec_path = layout.gen_dir / f"{mod_name}.lean"
@@ -531,7 +542,11 @@ class ZensinLanguageServer:
             return
         zs_disk = uri_to_path(uri)
         if zs_disk is not None and zs_disk.is_file():
-            quarantine_if_dirty(zs_disk, source_text_override=state.text)
+            quarantine_if_dirty(
+                zs_disk,
+                source_text_override=state.text,
+                workspace_hint=self.workspace_root,
+            )
         if state.checked is None or self.verify_on_save_mode == "off":
             return
 
@@ -539,7 +554,11 @@ class ZensinLanguageServer:
         clean_stage_a = self._run_stage_a_falsification(state)
         if not clean_stage_a:
             if zs_disk is not None and zs_disk.is_file():
-                quarantine_if_dirty(zs_disk, force_quarantine=True)
+                quarantine_if_dirty(
+                    zs_disk,
+                    force_quarantine=True,
+                    workspace_hint=self.workspace_root,
+                )
             return
         if self.verify_on_save_mode == "fast-falsify":
             return
@@ -562,11 +581,29 @@ class ZensinLanguageServer:
             checked = state.checked
             text_snap = state.text
 
+        if uri.startswith("file:///virtual/"):
+            return None
         zs_path = uri_to_path(uri)
-        if zs_path is None or not zs_path.is_file():
+        if zs_path is None or not zs_path.parent.exists():
             return None
 
-        bres = build_single_module(zs_path)
+        snap_sha = sha256_text(text_snap)
+        on_disk_matches_buffer = zs_path.is_file() and sha256_file(zs_path) == snap_sha
+        if on_disk_matches_buffer:
+            bres = build_single_module(zs_path, workspace_hint=self.workspace_root)
+            # Guard against race where on-disk file changed mid-build
+            if bres.source_sha256 != snap_sha:
+                return None
+        else:
+            # Unsaved buffer diverges from disk: verify `text_snap` directly in memory
+            # without trusting stale on-disk `.zs` or unlocking `build/c/` on disk!
+            bres = verify_in_memory_module(
+                zs_path,
+                text_snap,
+                checked,
+                workspace_hint=self.workspace_root,
+            )
+
         la = bres.to_lean_proof_audit()
         rep = generate_audit_report(checked, uri, proof_file=None)
         rep.lean_audit = la
@@ -609,7 +646,11 @@ class ZensinLanguageServer:
 
         with self._lock:
             cur = self._docs.get(uri)
-            if cur is None or cur.verify_generation != expected_gen:
+            if (
+                cur is None
+                or cur.verify_generation != expected_gen
+                or sha256_text(cur.text) != snap_sha
+            ):
                 return la
             cur.lean_audit = la
             cur.audit_report = rep
@@ -1208,7 +1249,7 @@ class ZensinLanguageServer:
 
         # Direction 2: `.lean` (`proofs/<Mod>.lean`, `build/lean/Gate/<Mod>Gate.lean`, `build/lean/Gen/<Mod>.lean`) -> `.zs`
         if file_path.suffix == ".lean" and file_path.is_file():
-            layout = resolve_project_layout(file_path)
+            layout = resolve_project_layout(file_path, workspace_hint=self.workspace_root)
             plines = file_path.read_text(encoding="utf-8").splitlines()
             start_idx = min(max(0, line0), max(0, len(plines) - 1))
             search_indices = list(range(start_idx, -1, -1))
