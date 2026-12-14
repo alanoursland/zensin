@@ -881,6 +881,136 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
                 (weird_proj / "proofs" / "PageAlign.lean").resolve(),
             )
 
+    def test_in_memory_verification_catches_private_helper_and_metaprogram_axioms(self) -> None:
+        """Regression test (Review Round 2 Finding #1): unsaved in-memory verification must run
+        the full module-wide kernel axiom audit (`verifyCurrentModuleAxioms` over `env.constants.map₂`),
+        catching spoofed axioms or `sorryAx` hidden inside `private def` / `private theorem` /
+        `run_cmd Lean.addDecl` blocks that do not match public `theorem` regexes.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "priv_audit_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+            zs_file = proj / "src" / "vault.zs"
+            zs_file.write_text("fn id_word(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+
+            # Authored proof file injects a spoofed axiom via `Lean.addDecl` (zero `sorry`/`axiom`
+            # surface tokens!) and references it ONLY inside a `private def` (not a public theorem).
+            proof_file = proj / "proofs" / "Vault.lean"
+            proof_file.write_text(
+                "import Lean\n"
+                "import Std.Tactic.BVDecide\n"
+                "import Gen.Vault\n\n"
+                "namespace Proofs.Vault\n"
+                "open Gen.Vault\n\n"
+                "run_cmd Lean.Elab.Command.liftCoreM do\n"
+                "  let d := Lean.Declaration.axiomDecl {\n"
+                "    name := `Proofs.Vault.hidden_spoof._native.bv_decide.ax_1_5\n"
+                "    levelParams := []\n"
+                "    type := Lean.mkConst ``True\n"
+                "    isUnsafe := false\n"
+                "  }\n"
+                "  Lean.addDecl d\n\n"
+                "private def hidden_private_witness : True :=\n"
+                "  Proofs.Vault.hidden_spoof._native.bv_decide.ax_1_5\n\n"
+                "end Proofs.Vault\n",
+                encoding="utf-8",
+            )
+
+            uri = path_to_uri(zs_file)
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(proj)}}
+            )
+            # Open with UNSAVED in-memory modification so `verify_in_memory_module` runs!
+            unsaved_src = "fn id_word(x: u64) -> u64 {\n    return x ^ 0\n}\n"
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "version": 1, "text": unsaved_src}},
+                }
+            )
+            ver = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(
+                ver["status"],
+                "failed",
+                "In-memory verification missed spoofed axiom inside `private def` / `Lean.addDecl`!",
+            )
+            self.assertFalse(ver["kernelVerified"])
+            self.assertIn("UNAUTHORIZED AXIOM", ver.get("kernelError") or "")
+
+    def test_unsaved_verification_preserves_custom_stdlib_and_workspace_lean_imports(self) -> None:
+        """Regression test (Review Round 2 Finding #2): unsaved in-memory verification must
+        preserve custom `import` lines (both standard-library imports like `import Lean` and
+        sibling helper modules in `proofs/`) inside authored `proofs/<Module>.lean` files.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "custom_imports_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            zs_file = proj / "src" / "importer.zs"
+            zs_file.write_text(
+                "fn low_byte(x: u64) -> (r: u64)\nwhere (r <= 255) {\n    return x & 255\n}\n",
+                encoding="utf-8",
+            )
+
+            # Sibling custom Lean helper module in `proofs/SharedBitLemmas.lean`
+            (proj / "proofs" / "SharedBitLemmas.lean").write_text(
+                "import Std.Tactic.BVDecide\n\n"
+                "namespace SharedBitLemmas\n"
+                "theorem mask_255_le (x : BitVec 64) : ((x &&& 255#64) <= 255#64) = true := by\n"
+                "  bv_decide\n"
+                "end SharedBitLemmas\n",
+                encoding="utf-8",
+            )
+
+            # Authored `proofs/Importer.lean` depends on BOTH `import Lean` AND `import SharedBitLemmas`!
+            (proj / "proofs" / "Importer.lean").write_text(
+                "import Lean\n"
+                "import Std.Tactic.BVDecide\n"
+                "import SharedBitLemmas\n"
+                "import Gen.Importer\n\n"
+                "namespace Proofs.Importer\n"
+                "open Gen.Importer\n\n"
+                "def check_lean_import_available : Lean.Name := Lean.Name.mkSimple \"ok\"\n\n"
+                "theorem low_byte_ob_0_proof : Gen.Importer.low_byte_ob_0_Prop := by\n"
+                "  intro x\n"
+                "  exact SharedBitLemmas.mask_255_le x\n\n"
+                "end Proofs.Importer\n",
+                encoding="utf-8",
+            )
+
+            uri = path_to_uri(zs_file)
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(proj)}}
+            )
+            # Modify buffer in memory (unsaved comment/whitespace change) so `verify_in_memory_module` runs!
+            unsaved_src = (
+                "// Unsaved editor buffer comment\n"
+                "fn low_byte(x: u64) -> (r: u64)\nwhere (r <= 255) {\n    return x & 255\n}\n"
+            )
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "version": 1, "text": unsaved_src}},
+                }
+            )
+            ver = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(
+                ver["status"],
+                "verified",
+                f"Unsaved verification failed with custom Lean imports: {ver.get('kernelError')}",
+            )
+            self.assertTrue(ver["kernelVerified"])
+
 
 if __name__ == "__main__":
     unittest.main()

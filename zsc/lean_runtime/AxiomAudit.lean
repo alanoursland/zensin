@@ -101,20 +101,46 @@ def verifyModuleAxioms (modName : Name) (allowBVDecide : Bool := true) : MetaM (
         allAxioms := allAxioms.push ax
   return allAxioms
 
+/-- Semantically verifies every constant declared in the current module being compiled
+    (`env.constants.map₂`), catching `sorryAx`, unsafe declarations, or custom/spoofed axioms
+    inside `private theorem`s, `def`s, helper lemmas, or metaprogram `Lean.addDecl` blocks
+    (including during `--stdin` unsaved-buffer verification). -/
+def verifyCurrentModuleAxioms (allowBVDecide : Bool := true) : MetaM (Array Name) := do
+  let env ← getEnv
+  let localNames : Array Name :=
+    env.constants.map₂.foldl (init := #[]) fun acc cname _ => acc.push cname
+  let mut allAxioms : Array Name := #[]
+  let mut seen : Std.HashSet Name := {}
+  for cname in localNames do
+    if (env.find? cname).isNone then
+      continue
+    let axs ← verifyConstantAxioms cname allowBVDecide
+    for ax in axs do
+      if !seen.contains ax then
+        seen := seen.insert ax
+        allAxioms := allAxioms.push ax
+  return allAxioms
+
 /-- Entry point invoked by `zsc audit` / `zsc emit-c` / `zsc emit-rs` via `#eval`. -/
 def cliAuditTarget (target : Name) (allowBVDecide : Bool := true) : MetaM Unit := do
   let axs ← verifyConstantAxioms target allowBVDecide
   let rendered := String.intercalate ", " (axs.toList.map toString)
   IO.println s!"ZENSIN_AXIOM_AUDIT_OK {target}: [{rendered}]"
 
-/-- Compile-time gate invoked inside `build/lean/Gate/<Module>Gate.lean` to verify both
-    `verified_module` AND every theorem/declaration inside an optional `proofs/<Module>.lean` module. -/
+/-- Compile-time gate invoked inside `build/lean/Gate/<Module>Gate.lean` (and in-memory `--stdin`
+    verification) to verify `verified_module`, EVERY declaration in the current module
+    (`env.constants.map₂`), AND every declaration inside an optional imported `proofs/<Module>.lean`. -/
 def cliAuditGate (verifiedSuite : Name) (authoredProofMod? : Option Name := none) (allowBVDecide : Bool := true) : MetaM Unit := do
   let suiteAxs ← verifyConstantAxioms verifiedSuite allowBVDecide
   let mut merged : Array Name := suiteAxs
   let mut seen : Std.HashSet Name := {}
   for ax in suiteAxs do
     seen := seen.insert ax
+  let localAxs ← verifyCurrentModuleAxioms allowBVDecide
+  for ax in localAxs do
+    if !seen.contains ax then
+      seen := seen.insert ax
+      merged := merged.push ax
   if let some modName := authoredProofMod? then
     let modAxs ← verifyModuleAxioms modName allowBVDecide
     for ax in modAxs do

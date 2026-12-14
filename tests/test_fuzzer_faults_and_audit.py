@@ -341,6 +341,39 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertIn("#[no_mangle]", rs_ffi_text)
             self.assertIn('extern "C"', rs_ffi_text)
 
+    def test_mixed_project_build_isolates_each_source_into_its_own_workspace(self) -> None:
+        """Regression test (Review Round 2 Finding #3): invoking `zsc build` (`build_project`)
+        with explicit source paths belonging to DIFFERENT projects must partition by project layout
+        and write each project's outputs strictly into its own `<proj>/build/` workspace.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            proj_alpha = base / "proj_alpha"
+            proj_beta = base / "proj_beta"
+            (proj_alpha / "src").mkdir(parents=True)
+            (proj_beta / "src").mkdir(parents=True)
+
+            # Intentionally use the EXACT same filename (`shared_mod.zs`) in both projects!
+            alpha_zs = proj_alpha / "src" / "shared_mod.zs"
+            beta_zs = proj_beta / "src" / "shared_mod.zs"
+            alpha_zs.write_text("fn alpha_only(x: u64) -> u64 {\n    return x & 0xFF\n}\n", encoding="utf-8")
+            beta_zs.write_text("fn beta_only(y: u64) -> u64 {\n    return y | 0x100\n}\n", encoding="utf-8")
+
+            rc = cli_main(["build", str(alpha_zs), str(beta_zs)])
+            self.assertEqual(rc, 0)
+
+            alpha_c = proj_alpha / "build" / "c" / "shared_mod.c"
+            beta_c = proj_beta / "build" / "c" / "shared_mod.c"
+            self.assertTrue(alpha_c.is_file(), "proj_alpha missing its own build/c/shared_mod.c")
+            self.assertTrue(beta_c.is_file(), "proj_beta missing its own build/c/shared_mod.c")
+
+            alpha_c_txt = alpha_c.read_text(encoding="utf-8")
+            beta_c_txt = beta_c.read_text(encoding="utf-8")
+            self.assertIn("alpha_only", alpha_c_txt)
+            self.assertNotIn("beta_only", alpha_c_txt)
+            self.assertIn("beta_only", beta_c_txt)
+            self.assertNotIn("alpha_only", beta_c_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

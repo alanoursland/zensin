@@ -359,8 +359,24 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 authored_proof_namespaces=authored_ns_list,
             )
         else:
+            extra_ws_imps = [
+                imp
+                for imp in imports
+                if imp != gen_imp_match
+                and imp not in ("Zensin.Tactics", "Zensin.AxiomAudit")
+                and _is_workspace_import_resolvable(imp, resolved_root)
+            ]
             b_proc = subprocess.run(
-                [str(lake_bin), "--dir", str(resolved_root), "build", "+Zensin.Tactics", "+Zensin.AxiomAudit", f"+{gen_imp_match}"],
+                [
+                    str(lake_bin),
+                    "--dir",
+                    str(resolved_root),
+                    "build",
+                    "+Zensin.Tactics",
+                    "+Zensin.AxiomAudit",
+                    f"+{gen_imp_match}",
+                    *[f"+{imp}" for imp in extra_ws_imps],
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -382,10 +398,20 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 authored_proof_import="__InlineProof",
                 authored_proof_namespaces=authored_ns_list,
             ).replace("import __InlineProof\n", "").replace("(some `__InlineProof)", "none")
-            # Strip imports from `raw` and inline above `inline_gate`
+            merged_imps: List[str] = [
+                "Std.Tactic.BVDecide",
+                "Zensin.Tactics",
+                "Zensin.AxiomAudit",
+                gen_imp_match,
+            ]
+            for imp in imports:
+                if imp not in merged_imps:
+                    merged_imps.append(imp)
+            imp_header = "\n".join(f"import {imp}" for imp in merged_imps)
             raw_body = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw)
             gate_harness = (
-                f"import Std.Tactic.BVDecide\nimport Zensin.Tactics\nimport Zensin.AxiomAudit\nimport {gen_imp_match}\n\n"
+                imp_header
+                + "\n\n"
                 + raw_body
                 + "\n\n"
                 + re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", inline_gate)

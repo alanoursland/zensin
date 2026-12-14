@@ -183,6 +183,7 @@ class ModuleBuildResult:
 class BuildSummary:
     layout: ProjectLayout
     results: List[ModuleBuildResult]
+    layouts: Tuple[ProjectLayout, ...] = ()
 
     @property
     def all_verified(self) -> bool:
@@ -674,12 +675,56 @@ def build_project(
     force: bool = False,
     workspace_hint: Optional[Path] = None,
 ) -> BuildSummary:
-    """Builds one or more `.zs` (or `.zsg`) modules in a shared `ProjectLayout`."""
+    """Builds one or more `.zs` (or `.zsg`) modules, automatically partitioning sources across
+    distinct `ProjectLayout` workspaces so mixed-project invocations never share or cross-pollute
+    a single `build/` directory.
+    """
     if not sources:
         raise ValueError("No `.zs` source files found to build.")
 
     resolved_sources = [p.resolve() for p in sources]
-    layout = resolve_project_layout(resolved_sources[0], workspace_hint=workspace_hint)
+    groups: Dict[Path, Tuple[ProjectLayout, List[Path]]] = {}
+    for sp in resolved_sources:
+        sp_layout = resolve_project_layout(sp, workspace_hint=workspace_hint)
+        root_key = sp_layout.project_root
+        if root_key not in groups:
+            groups[root_key] = (sp_layout, [])
+        if sp not in groups[root_key][1]:
+            groups[root_key][1].append(sp)
+
+    results_by_path: Dict[Path, ModuleBuildResult] = {}
+    ordered_layouts: List[ProjectLayout] = []
+    for _root_key, (grp_layout, grp_sources) in groups.items():
+        ordered_layouts.append(grp_layout)
+        grp_results = _build_single_layout_group(
+            grp_layout,
+            grp_sources,
+            targets=targets,
+            line_directives=line_directives,
+            ffi_c_rust=ffi_c_rust,
+            force=force,
+        )
+        for sp, mres in zip(grp_sources, grp_results):
+            results_by_path[sp] = mres
+
+    ordered_results = [results_by_path[sp] for sp in resolved_sources]
+    return BuildSummary(
+        layout=ordered_layouts[0],
+        results=ordered_results,
+        layouts=tuple(ordered_layouts),
+    )
+
+
+def _build_single_layout_group(
+    layout: ProjectLayout,
+    resolved_sources: Sequence[Path],
+    *,
+    targets: Tuple[str, ...] = ("c", "rs", "py", "audit"),
+    line_directives: bool = True,
+    ffi_c_rust: bool = False,
+    force: bool = False,
+) -> List[ModuleBuildResult]:
+    """Builds modules belonging to a single resolved `ProjectLayout`."""
     ensure_lake_workspace(layout)
 
     manifest = load_manifest(layout.manifest_path)
@@ -963,8 +1008,7 @@ def build_project(
         manifest["lean_toolchain"] = toolchain_str
         save_manifest(layout.manifest_path, manifest)
 
-    ordered = [results_by_mod[to_lean_module_name(sp.stem)] for sp in resolved_sources]
-    return BuildSummary(layout=layout, results=ordered)
+    return [results_by_mod[to_lean_module_name(sp.stem)] for sp in resolved_sources]
 
 
 def _invoke_lake_build(
@@ -1206,15 +1250,6 @@ def verify_in_memory_module(
         return res
     lake_bin, lean_bin = toolchain
 
-    dep_ok, dep_out = _invoke_lake_build(
-        lake_bin,
-        layout.lake_workspace_dir,
-        ["+Zensin.Tactics", "+Zensin.AxiomAudit"],
-    )
-    if not dep_ok:
-        res.error_message = f"Lean 4 dependency build failed:\n{dep_out}"
-        return res
-
     rel_src = _rel_posix(resolved_src, layout.project_root)
     gen_code = emit_lean_spec(
         checked,
@@ -1223,18 +1258,69 @@ def verify_in_memory_module(
         source_sha256=src_sha,
     )
 
+    merged_imports: List[str] = [
+        "Std.Tactic.BVDecide",
+        "Zensin.Tactics",
+        "Zensin.AxiomAudit",
+    ]
+    local_ws_imports: List[str] = []
     proof_inline = ""
-    extra_audit_lines: List[str] = []
     if has_proof:
         raw_proof = proof_cand.read_text(encoding="utf-8")
-        # Strip top-level `import ...` lines and redirect `Gen.<Mod>` to `__LiveGen_<Mod>`
+        clean_proof = strip_lean_comments(raw_proof)
+        for imp in re.findall(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean_proof):
+            if imp == f"Gen.{mod_name}":
+                continue
+            if imp not in merged_imports:
+                merged_imports.append(imp)
+            top_pkg = imp.split(".", 1)[0]
+            if top_pkg not in ("Std", "Init", "Lean", "Zensin"):
+                imp_rel = Path(*imp.split(".")).with_suffix(".lean")
+                if any(
+                    (base / imp_rel).is_file()
+                    for base in (
+                        layout.proofs_dir,
+                        layout.lake_workspace_dir,
+                        layout.project_root / "lean",
+                    )
+                ):
+                    if imp not in local_ws_imports:
+                        local_ws_imports.append(imp)
+
+        # Strip top-level `import ...` lines (hoisted into `merged_imports`) and redirect `Gen.<Mod>`
         stripped_proof = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw_proof)
         proof_inline = re.sub(rf"\bGen\.{re.escape(mod_name)}\b", spec_mod, stripped_proof)
-        ns_prefix = f"{authored_ns[0]}." if authored_ns else ""
-        for thm in authored_theorems:
-            extra_audit_lines.append(
-                f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{ns_prefix}{thm} true"
-            )
+
+    # Reconfigure Lake if new `.lean` modules were added to `proofs/` (e.g. a custom helper library)
+    manifest = load_manifest(layout.manifest_path)
+    current_proof_roots = (
+        sorted(p.stem for p in layout.proofs_dir.glob("*.lean"))
+        if layout.proofs_dir.is_dir()
+        else []
+    )
+    need_reconfig = bool(local_ws_imports) and (manifest.get("proof_roots") != current_proof_roots)
+    if need_reconfig:
+        import shutil
+
+        for cfg_dir in (
+            layout.lake_workspace_dir / ".lake" / "config",
+            layout.lake_dir / "config",
+        ):
+            if cfg_dir.is_dir():
+                shutil.rmtree(cfg_dir, ignore_errors=True)
+        manifest["proof_roots"] = current_proof_roots
+        save_manifest(layout.manifest_path, manifest)
+
+    dep_targets = ["+Zensin.Tactics", "+Zensin.AxiomAudit", *[f"+{imp}" for imp in local_ws_imports]]
+    dep_ok, dep_out = _invoke_lake_build(
+        lake_bin,
+        layout.lake_workspace_dir,
+        dep_targets,
+        reconfigure=need_reconfig,
+    )
+    if not dep_ok:
+        res.error_message = f"Lean 4 dependency build failed:\n{dep_out}"
+        return res
 
     raw_gate = emit_lean_gate(
         checked,
@@ -1250,17 +1336,19 @@ def verify_in_memory_module(
         "(some `__InlineProof)", "none"
     )
 
+    import_header = "\n".join(f"import {imp}" for imp in merged_imports)
     stdin_parts = [
-        "import Std.Tactic.BVDecide",
-        "import Zensin.Tactics",
-        "import Zensin.AxiomAudit",
+        import_header,
         "",
         gen_code,
     ]
     if proof_inline.strip():
         stdin_parts.append(proof_inline)
-    if extra_audit_lines:
-        stdin_parts.extend(extra_audit_lines)
+    for wimp in local_ws_imports:
+        stdin_parts.append(
+            f"#eval show Lean.Meta.MetaM Unit from do "
+            f"let _ ← Zensin.AxiomAudit.verifyModuleAxioms `{wimp} true; pure ()"
+        )
     stdin_parts.append(gate_no_imps)
     harness = "\n\n".join(stdin_parts) + "\n"
 
