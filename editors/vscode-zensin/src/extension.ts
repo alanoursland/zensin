@@ -1,3 +1,6 @@
+import * as cp from "child_process";
+import * as fs from "fs";
+import * as path from "path";
 import * as vscode from "vscode";
 import {
   LanguageClient,
@@ -5,7 +8,11 @@ import {
   ServerOptions
 } from "vscode-languageclient/node";
 import { ZensinAuditTreeProvider } from "./auditTreeView";
-import { switchSourceAndProof, syncCompanionProofStubs } from "./proofBridge";
+import {
+  extractObligationOverride,
+  switchSourceAndProof,
+  syncCompanionProofStubs
+} from "./proofBridge";
 
 let client: LanguageClient | undefined;
 
@@ -26,25 +33,63 @@ class VerifiedCPreviewProvider implements vscode.TextDocumentContentProvider {
   }
 }
 
-function resolveServerCommand(workspaceRoot: string | undefined): { command: string; args: string[]; cwd?: string } {
+function findPythonExecutable(): string {
+  const candidates = process.platform === "win32" ? ["py", "python", "python3"] : ["python3", "python"];
+  for (const cmd of candidates) {
+    try {
+      const res = cp.spawnSync(cmd, ["-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"], {
+        timeout: 2500,
+        windowsHide: true
+      });
+      if (res.status === 0) {
+        return cmd;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return process.platform === "win32" ? "python" : "python3";
+}
+
+function resolveServerCommand(
+  extensionPath: string,
+  workspaceRoot: string | undefined
+): { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv } {
   const cfg = vscode.workspace.getConfiguration("zensin");
   const custom = cfg.get<string[]>("server.command", []);
-  if (custom.length > 0) {
-    return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot };
+
+  const pyPaths: string[] = [];
+  if (workspaceRoot && fs.existsSync(path.join(workspaceRoot, "zsc", "__init__.py"))) {
+    pyPaths.push(workspaceRoot);
   }
-  const pyCmd = process.platform === "win32" ? "py" : "python3";
-  return { command: pyCmd, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot };
+  const bundledDir = path.join(extensionPath, "bundled");
+  if (fs.existsSync(bundledDir)) {
+    pyPaths.push(bundledDir);
+  }
+  if (process.env.PYTHONPATH) {
+    pyPaths.push(process.env.PYTHONPATH);
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONPATH: pyPaths.join(path.delimiter)
+  };
+
+  if (custom.length > 0) {
+    return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot, env };
+  }
+  const pyCmd = findPythonExecutable();
+  return { command: pyCmd, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot, env };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  const srv = resolveServerCommand(wsFolder);
+  const srv = resolveServerCommand(context.extensionPath, wsFolder);
   const cfg = vscode.workspace.getConfiguration("zensin");
 
   const serverOptions: ServerOptions = {
     command: srv.command,
     args: srv.args,
-    options: { cwd: srv.cwd }
+    options: { cwd: srv.cwd, env: srv.env }
   };
 
   const clientOptions: LanguageClientOptions = {
@@ -81,6 +126,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         auditTree.refresh(uri);
       }
     }),
+    vscode.commands.registerCommand(
+      "zensin.extractObligationOverride",
+      async (uri?: string, obligationId?: string) => {
+        if (client) {
+          await extractObligationOverride(client, uri, obligationId);
+          auditTree.refresh(uri);
+        }
+      }
+    ),
     vscode.commands.registerCommand("zensin.previewVerifiedC", async (argUri?: string) => {
       const targetUri = argUri ?? vscode.window.activeTextEditor?.document.uri.toString();
       if (!targetUri) {

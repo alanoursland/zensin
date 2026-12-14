@@ -1,5 +1,6 @@
-"""Structural Lean 4 Formalization Validator, Binary `.o` Zero-Runtime-Dependency
-Symbol Audit (`nm`), and Multi-Seed Csmith Soak Tests.
+"""Structural Lean 4 Formalization Validator, `build/` + `proofs/` Architecture Audit,
+DWARF `#line` Source-Map Verification, Binary `.o` Zero-Runtime-Dependency Symbol Audit (`nm`),
+and Multi-Seed Csmith Soak Tests.
 """
 
 from pathlib import Path
@@ -16,6 +17,7 @@ from zsc.audit import (
     find_lean_toolchain,
     strip_lean_comments,
 )
+from zsc.builder import build_project, discover_default_sources, sha256_text
 from zsc.codegen_c import emit_c
 from zsc.codegen_lean import emit_lean_spec
 from zsc.codegen_py import load_python_module
@@ -27,25 +29,28 @@ from zsc.sema import analyze
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 LEAN_DIR = ROOT_DIR / "lean"
+PROOFS_DIR = ROOT_DIR / "proofs"
+BUILD_DIR = ROOT_DIR / "build"
 EXAMPLES_DIR = ROOT_DIR / "examples"
 
 GCC_BIN = shutil.which("gcc")
 RUSTC_BIN = shutil.which("rustc")
 NM_BIN = shutil.which("nm")
+OBJDUMP_BIN = shutil.which("objdump")
 
 
 GENERATED_MAPPING = (
-    ("page_align.zs", "PageAlign"),
-    ("frame_allocator.zs", "FrameAllocator"),
-    ("capability_vault.zs", "CapabilityVault"),
-    ("trap_dispatch.zs", "TrapDispatch"),
-    ("microkernel_ipc.zs", "MicrokernelIpc"),
-    ("sv39_mmu_grown.zs", "Sv39MmuGrown"),
-    ("self_lexer.zs", "SelfLexer"),
-    ("riscv_trap_kernel.zs", "RiscvTrapKernel"),
-    ("secded_ecc.zs", "SecdedEcc"),
-    ("cfi_glitch_guard.zs", "CfiGlitchGuard"),
-    ("../editors/vscode-zensin/lsp_tokens.zs", "LspTokens"),
+    ("examples/page_align.zs", "PageAlign"),
+    ("examples/frame_allocator.zs", "FrameAllocator"),
+    ("examples/capability_vault.zs", "CapabilityVault"),
+    ("examples/trap_dispatch.zs", "TrapDispatch"),
+    ("examples/microkernel_ipc.zs", "MicrokernelIpc"),
+    ("examples/sv39_mmu_grown.zs", "Sv39MmuGrown"),
+    ("examples/self_lexer.zs", "SelfLexer"),
+    ("examples/riscv_trap_kernel.zs", "RiscvTrapKernel"),
+    ("examples/secded_ecc.zs", "SecdedEcc"),
+    ("examples/cfi_glitch_guard.zs", "CfiGlitchGuard"),
+    ("editors/vscode-zensin/lsp_tokens.zs", "LspTokens"),
 )
 
 LEAN_BUILTINS = {
@@ -101,24 +106,71 @@ LEAN_BUILTINS = {
 
 
 class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Ensure `build/` is populated (hits `manifest.json` cache in <50ms if already warm!)
+        summary = build_project(discover_default_sources(ROOT_DIR))
+        assert summary.all_verified, "Default repository `zsc build` failed in setUpClass"
+
+    def test_retired_generated_dir_is_absent_and_bundled_runtime_matches_core(self) -> None:
+        """Verifies `lean/Zensin/Generated/` is permanently deleted and `zsc/lean_runtime/`
+        + `editors/vscode-zensin/bundled/` match canonical compiler sources byte-for-byte.
+        """
+        self.assertFalse(
+            (LEAN_DIR / "Zensin" / "Generated").exists(),
+            "lean/Zensin/Generated/ must not exist; generated specs belong in gitignored build/lean/Gen/!",
+        )
+        runtime_dir = ROOT_DIR / "zsc" / "lean_runtime"
+        self.assertEqual(
+            (runtime_dir / "Tactics.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
+            (LEAN_DIR / "Zensin" / "Tactics.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
+        )
+        self.assertEqual(
+            (runtime_dir / "AxiomAudit.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
+            (LEAN_DIR / "Zensin" / "AxiomAudit.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
+        )
+        self.assertEqual(
+            (runtime_dir / "lean-toolchain").read_text(encoding="utf-8").strip(),
+            (ROOT_DIR / "lean-toolchain").read_text(encoding="utf-8").strip(),
+        )
+
+        bundled_zsc = ROOT_DIR / "editors" / "vscode-zensin" / "bundled" / "zsc"
+        for py_file in sorted((ROOT_DIR / "zsc").glob("*.py")):
+            self.assertEqual(
+                (bundled_zsc / py_file.name).read_text(encoding="utf-8").replace("\r\n", "\n"),
+                py_file.read_text(encoding="utf-8").replace("\r\n", "\n"),
+                f"Bundled {py_file.name} is out of sync with zsc/{py_file.name}",
+            )
+
     def test_all_lean_imports_namespaces_and_brackets_are_valid(self) -> None:
-        lean_files = sorted(LEAN_DIR.rglob("*.lean"))
-        self.assertGreaterEqual(len(lean_files), 21)
+        lean_files = (
+            sorted(LEAN_DIR.rglob("*.lean"))
+            + sorted(PROOFS_DIR.rglob("*.lean"))
+            + sorted((BUILD_DIR / "lean" / "Gen").glob("*.lean"))
+            + sorted((BUILD_DIR / "lean" / "Gate").glob("*.lean"))
+        )
+        self.assertGreaterEqual(len(lean_files), 33)
+
+        def import_exists(imp_name: str) -> bool:
+            rel = Path(*imp_name.split(".")).with_suffix(".lean")
+            return any(
+                (base / rel).is_file()
+                for base in (LEAN_DIR, PROOFS_DIR, BUILD_DIR / "lean")
+            )
 
         for lf in lean_files:
             if lf.name == "lakefile.lean":
                 continue
-            with self.subTest(lean_file=str(lf.relative_to(LEAN_DIR))):
+            with self.subTest(lean_file=str(lf.relative_to(ROOT_DIR))):
                 clean = strip_lean_comments(lf.read_text(encoding="utf-8"))
 
-                # 1. Every local `import Foo.Bar` resolves to `lean/Foo/Bar.lean` (Std/Init/Lean are toolchain imports)
+                # 1. Every local `import Foo.Bar` resolves inside `{lean/, proofs/, build/lean/}`
                 for imp_m in re.finditer(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean):
                     imp_name = imp_m.group(1)
                     if imp_name.split(".")[0] in ("Std", "Init", "Lean"):
                         continue
-                    mod_rel = Path(*imp_name.split(".")).with_suffix(".lean")
                     self.assertTrue(
-                        (LEAN_DIR / mod_rel).exists(),
+                        import_exists(imp_name),
                         f"Broken Lean import '{imp_name}' in {lf}",
                     )
 
@@ -148,18 +200,26 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                 self.assertEqual(scope_stack, [], f"Unclosed namespace/section scopes {scope_stack} in {lf}")
 
     def test_generated_lean_specs_are_fresh_and_have_zero_unbound_identifiers(self) -> None:
-        for zs_name, mod_name in GENERATED_MAPPING:
+        for rel_zs, mod_name in GENERATED_MAPPING:
             with self.subTest(module=mod_name):
-                zs_text = (EXAMPLES_DIR / zs_name).read_text(encoding="utf-8")
+                zs_path = ROOT_DIR / rel_zs
+                zs_text = zs_path.read_text(encoding="utf-8")
                 checked = analyze(parse(zs_text))
-                expected_spec = emit_lean_spec(checked, mod_name)
-                spec_path = LEAN_DIR / "Zensin" / "Generated" / f"{mod_name}.lean"
+                spec_mod = f"Gen.{mod_name}"
+                expected_spec = emit_lean_spec(
+                    checked,
+                    spec_mod,
+                    source_label=rel_zs,
+                    source_sha256=sha256_text(zs_text),
+                )
+                spec_path = BUILD_DIR / "lean" / "Gen" / f"{mod_name}.lean"
                 actual_spec = spec_path.read_text(encoding="utf-8")
                 self.assertEqual(
-                    expected_spec,
-                    actual_spec,
-                    f"{spec_path} is out of sync with {zs_name}; re-run zsc emit-lean",
+                    expected_spec.replace("\r\n", "\n"),
+                    actual_spec.replace("\r\n", "\n"),
+                    f"{spec_path} is out of sync with {rel_zs}; run zsc build",
                 )
+                self.assertIn(f"-- @zs-span {rel_zs}:", actual_spec)
 
                 # Verify zero functions were dropped (every non-ext fn is emitted as pure `abbrev` or stateful `def`)
                 for fc in checked.fn_contracts.values():
@@ -184,7 +244,6 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                 self.assertEqual(len(prop_blocks), sum(len(c.obligations) for c in checked.fn_contracts.values()))
 
                 for block in prop_blocks:
-                    # Strip `#64` bitvec literals (`0x1000#64`, `64#64`) before scanning identifiers
                     scrubbed = re.sub(r"\b0x[0-9a-fA-F]+#64\b|\b\d+#64\b", " ", block)
                     bound_vars = set(re.findall(r"\(([A-Za-z_][A-Za-z0-9_]*)\s*:", scrubbed))
                     for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", scrubbed):
@@ -198,6 +257,33 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                             allowed,
                             f"Unbound identifier '{tok}' in {mod_name}.lean obligation:\n{block}",
                         )
+
+    @unittest.skipIf(GCC_BIN is None or OBJDUMP_BIN is None, "gcc/objdump missing")
+    def test_c11_line_directives_map_dwarf_debug_lines_back_to_zs(self) -> None:
+        """Milestone 3 Gate: compiles `build/c/frame_allocator.c` with `gcc -g -c` and verifies
+        the compiled `.o` DWARF line table maps machine instructions directly back to
+        `examples/frame_allocator.zs` line numbers.
+        """
+        c_file = BUILD_DIR / "c" / "frame_allocator.c"
+        c_text = c_file.read_text(encoding="utf-8")
+        self.assertIn('@generated by zsc build — DO NOT EDIT', c_text)
+        self.assertIn('#line 20 "examples/frame_allocator.zs"', c_text)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            obj_path = Path(tmpdir) / "frame_allocator_dbg.o"
+            subprocess.run(
+                [GCC_BIN, "-std=c11", "-ffreestanding", "-g", "-c", str(c_file), "-o", str(obj_path)],
+                check=True,
+                capture_output=True,
+            )
+            dwarf_out = subprocess.run(
+                [OBJDUMP_BIN, "--dwarf=decodedline", str(obj_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        self.assertIn("frame_allocator.zs", dwarf_out)
+        self.assertRegex(dwarf_out, r"frame_allocator\.zs\s+20\s+0x")
 
     @unittest.skipIf(GCC_BIN is None or RUSTC_BIN is None or NM_BIN is None, "gcc/rustc/nm missing")
     def test_compiled_object_files_have_zero_undefined_runtime_or_panic_symbols(self) -> None:
@@ -241,10 +327,8 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                     self.assertEqual(nm_rs, "", f"Unexpected undefined Rust runtime/panic symbols in {zs_name}:\n{nm_rs}")
 
     def test_real_lean_kernel_lake_build_and_axiom_audit(self) -> None:
-        """Runs the actual Lean 4 kernel (`lake build`) across the entire `lean/` workspace
-        and audits `#print axioms` on the compiler core (`vc_soundness`, `verified_c_compilation_sound`),
-        all stateful `MemState` correctness/non-interference theorems, and all 10 `*Proofs.verified_module`
-        gates — strictly rejecting `sorryAx` and any unauthorized axioms.
+        """Runs the actual Lean 4 kernel (`lake build`) across `Zensin`, `Proofs`, and all 11
+        `Gate.*Gate` targets and semantically audits axioms + LRAT certificates via `Zensin.AxiomAudit`.
         """
         toolchain = find_lean_toolchain()
         self.assertIsNotNone(
@@ -254,8 +338,12 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         assert toolchain is not None
         lake_bin, lean_bin = toolchain
 
+        gate_mods = [f"Gate.{mod}Gate" for _, mod in GENERATED_MAPPING]
+        proof_mods = ["FrameAllocator", "CapabilityVault", "SecdedEcc", "CfiGlitchGuard"]
+        build_targets = ["Zensin", *[f"+{m}" for m in proof_mods], *[f"+{g}" for g in gate_mods]]
+
         build_res = subprocess.run(
-            [str(lake_bin), "--dir", str(LEAN_DIR), "build"],
+            [str(lake_bin), "--dir", str(ROOT_DIR), "build", *build_targets],
             capture_output=True,
             text=True,
             check=False,
@@ -272,33 +360,40 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Zensin.compileStmt_simulation",
             "Zensin.verified_c_compilation_sound",
         )
-        stateful_theorems = (
-            "Zensin.StatefulProofs.alloc_specific_frame_oom_when_taken",
-            "Zensin.StatefulProofs.alloc_specific_frame_correct",
-            "Zensin.StatefulProofs.alloc_specific_frame_non_interference",
-            "Zensin.StatefulProofs.alloc_then_free_roundtrip",
-            "Zensin.StatefulProofs.mint_root_cap_slot_isolation",
-            "Zensin.StatefulProofs.attenuate_cap_slot_isolation",
-            "Zensin.StatefulProofs.mint_then_check_access_ok",
-            "Zensin.StatefulProofs.revoke_then_check_access_denied",
-            "Zensin.StatefulProofs.mint_then_single_bit_corrupt_traps",
+        authored_theorems = (
+            "Proofs.FrameAllocator.alloc_specific_frame_oom_when_taken",
+            "Proofs.FrameAllocator.alloc_specific_frame_correct",
+            "Proofs.FrameAllocator.alloc_specific_frame_non_interference",
+            "Proofs.FrameAllocator.alloc_then_free_roundtrip",
+            "Proofs.CapabilityVault.detect_1bit_flip_in_base",
+            "Proofs.CapabilityVault.detect_1bit_flip_in_size",
+            "Proofs.CapabilityVault.detect_1bit_flip_in_perms",
+            "Proofs.CapabilityVault.detect_1bit_flip_in_tag",
+            "Proofs.CapabilityVault.mint_root_cap_slot_isolation",
+            "Proofs.CapabilityVault.attenuate_cap_slot_isolation",
+            "Proofs.CapabilityVault.mint_then_check_access_ok",
+            "Proofs.CapabilityVault.revoke_then_check_access_denied",
+            "Proofs.CapabilityVault.mint_then_single_bit_corrupt_traps",
+            "Proofs.SecdedEcc.secded_roundtrip_exact",
+            "Proofs.SecdedEcc.secded_heals_any_1bit_flip",
+            "Proofs.SecdedEcc.secded_detects_any_2bit_flip",
+            "Proofs.CfiGlitchGuard.cfi_signature_bijection_under_triple_branch_skip",
         )
-        module_gates = tuple(f"{mod}Proofs.verified_module" for _, mod in GENERATED_MAPPING)
-        all_targets = core_pure_theorems + stateful_theorems + module_gates
+        module_gates = tuple(f"{g}.verified_module" for g in gate_mods)
+        all_targets = core_pure_theorems + authored_theorems + module_gates
 
-        eval_cmds = []
-        for t in core_pure_theorems:
-            eval_cmds.append(
-                f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{t} false"
-            )
-        for t in stateful_theorems + module_gates:
-            eval_cmds.append(
-                f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{t} true"
-            )
+        imports = ["import Zensin"] + [f"import {m}" for m in proof_mods] + [f"import {g}" for g in gate_mods]
+        eval_cmds = [
+            f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{t} false"
+            for t in core_pure_theorems
+        ] + [
+            f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{t} true"
+            for t in authored_theorems + module_gates
+        ]
 
-        harness = "import Zensin\n\n" + "\n".join(eval_cmds) + "\n"
+        harness = "\n".join(imports) + "\n\n" + "\n".join(eval_cmds) + "\n"
         ax_res = subprocess.run(
-            [str(lake_bin), "--dir", str(LEAN_DIR), "env", str(lean_bin), "--stdin"],
+            [str(lake_bin), "--dir", str(ROOT_DIR), "env", str(lean_bin), "--stdin"],
             input=harness,
             capture_output=True,
             text=True,

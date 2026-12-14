@@ -3,8 +3,17 @@
   "displayName": "Zensin Proving Compiler & Language Support",
   "description": "Two-speed proving IDE support for Zensin (.zs / .zsg): authority-aware highlighting, sub-30ms diagnostics & obligation hovers, Alt+P Lean 4 proof jumping, real Lean 4 kernel CodeLens gate, and Audit Surface TreeView.",
   "version": "0.1.0",
-  "publisher": "zensin",
+  "publisher": "alanoursland",
+  "icon": "icon.png",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alanoursland/zensin.git"
+  },
+  "homepage": "https://github.com/alanoursland/zensin#readme",
+  "bugs": {
+    "url": "https://github.com/alanoursland/zensin/issues"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -22,7 +31,8 @@
   "main": "./out/extension.js",
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
+    "sync-bundled": "node ./scripts/sync_bundled.js",
+    "compile": "node ./scripts/sync_bundled.js && tsc -p ./",
     "watch": "tsc -watch -p ./"
   },
   "contributes": {
@@ -106,12 +116,17 @@
     "commands": [
       {
         "command": "zensin.switchSourceProof",
-        "title": "Zensin: Switch Between .zs Source and Companion Proofs.lean",
+        "title": "Zensin: Switch Between .zs Source and Companion Lean Proof / Gate",
         "category": "Zensin"
       },
       {
         "command": "zensin.syncProofStubs",
-        "title": "Zensin: Sync Companion Lean Spec & Proof Stubs",
+        "title": "Zensin: Open / Sync Companion proofs/<Module>.lean & Spec",
+        "category": "Zensin"
+      },
+      {
+        "command": "zensin.extractObligationOverride",
+        "title": "Zensin: Extract Single Obligation Override to proofs/<Module>.lean",
         "category": "Zensin"
       },
       {
@@ -135,7 +150,7 @@
         "command": "zensin.switchSourceProof",
         "key": "alt+p",
         "mac": "alt+p",
-        "when": "editorLangId == zensin || (editorTextFocus && resourceFilename =~ /Proofs\\.lean$/)"
+        "when": "editorLangId == zensin || editorLangId == zensin-grow || editorLangId == lean4 || (editorTextFocus && resourceFilename =~ /\\.lean$/)"
       }
     ],
     "viewsContainers": {

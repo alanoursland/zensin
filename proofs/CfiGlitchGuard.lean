@@ -1,15 +1,16 @@
-/- Universal Lean 4 Bit-Vector Proof of Triple-Branch-Skip Voltage-Glitch Resilience.
-   Proves that the bit-sliced control-flow signature `sig_final` in `CfiGlitchGuard`
+/- Universal Lean 4 Bit-Vector Proof of Triple-Branch-Skip Voltage-Glitch Resilience
+   (`examples/cfi_glitch_guard.zs`).
+   Proves that the bit-sliced control-flow signature `sig_final` in `Gen.CfiGlitchGuard`
    is an exact 64-bit bijection with full authorization validity:
      `sig_final == CFI_EXPECTED_COMMIT_SIG`
        ↔ `(caller_dom == target_dom) ∧ ((req_rights &&& ~~~held_rights) == 0) ∧ (cap_epoch == active_epoch)`
    even if physical voltage/laser fault injection skips ALL THREE early-exit branch guards! -/
 
 import Std.Tactic.BVDecide
-import Zensin.Generated.CfiGlitchGuard
+import Gen.CfiGlitchGuard
 
-namespace Zensin.CfiGlitchTheorems
-open CfiGlitchGuard
+namespace Proofs.CfiGlitchGuard
+open Gen.CfiGlitchGuard
 
 theorem cfi_signature_bijection_under_triple_branch_skip :
     ∀ (caller_dom target_dom held_rights req_rights cap_epoch active_epoch : Word),
@@ -32,4 +33,4 @@ theorem cfi_signature_bijection_under_triple_branch_skip :
   intros
   bv_decide
 
-end Zensin.CfiGlitchTheorems
+end Proofs.CfiGlitchGuard

@@ -35,6 +35,38 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    p_build = sub.add_parser(
+        "build",
+        help="Verify .zs modules via Lean 4 Gate (`build/lean/`) and emit #line-mapped C11/Rust/Python/Audit into `build/`",
+    )
+    p_build.add_argument(
+        "sources",
+        nargs="*",
+        type=Path,
+        help="Optional .zs files or directories (defaults to project src/ or examples/)",
+    )
+    p_build.add_argument(
+        "--targets",
+        type=str,
+        default="c,rs,py,audit",
+        help="Comma-separated outputs to emit into build/ (c,rs,py,audit)",
+    )
+    p_build.add_argument(
+        "--no-line-directives",
+        action="store_true",
+        help="Omit `#line` source-span directives from generated build/c/*.c",
+    )
+    p_build.add_argument(
+        "--ffi-c",
+        action="store_true",
+        help="Export Rust functions and mem arrays with #[no_mangle] extern \"C\" ABI",
+    )
+    p_build.add_argument(
+        "--force",
+        action="store_true",
+        help="Ignore build/manifest.json cache and force full Lean 4 kernel rebuild",
+    )
+
     p_check = sub.add_parser("check", help="Parse, typecheck, check definite assignment, and extract obligations")
     p_check.add_argument("source", type=Path)
 
@@ -67,12 +99,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_c.add_argument("source", type=Path)
     p_c.add_argument("-o", "--output", type=Path, default=None)
     p_c.add_argument("--proofs", type=Path, default=None, help="Companion Proofs.lean file to unlock C codegen")
+    p_c.add_argument("--auto-gate", action="store_true", help="Unlock C11 via `zsc build` Lean 4 Gate (`build/lean/Gate/*Gate.lean`)")
+    p_c.add_argument("--line-directives", action="store_true", help="Include `#line` source-span directives")
     p_c.add_argument("--unverified", action="store_true", help="Dev-only: emit C without requiring a companion Lean proof gate")
 
     p_rs = sub.add_parser("emit-rs", help="Emit verified-style #![no_std] Rust source (requires proof gate unless --unverified)")
     p_rs.add_argument("source", type=Path)
     p_rs.add_argument("-o", "--output", type=Path, default=None)
     p_rs.add_argument("--proofs", type=Path, default=None, help="Companion Proofs.lean file to unlock Rust codegen")
+    p_rs.add_argument("--auto-gate", action="store_true", help="Unlock Rust via `zsc build` Lean 4 Gate (`build/lean/Gate/*Gate.lean`)")
     p_rs.add_argument("--unverified", action="store_true", help="Dev-only: emit Rust without requiring a companion Lean proof gate")
     p_rs.add_argument("--ffi-c", action="store_true", help="Export functions and mem arrays with #[no_mangle] extern \"C\" ABI")
 
@@ -94,6 +129,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .lsp import run_stdio_server
 
         return run_stdio_server()
+
+    if args.cmd == "build":
+        from .builder import build_project, expand_source_inputs
+
+        sources = expand_source_inputs(args.sources, Path.cwd())
+        if not sources:
+            print("zsc build: no .zs source files found.", file=sys.stderr)
+            return 1
+        targets = tuple(t.strip() for t in args.targets.split(",") if t.strip())
+        try:
+            summary = build_project(
+                sources,
+                targets=targets,
+                line_directives=not args.no_line_directives,
+                ffi_c_rust=args.ffi_c,
+                force=args.force,
+            )
+        except ValueError as err:
+            print(f"zsc build error: {err}", file=sys.stderr)
+            return 1
+
+        failed = 0
+        for r in summary.results:
+            rel_s = r.source_path.name
+            if r.verified:
+                mode = "cached" if r.cache_hit else "Lean 4 kernel verified"
+                print(
+                    f"[VERIFIED] {rel_s} -> {r.gate_module} "
+                    f"({r.obligations_total} obligations, {len(r.authored_theorems)} authored theorems, {mode})"
+                )
+            else:
+                failed += 1
+                print(
+                    f"[QUARANTINED] {rel_s} -> {r.gate_module} FAILED:\n{r.error_message}",
+                    file=sys.stderr,
+                )
+        return 1 if failed > 0 else 0
 
     try:
         src_text = args.source.read_text(encoding="utf-8")
@@ -189,20 +261,38 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd in ("emit-c", "emit-rs"):
             total_obs = sum(len(c.obligations) for c in checked.fn_contracts.values())
-            if not args.unverified and (total_obs > 0 or args.proofs is not None):
-                if args.proofs is None:
-                    print(
-                        f"COMPILATION GATE LOCKED: {args.source} has {total_obs} proof obligation(s). "
-                        f"Supply '--proofs <Proofs.lean>' (or '--unverified' for dev-only inspection).",
-                        file=sys.stderr,
+            if not args.unverified:
+                if getattr(args, "auto_gate", False):
+                    from .builder import build_single_module
+
+                    bres = build_single_module(
+                        args.source,
+                        targets=("c",) if args.cmd == "emit-c" else ("rs",),
+                        line_directives=getattr(args, "line_directives", False),
+                        ffi_c_rust=getattr(args, "ffi_c", False),
                     )
-                    return 2
-                rep = generate_audit_report(checked, str(args.source), proof_file=args.proofs)
-                if rep.lean_audit is not None and not rep.lean_audit.passed:
-                    sys.stderr.write(rep.summary_text)
-                    return 2
+                    if not bres.verified:
+                        print(bres.error_message or "Lean 4 Gate failed.", file=sys.stderr)
+                        return 2
+                elif total_obs > 0 or args.proofs is not None:
+                    if args.proofs is None:
+                        print(
+                            f"COMPILATION GATE LOCKED: {args.source} has {total_obs} proof obligation(s). "
+                            f"Run `zsc build {args.source}` or supply '--proofs <Proofs.lean>' "
+                            f"(or '--unverified' for dev-only inspection).",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    rep = generate_audit_report(checked, str(args.source), proof_file=args.proofs)
+                    if rep.lean_audit is not None and not rep.lean_audit.passed:
+                        sys.stderr.write(rep.summary_text)
+                        return 2
             code = (
-                emit_c(checked)
+                emit_c(
+                    checked,
+                    line_directives=getattr(args, "line_directives", False),
+                    source_label=args.source.as_posix(),
+                )
                 if args.cmd == "emit-c"
                 else emit_rust(checked, extern_c_abi=getattr(args, "ffi_c", False))
             )

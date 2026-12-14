@@ -11,9 +11,11 @@ export interface ProofJumpTarget {
 export interface SyncProofResult {
   moduleName: string;
   specUri: string;
+  gateUri?: string;
   proofsUri: string;
   addedObligations: string[];
   prunedObligations: string[];
+  line?: number;
 }
 
 export async function switchSourceAndProof(
@@ -36,7 +38,7 @@ export async function switchSourceAndProof(
   );
   if (!target) {
     vscode.window.showInformationMessage(
-      "Zensin: No companion .zs or Proofs.lean file resolved for this buffer."
+      "Zensin: No companion .zs or Lean proof/gate file resolved for this buffer."
     );
     return;
   }
@@ -60,8 +62,34 @@ export async function syncCompanionProofStubs(
   }
   const res = await client.sendRequest<SyncProofResult>("zensin/syncProofStubs", { uri });
   vscode.window.showInformationMessage(
-    `Zensin: Synced ${res.moduleName}Proofs.lean (+${res.addedObligations.length} new, -${res.prunedObligations.length} pruned).`
+    `Zensin: Prepared proofs/${res.moduleName}.lean & build/lean/Gen/${res.moduleName}.lean.`
   );
   const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(res.proofsUri));
-  await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside });
+  const pos = new vscode.Position(res.line ?? 0, 0);
+  await vscode.window.showTextDocument(doc, {
+    viewColumn: vscode.ViewColumn.Beside,
+    selection: new vscode.Range(pos, pos)
+  });
+}
+
+export async function extractObligationOverride(
+  client: LanguageClient,
+  argUri?: string,
+  obligationId?: string
+): Promise<void> {
+  const uri = argUri ?? vscode.window.activeTextEditor?.document.uri.toString();
+  if (!uri) {
+    return;
+  }
+  const res = await client.sendRequest<SyncProofResult>("zensin/extractObligationOverride", {
+    uri,
+    obligationId
+  });
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(res.proofsUri));
+  const pos = new vscode.Position(res.line ?? 0, 0);
+  const shown = await vscode.window.showTextDocument(doc, {
+    viewColumn: vscode.ViewColumn.Beside,
+    selection: new vscode.Range(pos, pos)
+  });
+  shown.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
 }

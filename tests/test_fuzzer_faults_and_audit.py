@@ -1,5 +1,6 @@
 """Tests for property fuzzing counterexamples, exhaustive 256-bit hardware SEU
-fault-injection coverage, Audit Surface spec-gaming detection, and Lean proof gates.
+fault-injection coverage, Audit Surface spec-gaming detection, Lean proof gates,
+and `zsc build` Hard Quarantine + `zs_discharge_or` custom overrides.
 """
 
 from pathlib import Path
@@ -7,14 +8,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from zsc.audit import generate_audit_report
+from zsc.builder import build_single_module, load_manifest
 from zsc.cli import main as cli_main
 from zsc.fuzzer import fuzz_program, run_single_bit_fault_campaign
 from zsc.parser import parse
 from zsc.sema import analyze
 
 
-EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
-LEAN_GEN_DIR = Path(__file__).resolve().parent.parent / "lean" / "Zensin" / "Generated"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+EXAMPLES_DIR = ROOT_DIR / "examples"
 
 
 class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
@@ -75,20 +77,23 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
 
     def test_lean_proof_gate_blocks_sorry_and_unlocks_when_clean(self) -> None:
         zs_path = EXAMPLES_DIR / "page_align.zs"
-        clean_proofs = LEAN_GEN_DIR / "PageAlignProofs.lean"
+        # Ensure `build/lean/Gate/PageAlignGate.lean` and `build/lean/Gen/PageAlign.lean` exist
+        bres = build_single_module(zs_path)
+        self.assertTrue(bres.verified)
+        clean_gate = bres.gate_lean_path
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             out_c = tmp / "page_align.c"
 
-            # 1. Without `--proofs`, C compilation gate refuses to emit C (exit code 2)
+            # 1. Without `--proofs` or `--auto-gate`, C compilation gate refuses to emit C (exit code 2)
             rc_locked = cli_main(["emit-c", str(zs_path), "-o", str(out_c)])
             self.assertEqual(rc_locked, 2)
             self.assertFalse(out_c.exists())
 
             # 2. With a tampered proof file containing `sorry`, Lean 4 kernel gate rejects (`sorryAx`)!
             bad_proofs = tmp / "TamperedProofs.lean"
-            clean_src = clean_proofs.read_text(encoding="utf-8")
+            clean_src = clean_gate.read_text(encoding="utf-8")
             self.assertIn("zs_discharge", clean_src)
             bad_text = clean_src.replace("zs_discharge", "sorry", 1)
             bad_proofs.write_text(bad_text, encoding="utf-8")
@@ -107,13 +112,11 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
 
             # 4. If Lean 4 toolchain is unavailable, gate MUST fail closed (never pass via regex)!
             with patch("zsc.audit.find_lean_toolchain", return_value=None):
-                rc_no_lean = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_proofs), "-o", str(out_c)])
+                rc_no_lean = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_gate), "-o", str(out_c)])
                 self.assertEqual(rc_no_lean, 2)
                 self.assertFalse(out_c.exists())
 
             # 5. Stale proofs MUST NOT unlock compilation when `.zs` source changes!
-            #    Reproduces the exact audit scenario: break `align_down_4k` in `.zs` while
-            #    supplying the previously valid `PageAlignProofs.lean`.
             broken_zs = tmp / "broken_page_align.zs"
             orig_zs = zs_path.read_text(encoding="utf-8")
             mutated_zs = orig_zs.replace("let res = addr & (~PAGE_MASK)", "let res = addr", 1)
@@ -121,7 +124,7 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             broken_zs.write_text(mutated_zs, encoding="utf-8")
 
             stale_rep = generate_audit_report(
-                analyze(parse(mutated_zs)), str(broken_zs), proof_file=clean_proofs
+                analyze(parse(mutated_zs)), str(broken_zs), proof_file=clean_gate
             )
             self.assertIsNotNone(stale_rep.lean_audit)
             assert stale_rep.lean_audit is not None
@@ -130,7 +133,7 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertIn("STALE SPECIFICATION", stale_rep.lean_audit.kernel_error or "")
 
             rc_stale = cli_main(
-                ["emit-c", str(broken_zs), "--proofs", str(clean_proofs), "-o", str(out_c)]
+                ["emit-c", str(broken_zs), "--proofs", str(clean_gate), "-o", str(out_c)]
             )
             self.assertEqual(rc_stale, 2)
             self.assertFalse(out_c.exists())
@@ -142,23 +145,28 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
                 "import Lean\n"
                 "import Std.Tactic.BVDecide\n"
                 "import Zensin.Tactics\n"
-                "import Zensin.Generated.PageAlign\n\n"
-                "namespace PageAlignProofs\n"
-                "open PageAlign\n"
+                "import Gen.PageAlign\n\n"
+                "namespace Gate.PageAlignGate\n"
+                "open Gen.PageAlign\n"
                 "open Zensin.Tactics\n\n"
                 "run_cmd Lean.Elab.Command.liftCoreM do\n"
                 "  let d := Lean.Declaration.axiomDecl {\n"
                 "    name := `PageAlignProofs.align_down_4k_ob_0_proof._native.bv_decide.ax_1_5\n"
                 "    levelParams := []\n"
-                "    type := Lean.mkConst ``PageAlign.align_down_4k_ob_0_Prop\n"
+                "    type := Lean.mkConst ``Gen.PageAlign.align_down_4k_ob_0_Prop\n"
                 "    isUnsafe := false\n"
                 "  }\n"
                 "  Lean.addDecl d\n\n"
             )
-            spoof_body = clean_src.split("open Zensin.Tactics\n", 1)[1].replace(
-                "theorem align_down_4k_ob_0_proof : align_down_4k_ob_0_Prop := by\n  zs_discharge",
-                "theorem align_down_4k_ob_0_proof : align_down_4k_ob_0_Prop :=\n"
-                "  align_down_4k_ob_0_proof._native.bv_decide.ax_1_5",
+            gate_body = clean_src.split("set_option maxHeartbeats 800000\n", 1)[1]
+            # Strip the `#eval` audit line from `gate_body` so `audit_lean_proof_file` runs its own harness
+            gate_body = "\n".join(
+                ln for ln in gate_body.splitlines() if not ln.strip().startswith("#eval ")
+            ) + "\n"
+            spoof_body = gate_body.replace(
+                "theorem align_down_4k_ob_0_gate : Gen.PageAlign.align_down_4k_ob_0_Prop := by\n  zs_discharge",
+                "theorem align_down_4k_ob_0_gate : Gen.PageAlign.align_down_4k_ob_0_Prop :=\n"
+                "  PageAlignProofs.align_down_4k_ob_0_proof._native.bv_decide.ax_1_5",
                 1,
             )
             spoof_proofs.write_text(spoof_header + spoof_body, encoding="utf-8")
@@ -179,12 +187,93 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertEqual(rc_spoof, 2)
             self.assertFalse(out_c.exists())
 
-            # 7. With clean companion `PageAlignProofs.lean` matching unmodified `page_align.zs`,
-            #    real Lean 4 kernel + `Zensin.AxiomAudit` LRAT verification unlocks C!
-            rc_ok = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_proofs), "-o", str(out_c)])
+            # 7. With clean `Gate` / `--auto-gate`, real Lean 4 kernel + `Zensin.AxiomAudit` unlocks C!
+            rc_ok = cli_main(["emit-c", str(zs_path), "--auto-gate", "-o", str(out_c)])
             self.assertEqual(rc_ok, 0)
             self.assertTrue(out_c.exists())
             self.assertIn("uint64_t align_up_4k", out_c.read_text(encoding="utf-8"))
+
+    def test_zsc_build_hard_quarantine_and_custom_obligation_override(self) -> None:
+        """Milestone 2 Gate:
+        1. Builds a clean standalone `.zs` module -> `build/c/guard.c` unlocked; second build hits `manifest.json` cache.
+        2. Mutates `.zs` with an invalid invariant -> `build/c/guard.c` is IMMEDIATELY deleted (quarantined).
+        3. Restores `.zs`, adds an authored `proofs/Guard.lean` with a custom `zs_discharge_or` override AND
+           verifies `sorry` inside an unrelated theorem in `proofs/Guard.lean` quarantines `guard.c`,
+           while replacing `sorry` with a real proof re-unlocks `guard.c`.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "mini_kernel"
+            (proj / "src").mkdir(parents=True)
+            zs_file = proj / "src" / "guard.zs"
+            clean_zs = (
+                "fn clamp_byte(x: u64) -> (r: u64)\n"
+                "where (r <= 255) {\n"
+                "    if x > 255 {\n"
+                "        return 255\n"
+                "    }\n"
+                "    return x\n"
+                "}\n"
+            )
+            zs_file.write_text(clean_zs, encoding="utf-8")
+
+            # 1. Initial clean build unlocks `build/c/guard.c`
+            r1 = build_single_module(zs_file)
+            self.assertTrue(r1.verified, r1.error_message)
+            self.assertFalse(r1.cache_hit)
+            c_out = proj / "build" / "c" / "guard.c"
+            self.assertTrue(c_out.is_file())
+
+            # Second identical build hits `manifest.json` cache
+            r2 = build_single_module(zs_file)
+            self.assertTrue(r2.verified)
+            self.assertTrue(r2.cache_hit)
+
+            # 2. Break `guard.zs` -> `build/c/guard.c` MUST disappear from disk immediately!
+            zs_file.write_text(
+                clean_zs.replace("return 255", "return 512", 1),
+                encoding="utf-8",
+            )
+            r_broken = build_single_module(zs_file)
+            self.assertFalse(r_broken.verified)
+            self.assertFalse(c_out.exists(), "Quarantine failed: stale guard.c still exists on disk!")
+            mf = load_manifest(proj / "build" / "manifest.json")
+            self.assertFalse(mf["modules"]["Guard"]["verified"])
+
+            # 3. Restore `guard.zs`, add `proofs/Guard.lean` with a custom obligation override
+            #    PLUS an architectural theorem using `sorry` -> `cliAuditGate` must reject & quarantine!
+            zs_file.write_text(clean_zs, encoding="utf-8")
+            proof_dir = proj / "proofs"
+            proof_dir.mkdir(parents=True)
+            proof_file = proof_dir / "Guard.lean"
+            proof_with_sorry = (
+                "import Std.Tactic.BVDecide\n"
+                "import Gen.Guard\n\n"
+                "namespace Proofs.Guard\n"
+                "open Gen.Guard\n\n"
+                "theorem clamp_byte_ob_0_proof : Gen.Guard.clamp_byte_ob_0_Prop := by\n"
+                "  intros; bv_decide\n\n"
+                "theorem architectural_claim_with_sorry : False := by\n"
+                "  sorry\n\n"
+                "end Proofs.Guard\n"
+            )
+            proof_file.write_text(proof_with_sorry, encoding="utf-8")
+            r_sorry = build_single_module(zs_file)
+            self.assertFalse(r_sorry.verified)
+            self.assertIn("sorryAx", r_sorry.unauthorized_axioms)
+            self.assertFalse(c_out.exists())
+
+            # Replace `sorry` with a real proof -> `zs_discharge_or` uses `clamp_byte_ob_0_proof`
+            # and `cliAuditGate` verifies both `verified_module` and `Proofs.Guard`!
+            proof_clean = proof_with_sorry.replace(
+                "theorem architectural_claim_with_sorry : False := by\n  sorry",
+                "theorem clamp_idempotent_at_255 : clamp_byte (255#64) = (255#64) := by\n  bv_decide",
+            )
+            proof_file.write_text(proof_clean, encoding="utf-8")
+            r_custom_ok = build_single_module(zs_file)
+            self.assertTrue(r_custom_ok.verified, r_custom_ok.error_message)
+            self.assertEqual(r_custom_ok.custom_overrides, ["clamp_byte_ob_0"])
+            self.assertEqual(r_custom_ok.authored_theorems, ["clamp_idempotent_at_255"])
+            self.assertTrue(c_out.is_file())
 
 
 if __name__ == "__main__":

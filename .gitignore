@@ -43,6 +43,7 @@ target/
 # Node.js / VS Code extension build & package outputs
 node_modules/
 editors/vscode-zensin/out/
+editors/vscode-zensin/bundled/
 *.vsix
 
 # Editor / OS temporary files

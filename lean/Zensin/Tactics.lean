@@ -93,4 +93,29 @@ macro "zs_discharge" : tactic =>
     | assumption
     | (zs_abstract_mem; first | bv_decide | simp_all)))
 
+/-- Resolves an obligation using an authored custom theorem from `proofs/<Module>.lean`
+    when any candidate in `customIds` is present in the Lean environment, or falls back
+    automatically to `zs_discharge`. When a custom theorem exists, the Lean 4 kernel verifies
+    full definitional type equality against the generated obligation `Prop` and tracks its
+    transitive axiom closure. -/
+elab "zs_discharge_or " customIds:ident+ : tactic => withMainContext do
+  let env ← getEnv
+  let mut found? : Option (Name × ConstantInfo) := none
+  for cid in customIds do
+    let cname := cid.getId
+    if let some cinfo := env.find? cname then
+      found? := some (cname, cinfo)
+      break
+  match found? with
+  | some (cname, cinfo) =>
+    let levels ← cinfo.levelParams.mapM fun _ => mkFreshLevelMVar
+    let expr := mkConst cname levels
+    let goal ← getMainGoal
+    let subgoals ← goal.apply expr
+    if !subgoals.isEmpty then
+      throwError s!"Custom proof override '{cname}' left unsolved subgoals; its type must directly inhabit the obligation Prop."
+    replaceMainGoal []
+  | none =>
+    evalTactic (← `(tactic| zs_discharge))
+
 end Zensin.Tactics

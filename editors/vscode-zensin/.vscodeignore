@@ -1,5 +1,8 @@
 .vscode/**
 src/**
+scripts/**
 tsconfig.json
 **/*.map
 **/*.ts
+**/__pycache__/**
+**/*.pyc

@@ -1,0 +1,1055 @@
+"""Deterministic `build/` Engine, Content-Addressed `manifest.json`, and Hard C/Rust Quarantine.
+
+Implements the `zsc build` architecture (`notes/build-and-proofs-architecture.md`):
+1. Self-enclosed Lake workspace resolution:
+   - Uses the root `lakefile.lean` when building inside the Zensin repository.
+   - Automatically materializes `<project>/build/lean/{lakefile.lean, lean-toolchain, Zensin/Tactics.lean, Zensin/AxiomAudit.lean}`
+     from `zsc/lean_runtime/` when running in any external standalone folder (zero-config, zero cross-project collision).
+2. Hard Quarantine:
+   - Unlinks `build/c/<stem>.c` and `build/rs/<stem>.rs` immediately whenever `.zs`, `proofs/<Module>.lean`,
+     or compiler hashes drift, or whenever `lake build Gate.<Module>Gate` fails.
+3. Zero-boilerplate proof gating:
+   - Emits `build/lean/Gen/<Module>.lean` (`@zs-span` annotated) and `build/lean/Gate/<Module>Gate.lean`
+     (`zs_discharge_or` + compile-time `Zensin.AxiomAudit.cliAuditGate`), unlocking `#line`-mapped
+     Freestanding C11 and `#![no_std]` Rust outputs ONLY after the real Lean 4 kernel exits 0.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from .audit import (
+    LeanProofAudit,
+    _extract_unauthorized_from_error,
+    _parse_semantic_axiom_ok,
+    find_lean_toolchain,
+    generate_audit_report,
+    strip_lean_comments,
+)
+from .codegen_c import emit_c
+from .codegen_lean import emit_lean_gate, emit_lean_spec
+from .codegen_py import emit_python
+from .codegen_rust import emit_rust
+from .grow import GrowError, grow_source
+from .lexer import LexError
+from .parser import ParseError, parse
+from .sema import CheckedProgram, SemanticError, analyze
+
+
+ZSC_PKG_DIR: Path = Path(__file__).resolve().parent
+LEAN_RUNTIME_DIR: Path = ZSC_PKG_DIR / "lean_runtime"
+
+MANIFEST_SCHEMA_VERSION: int = 1
+
+
+def to_lean_module_name(stem: str) -> str:
+    parts = re.split(r"[^a-zA-Z0-9]+", stem)
+    camel = "".join(p[:1].upper() + p[1:] for p in parts if p)
+    if not camel or camel[0].isdigit():
+        camel = "Zs" + camel
+    return camel
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return sha256_text(path.read_text(encoding="utf-8"))
+
+
+def _write_if_changed(path: Path, content: str) -> bool:
+    """Writes UTF-8 `content` (LF normalized) to `path` only if missing or changed."""
+    normalized = content.replace("\r\n", "\n")
+    if path.is_file():
+        try:
+            existing = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+            if existing == normalized:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(normalized.encode("utf-8"))
+    return True
+
+
+def _load_runtime_asset(filename: str) -> str:
+    bundled = LEAN_RUNTIME_DIR / filename
+    if bundled.is_file():
+        return bundled.read_text(encoding="utf-8")
+    repo_root = ZSC_PKG_DIR.parent
+    if filename in ("Tactics.lean", "AxiomAudit.lean"):
+        fallback = repo_root / "lean" / "Zensin" / filename
+    else:
+        fallback = repo_root / filename
+    if fallback.is_file():
+        return fallback.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"Missing Lean runtime support asset '{filename}' in {LEAN_RUNTIME_DIR}")
+
+
+def compute_compiler_hash() -> str:
+    """Computes a deterministic SHA-256 over `zsc` codegen/sema modules and Lean audit/tactic support."""
+    h = hashlib.sha256()
+    core_py = (
+        "ast_nodes.py",
+        "lexer.py",
+        "parser.py",
+        "sema.py",
+        "codegen_lean.py",
+        "codegen_c.py",
+        "codegen_rust.py",
+        "codegen_py.py",
+        "audit.py",
+        "builder.py",
+    )
+    for fname in core_py:
+        p = ZSC_PKG_DIR / fname
+        if p.is_file():
+            h.update(fname.encode("utf-8"))
+            h.update(p.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8"))
+    for asset in ("Tactics.lean", "AxiomAudit.lean", "lean-toolchain"):
+        h.update(asset.encode("utf-8"))
+        h.update(_load_runtime_asset(asset).replace("\r\n", "\n").encode("utf-8"))
+    return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class ProjectLayout:
+    project_root: Path
+    build_dir: Path
+    proofs_dir: Path
+    lake_workspace_dir: Path
+    gen_dir: Path
+    gate_dir: Path
+    lake_dir: Path
+    manifest_path: Path
+    is_standalone: bool
+
+
+@dataclass
+class ModuleBuildResult:
+    module_name: str
+    stem: str
+    source_path: Path
+    source_sha256: str
+    proof_path: Optional[Path]
+    proof_sha256: Optional[str]
+    gen_lean_path: Path
+    gate_lean_path: Path
+    gate_module: str
+    verified: bool
+    cache_hit: bool = False
+    quarantined: bool = False
+    obligations_total: int = 0
+    custom_overrides: List[str] = field(default_factory=list)
+    authored_theorems: List[str] = field(default_factory=list)
+    verified_axioms: List[str] = field(default_factory=list)
+    unauthorized_axioms: List[str] = field(default_factory=list)
+    forbidden_tokens: List[Tuple[int, str]] = field(default_factory=list)
+    failed_obligations: List[str] = field(default_factory=list)
+    emitted_targets: Dict[str, Path] = field(default_factory=dict)
+    error_message: Optional[str] = None
+    checked: Optional[CheckedProgram] = None
+
+    def to_lean_proof_audit(self) -> LeanProofAudit:
+        p_label = (
+            str(self.proof_path)
+            if self.proof_path is not None and self.proof_path.is_file()
+            else str(self.gate_lean_path)
+        )
+        return LeanProofAudit(
+            proof_path=p_label,
+            passed=self.verified,
+            missing_theorems=[],
+            forbidden_tokens=list(self.forbidden_tokens),
+            stale_spec=False,
+            kernel_verified=self.verified,
+            axioms_used=list(self.verified_axioms),
+            unauthorized_axioms=list(self.unauthorized_axioms),
+            kernel_error=None if self.verified else self.error_message,
+        )
+
+
+@dataclass
+class BuildSummary:
+    layout: ProjectLayout
+    results: List[ModuleBuildResult]
+
+    @property
+    def all_verified(self) -> bool:
+        return bool(self.results) and all(r.verified for r in self.results)
+
+
+def _is_zensin_repo_root(cand: Path) -> bool:
+    return (
+        (cand / "lakefile.lean").is_file()
+        and (cand / "lean" / "Zensin" / "Tactics.lean").is_file()
+        and (cand / "lean" / "Zensin" / "AxiomAudit.lean").is_file()
+    )
+
+
+def resolve_project_layout(anchor: Path) -> ProjectLayout:
+    """Resolves `ProjectLayout` for a `.zs` file or workspace directory without ever crossing
+    from an external folder into Zensin's own repository or `bundled/` directory.
+    """
+    resolved = anchor.resolve()
+    start_dir = resolved if resolved.is_dir() else resolved.parent
+
+    # 1. Check if `start_dir` is inside the Zensin repository itself
+    for anc in [start_dir, *start_dir.parents]:
+        if _is_zensin_repo_root(anc):
+            build_dir = anc / "build"
+            return ProjectLayout(
+                project_root=anc,
+                build_dir=build_dir,
+                proofs_dir=anc / "proofs",
+                lake_workspace_dir=anc,
+                gen_dir=build_dir / "lean" / "Gen",
+                gate_dir=build_dir / "lean" / "Gate",
+                lake_dir=build_dir / "lean" / ".lake",
+                manifest_path=build_dir / "manifest.json",
+                is_standalone=False,
+            )
+
+    # 2. Standalone external project: look upward locally (max 4 levels, never crossing filesystem root
+    #    or matching `zsc`'s own package folder) for `build/manifest.json`, `proofs/`, or `lakefile.lean`.
+    project_root: Optional[Path] = None
+    zsc_ancestors = {ZSC_PKG_DIR, ZSC_PKG_DIR.parent}
+    chain = [start_dir, *list(start_dir.parents)[:3]]
+    for anc in chain:
+        if anc in zsc_ancestors or anc.parent == anc:
+            break
+        if (
+            (anc / "build" / "manifest.json").is_file()
+            or (anc / "proofs").is_dir()
+            or (anc / "lakefile.lean").is_file()
+        ):
+            project_root = anc
+            break
+
+    if project_root is None:
+        if resolved.is_dir():
+            project_root = resolved
+        elif start_dir.name in ("src", "examples") and start_dir.parent != start_dir:
+            project_root = start_dir.parent
+        else:
+            project_root = start_dir
+
+    # Check if the external project happens to provide its own root `lakefile.lean` + `lean/Zensin/`
+    has_own_zensin = _is_zensin_repo_root(project_root)
+    build_dir = project_root / "build"
+    lake_ws = project_root if has_own_zensin else (build_dir / "lean")
+    return ProjectLayout(
+        project_root=project_root,
+        build_dir=build_dir,
+        proofs_dir=project_root / "proofs",
+        lake_workspace_dir=lake_ws,
+        gen_dir=build_dir / "lean" / "Gen",
+        gate_dir=build_dir / "lean" / "Gate",
+        lake_dir=build_dir / "lean" / ".lake",
+        manifest_path=build_dir / "manifest.json",
+        is_standalone=not has_own_zensin,
+    )
+
+
+STANDALONE_LAKEFILE_TEMPLATE: str = """import Lake
+open Lake DSL System
+
+def scanLeanStems (dirPath : FilePath) : IO (Array Lean.Name) := do
+  if !(← dirPath.pathExists) then
+    return #[]
+  let entries ← dirPath.readDir
+  let mut names : Array Lean.Name := #[]
+  for entry in entries do
+    if entry.path.extension == some "lean" then
+      if let some stem := entry.path.fileStem then
+        names := names.push (Lean.Name.mkSimple stem)
+  return names.qsort (fun a b => a.toString < b.toString)
+
+def proofRoots : Array Lean.Name := run_io (scanLeanStems "../../proofs")
+
+package «zensin_standalone» where
+  buildDir := ".lake"
+  leanOptions := #[
+    ⟨`autoImplicit, false⟩
+  ]
+
+@[default_target]
+lean_lib «Zensin» where
+  srcDir := "."
+  roots := #[`Zensin.Tactics, `Zensin.AxiomAudit]
+
+lean_lib «Gen» where
+  srcDir := "."
+  roots := #[]
+  globs := #[.submodules `Gen]
+
+lean_lib «Proofs» where
+  srcDir := "../../proofs"
+  roots := proofRoots
+
+lean_lib «Gate» where
+  srcDir := "."
+  roots := #[]
+  globs := #[.submodules `Gate]
+"""
+
+
+def ensure_lake_workspace(layout: ProjectLayout) -> None:
+    """Ensures `build/lean/{Gen,Gate}` exist and, for standalone projects outside the Zensin repo,
+    materializes `Tactics.lean`, `AxiomAudit.lean`, `lean-toolchain`, and `lakefile.lean`
+    inside `<project>/build/lean/`.
+    """
+    layout.gen_dir.mkdir(parents=True, exist_ok=True)
+    layout.gate_dir.mkdir(parents=True, exist_ok=True)
+    if not layout.is_standalone:
+        return
+
+    ws = layout.lake_workspace_dir
+    zensin_sub = ws / "Zensin"
+    zensin_sub.mkdir(parents=True, exist_ok=True)
+    _write_if_changed(zensin_sub / "Tactics.lean", _load_runtime_asset("Tactics.lean"))
+    _write_if_changed(zensin_sub / "AxiomAudit.lean", _load_runtime_asset("AxiomAudit.lean"))
+    _write_if_changed(ws / "lean-toolchain", _load_runtime_asset("lean-toolchain"))
+    _write_if_changed(ws / "lakefile.lean", STANDALONE_LAKEFILE_TEMPLATE)
+
+
+def load_manifest(manifest_path: Path) -> Dict[str, Any]:
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema_version") == MANIFEST_SCHEMA_VERSION:
+                data.setdefault("modules", {})
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "compiler_hash": "",
+        "lean_toolchain": _load_runtime_asset("lean-toolchain").strip(),
+        "modules": {},
+    }
+
+
+def save_manifest(manifest_path: Path, data: Dict[str, Any]) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest_path.write_bytes(payload)
+
+
+def _gate_olean_candidates(layout: ProjectLayout, module_name: str) -> List[Path]:
+    gate_stem = f"{module_name}Gate.olean"
+    return [
+        layout.lake_dir / "lib" / "lean" / "Gate" / gate_stem,
+        layout.lake_dir / "lib" / "Gate" / gate_stem,
+        layout.lake_dir / "build" / "lib" / "lean" / "Gate" / gate_stem,
+        layout.lake_dir / "build" / "lib" / "Gate" / gate_stem,
+    ]
+
+
+def _gate_olean_exists(layout: ProjectLayout, module_name: str) -> bool:
+    return any(p.is_file() for p in _gate_olean_candidates(layout, module_name))
+
+
+def _remove_gate_oleans(layout: ProjectLayout, module_name: str) -> None:
+    for p in _gate_olean_candidates(layout, module_name):
+        for ext in (".olean", ".olean.server", ".olean.private", ".ilean", ".trace"):
+            cand = p.with_name(f"{module_name}Gate{ext}")
+            if cand.is_file():
+                try:
+                    cand.unlink()
+                except OSError:
+                    pass
+
+
+def _unlink_verified_outputs(layout: ProjectLayout, stem: str) -> bool:
+    """Deletes `build/c/<stem>.c` and `build/rs/<stem>.rs` immediately. Returns True if any existed."""
+    removed = False
+    for rel in (Path("c") / f"{stem}.c", Path("rs") / f"{stem}.rs"):
+        target = layout.build_dir / rel
+        if target.is_file():
+            try:
+                target.unlink()
+                removed = True
+            except OSError:
+                pass
+    return removed
+
+
+def quarantine_if_dirty(
+    source_path: Path,
+    *,
+    source_text_override: Optional[str] = None,
+    force_quarantine: bool = False,
+) -> bool:
+    """Checks `source_path` (or `source_text_override`) and optional `proofs/<Module>.lean`
+    against `build/manifest.json`. If hashes differ or `force_quarantine=True`, immediately
+    unlinks `build/c/<stem>.c` and `build/rs/<stem>.rs` and marks the module unverified.
+    Returns True if outputs were quarantined/invalidated.
+    """
+    resolved_src = source_path.resolve()
+    layout = resolve_project_layout(resolved_src)
+    stem = resolved_src.stem
+    mod_name = to_lean_module_name(stem)
+    manifest = load_manifest(layout.manifest_path)
+    entry = manifest.get("modules", {}).get(mod_name)
+
+    if source_text_override is not None:
+        src_sha = sha256_text(source_text_override)
+    elif resolved_src.is_file():
+        src_sha = sha256_file(resolved_src)
+    else:
+        src_sha = ""
+
+    proof_file = layout.proofs_dir / f"{mod_name}.lean"
+    proof_sha = sha256_file(proof_file) if proof_file.is_file() else None
+    comp_hash = compute_compiler_hash()
+
+    dirty = (
+        force_quarantine
+        or entry is None
+        or not entry.get("verified", False)
+        or manifest.get("compiler_hash") != comp_hash
+        or entry.get("source_sha256") != src_sha
+        or entry.get("proof_sha256") != proof_sha
+    )
+
+    if not dirty and entry is not None:
+        # Also verify emitted `.c` / `.rs` on disk were not hand-edited!
+        for tkey in ("c", "rs"):
+            tinfo = entry.get("emitted_targets", {}).get(tkey)
+            if tinfo:
+                tpath = layout.project_root / tinfo["path"]
+                if tpath.is_file() and sha256_file(tpath) != tinfo.get("sha256"):
+                    dirty = True
+                    break
+
+    if not dirty:
+        return False
+
+    unlinked = _unlink_verified_outputs(layout, stem)
+    if entry is not None and (entry.get("verified") or unlinked):
+        entry["verified"] = False
+        entry["status"] = "quarantined"
+        entry["emitted_targets"] = {
+            k: v for k, v in entry.get("emitted_targets", {}).items() if k not in ("c", "rs")
+        }
+        save_manifest(layout.manifest_path, manifest)
+    return True
+
+
+def _inspect_authored_proof_file(
+    proof_path: Path,
+    known_ob_ids: Set[str],
+) -> Tuple[Tuple[str, ...], List[str], List[str], List[Tuple[int, str]]]:
+    """Extracts `(namespaces, custom_override_ob_ids, authored_theorem_names, forbidden_tokens)`
+    from `proofs/<Module>.lean`.
+    """
+    raw = proof_path.read_text(encoding="utf-8")
+    clean = strip_lean_comments(raw)
+
+    forbidden: List[Tuple[int, str]] = []
+    for line_no, line in enumerate(clean.splitlines(), start=1):
+        for bad in ("sorry", "sorryAx", "admit", "axiom"):
+            if re.search(rf"\b{bad}\b", line):
+                forbidden.append((line_no, bad))
+
+    namespaces = tuple(dict.fromkeys(re.findall(r"(?m)^\s*namespace\s+([A-Za-z0-9_.]+)", clean)))
+
+    custom_overrides: List[str] = []
+    authored_theorems: List[str] = []
+    for m in re.finditer(
+        r"(?m)^\s*(?P<priv>private\s+)?(?:theorem|lemma)\s+(?P<name>[A-Za-z0-9_']+)\b",
+        clean,
+    ):
+        tname = m.group("name")
+        if tname.endswith("_proof") and tname[: -len("_proof")] in known_ob_ids:
+            ob_id = tname[: -len("_proof")]
+            if ob_id not in custom_overrides:
+                custom_overrides.append(ob_id)
+        elif not m.group("priv"):
+            if tname not in authored_theorems:
+                authored_theorems.append(tname)
+
+    return namespaces, custom_overrides, authored_theorems, forbidden
+
+
+def _map_gate_errors_to_obligations(gate_text: str, gate_path: Path, lake_output: str) -> List[str]:
+    """Maps Lean compiler error line numbers in `Gate/<Module>Gate.lean` back to obligation IDs."""
+    # Index line intervals of `theorem <ob_id>_gate` inside `gate_text`
+    lines = gate_text.splitlines()
+    ob_ranges: List[Tuple[int, int, str]] = []
+    cur_ob: Optional[str] = None
+    cur_start = 1
+    for idx, line in enumerate(lines, start=1):
+        m = re.match(r"^\s*theorem\s+([A-Za-z0-9_]+_ob_\d+)_gate\b", line)
+        if m:
+            if cur_ob is not None:
+                ob_ranges.append((cur_start, idx - 1, cur_ob))
+            cur_ob = m.group(1)
+            cur_start = max(1, idx - 2)
+        elif re.match(r"^\s*theorem\s+verified_module\b", line):
+            if cur_ob is not None:
+                ob_ranges.append((cur_start, idx - 1, cur_ob))
+                cur_ob = None
+    if cur_ob is not None:
+        ob_ranges.append((cur_start, len(lines), cur_ob))
+
+    failed: List[str] = []
+    gate_fname = gate_path.name
+    for m in re.finditer(rf"{re.escape(gate_fname)}:(\d+):(\d+):\s*error:", lake_output):
+        err_line = int(m.group(1))
+        for lo, hi, ob_id in ob_ranges:
+            if lo <= err_line <= hi and ob_id not in failed:
+                failed.append(ob_id)
+
+    # Also match custom proof override errors in `proofs/<Module>.lean` mentioning `<ob_id>_proof`
+    for m in re.finditer(r"\b([A-Za-z0-9_]+_ob_\d+)_proof\b", lake_output):
+        ob_id = m.group(1)
+        if ob_id not in failed:
+            failed.append(ob_id)
+    return failed
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.resolve().as_posix()
+
+
+def discover_default_sources(root_dir: Path) -> List[Path]:
+    """Discovers `.zs` modules when `zsc build` is invoked without explicit file arguments."""
+    resolved = root_dir.resolve()
+    if _is_zensin_repo_root(resolved):
+        sources = [
+            p
+            for p in sorted((resolved / "examples").glob("*.zs"))
+            if p.name != "cve_wraparound_demo.zs"
+        ]
+        dogfood = resolved / "editors" / "vscode-zensin" / "lsp_tokens.zs"
+        if dogfood.is_file():
+            sources.append(dogfood)
+        return sources
+
+    src_dir = resolved / "src"
+    if src_dir.is_dir():
+        found = sorted(src_dir.rglob("*.zs"))
+        if found:
+            return found
+    ex_dir = resolved / "examples"
+    if ex_dir.is_dir():
+        found = sorted(ex_dir.rglob("*.zs"))
+        if found:
+            return found
+    return sorted(resolved.glob("*.zs"))
+
+
+def expand_source_inputs(inputs: Sequence[Path], cwd: Path) -> List[Path]:
+    if not inputs:
+        return discover_default_sources(cwd)
+    out: List[Path] = []
+    seen: Set[Path] = set()
+    for p in inputs:
+        rp = p.resolve()
+        if rp.is_dir():
+            cands = discover_default_sources(rp)
+            if not cands:
+                cands = sorted(rp.rglob("*.zs"))
+            for c in cands:
+                rc = c.resolve()
+                if rc not in seen:
+                    seen.add(rc)
+                    out.append(rc)
+        else:
+            if rp not in seen:
+                seen.add(rp)
+                out.append(rp)
+    return out
+
+
+def _format_audit_markdown(
+    res: ModuleBuildResult,
+    base_summary_text: str,
+    rel_source: str,
+) -> str:
+    status_badge = (
+        "PASSED — LEAN 4 KERNEL VERIFIED"
+        if res.verified
+        else "LOCKED / QUARANTINED — FAILED PROOF GATE"
+    )
+    lines: List[str] = [
+        f"# Zensin Audit Surface Certificate: `{rel_source}`",
+        "",
+        f"- **Module:** `{res.module_name}` (`{res.gate_module}`)",
+        f"- **Source SHA-256:** `{res.source_sha256}`",
+        f"- **Authored Proof File:** `{res.proof_path.as_posix() if res.proof_path else '(none — 100% auto-discharged)'}`",
+        f"- **Gate Verdict:** **{status_badge}**",
+        f"- **Obligations Discharged:** `{res.obligations_total}` (`{len(res.custom_overrides)}` custom override(s))",
+        f"- **Authored Domain Theorems:** `{', '.join(res.authored_theorems) if res.authored_theorems else '(none)'}`",
+        f"- **Verified Kernel Axioms (`Zensin.AxiomAudit`):** `{', '.join(res.verified_axioms) if res.verified_axioms else '(pure kernel term — 0 axioms)'}`",
+        "",
+        "## Compiler Audit Surface",
+        "",
+        "```text",
+        base_summary_text.rstrip(),
+        "```",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_project(
+    sources: Sequence[Path],
+    *,
+    targets: Tuple[str, ...] = ("c", "rs", "py", "audit"),
+    line_directives: bool = True,
+    ffi_c_rust: bool = False,
+    force: bool = False,
+) -> BuildSummary:
+    """Builds one or more `.zs` (or `.zsg`) modules in a shared `ProjectLayout`."""
+    if not sources:
+        raise ValueError("No `.zs` source files found to build.")
+
+    resolved_sources = [p.resolve() for p in sources]
+    layout = resolve_project_layout(resolved_sources[0])
+    ensure_lake_workspace(layout)
+
+    manifest = load_manifest(layout.manifest_path)
+    comp_hash = compute_compiler_hash()
+    toolchain_str = _load_runtime_asset("lean-toolchain").strip()
+    target_set = set(targets)
+
+    # Detect duplicate module names within the same project build
+    seen_mods: Dict[str, Path] = {}
+    for sp in resolved_sources:
+        mname = to_lean_module_name(sp.stem)
+        if mname in seen_mods and seen_mods[mname] != sp:
+            raise ValueError(
+                f"Module name collision '{mname}' between '{seen_mods[mname]}' and '{sp}'."
+            )
+        seen_mods[mname] = sp
+
+    results_by_mod: Dict[str, ModuleBuildResult] = {}
+    dirty_queue: List[Tuple[ModuleBuildResult, str]] = []  # (res, gate_text)
+
+    for sp in resolved_sources:
+        stem = sp.stem
+        mod_name = to_lean_module_name(stem)
+        gate_mod = f"Gate.{mod_name}Gate"
+        gen_lean_path = layout.gen_dir / f"{mod_name}.lean"
+        gate_lean_path = layout.gate_dir / f"{mod_name}Gate.lean"
+        proof_cand = layout.proofs_dir / f"{mod_name}.lean"
+        has_proof = proof_cand.is_file()
+        proof_path = proof_cand if has_proof else None
+
+        if not sp.is_file():
+            _unlink_verified_outputs(layout, stem)
+            results_by_mod[mod_name] = ModuleBuildResult(
+                module_name=mod_name,
+                stem=stem,
+                source_path=sp,
+                source_sha256="",
+                proof_path=proof_path,
+                proof_sha256=None,
+                gen_lean_path=gen_lean_path,
+                gate_lean_path=gate_lean_path,
+                gate_module=gate_mod,
+                verified=False,
+                quarantined=True,
+                error_message=f"Source file not found: {sp}",
+            )
+            continue
+
+        raw_src = sp.read_text(encoding="utf-8")
+        src_sha = sha256_text(raw_src)
+        proof_sha = sha256_file(proof_cand) if has_proof else None
+        prev = manifest.get("modules", {}).get(mod_name)
+
+        # 1. Check cache hit BEFORE touching outputs
+        is_cached = (
+            not force
+            and prev is not None
+            and prev.get("verified") is True
+            and manifest.get("compiler_hash") == comp_hash
+            and prev.get("source_sha256") == src_sha
+            and prev.get("proof_sha256") == proof_sha
+            and prev.get("line_directives", True) == line_directives
+            and gen_lean_path.is_file()
+            and gate_lean_path.is_file()
+            and _gate_olean_exists(layout, mod_name)
+        )
+        if is_cached and prev is not None:
+            emitted_prev = prev.get("emitted_targets", {})
+            cached_paths: Dict[str, Path] = {}
+            for tk in target_set:
+                tinfo = emitted_prev.get(tk)
+                if not tinfo:
+                    is_cached = False
+                    break
+                tp = layout.project_root / tinfo["path"]
+                if not tp.is_file() or sha256_file(tp) != tinfo.get("sha256"):
+                    is_cached = False
+                    break
+                cached_paths[tk] = tp
+            if is_cached:
+                results_by_mod[mod_name] = ModuleBuildResult(
+                    module_name=mod_name,
+                    stem=stem,
+                    source_path=sp,
+                    source_sha256=src_sha,
+                    proof_path=proof_path,
+                    proof_sha256=proof_sha,
+                    gen_lean_path=gen_lean_path,
+                    gate_lean_path=gate_lean_path,
+                    gate_module=gate_mod,
+                    verified=True,
+                    cache_hit=True,
+                    obligations_total=int(prev.get("obligations_total", 0)),
+                    custom_overrides=list(prev.get("custom_overrides", [])),
+                    authored_theorems=list(prev.get("authored_theorems", [])),
+                    verified_axioms=list(prev.get("verified_axioms", [])),
+                    emitted_targets=cached_paths,
+                )
+                continue
+
+        # 2. HARD QUARANTINE: immediately unlink `build/c/<stem>.c` and `build/rs/<stem>.rs`
+        was_unlinked = _unlink_verified_outputs(layout, stem)
+        manifest.setdefault("modules", {})[mod_name] = {
+            "source_path": _rel_posix(sp, layout.project_root),
+            "source_sha256": src_sha,
+            "proof_path": _rel_posix(proof_cand, layout.project_root) if has_proof else None,
+            "proof_sha256": proof_sha,
+            "gate_module": gate_mod,
+            "verified": False,
+            "status": "quarantined",
+            "emitted_targets": {},
+        }
+        save_manifest(layout.manifest_path, manifest)
+
+        # 3. Parse & semantic check `.zs` (expanding `.zsg` if needed)
+        try:
+            zs_text = grow_source(raw_src) if sp.suffix.lower() == ".zsg" else raw_src
+            prog = parse(zs_text)
+            checked = analyze(prog)
+        except (GrowError, LexError, ParseError, SemanticError) as exc:
+            results_by_mod[mod_name] = ModuleBuildResult(
+                module_name=mod_name,
+                stem=stem,
+                source_path=sp,
+                source_sha256=src_sha,
+                proof_path=proof_path,
+                proof_sha256=proof_sha,
+                gen_lean_path=gen_lean_path,
+                gate_lean_path=gate_lean_path,
+                gate_module=gate_mod,
+                verified=False,
+                quarantined=True,
+                error_message=str(exc),
+            )
+            continue
+
+        all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
+        known_ob_ids = {ob.id for ob in all_obs}
+        rel_src = _rel_posix(sp, layout.project_root)
+
+        authored_ns: Tuple[str, ...] = ()
+        custom_overrides: List[str] = []
+        authored_theorems: List[str] = []
+        forbidden_tokens: List[Tuple[int, str]] = []
+        if has_proof:
+            authored_ns, custom_overrides, authored_theorems, forbidden_tokens = (
+                _inspect_authored_proof_file(proof_cand, known_ob_ids)
+            )
+
+        spec_mod = f"Gen.{mod_name}"
+        gen_text = emit_lean_spec(
+            checked,
+            module_name=spec_mod,
+            source_label=rel_src,
+            source_sha256=src_sha,
+        )
+        gate_text = emit_lean_gate(
+            checked,
+            mod_name,
+            spec_module=spec_mod,
+            gate_module=gate_mod,
+            authored_proof_import=mod_name if has_proof else None,
+            authored_proof_namespaces=authored_ns,
+            source_label=rel_src,
+            source_sha256=src_sha,
+        )
+        _write_if_changed(gen_lean_path, gen_text)
+        _write_if_changed(gate_lean_path, gate_text)
+        # Remove Gate `.olean` so `lake build` always executes `#eval Zensin.AxiomAudit.cliAuditGate`
+        _remove_gate_oleans(layout, mod_name)
+
+        res = ModuleBuildResult(
+            module_name=mod_name,
+            stem=stem,
+            source_path=sp,
+            source_sha256=src_sha,
+            proof_path=proof_path,
+            proof_sha256=proof_sha,
+            gen_lean_path=gen_lean_path,
+            gate_lean_path=gate_lean_path,
+            gate_module=gate_mod,
+            verified=False,
+            quarantined=was_unlinked,
+            obligations_total=len(all_obs),
+            custom_overrides=custom_overrides,
+            authored_theorems=authored_theorems,
+            forbidden_tokens=forbidden_tokens,
+            checked=checked,
+        )
+        results_by_mod[mod_name] = res
+        dirty_queue.append((res, gate_text))
+
+    # 4. Run real Lean 4 kernel (`lake build +Gate.<Mod>Gate ...`) on dirty modules
+    if dirty_queue:
+        current_proof_roots = (
+            sorted(p.stem for p in layout.proofs_dir.glob("*.lean"))
+            if layout.proofs_dir.is_dir()
+            else []
+        )
+        need_reconfig = manifest.get("proof_roots") != current_proof_roots
+        manifest["proof_roots"] = current_proof_roots
+        if need_reconfig:
+            import shutil
+
+            for cfg_dir in (
+                layout.lake_workspace_dir / ".lake" / "config",
+                layout.lake_dir / "config",
+            ):
+                if cfg_dir.is_dir():
+                    shutil.rmtree(cfg_dir, ignore_errors=True)
+
+        toolchain = find_lean_toolchain()
+        if toolchain is None:
+            for res, _ in dirty_queue:
+                res.error_message = "Lean 4 kernel (lake/lean) not found on PATH or ~/.elan/bin."
+        else:
+            lake_bin, _ = toolchain
+            batch_targets = [f"+{res.gate_module}" for res, _ in dirty_queue]
+            batch_ok, batch_out = _invoke_lake_build(
+                lake_bin,
+                layout.lake_workspace_dir,
+                batch_targets,
+                reconfigure=need_reconfig,
+            )
+            if batch_ok:
+                for res, gate_text in dirty_queue:
+                    _finalize_module_after_lake(
+                        res,
+                        gate_text,
+                        batch_out,
+                        layout=layout,
+                        target_set=target_set,
+                        line_directives=line_directives,
+                        ffi_c_rust=ffi_c_rust,
+                        manifest=manifest,
+                    )
+            elif len(dirty_queue) == 1:
+                res, gate_text = dirty_queue[0]
+                _record_lake_failure(res, gate_text, batch_out, layout)
+            else:
+                # Isolate passing vs failing modules individually so clean siblings unlock properly
+                for res, gate_text in dirty_queue:
+                    _remove_gate_oleans(layout, res.module_name)
+                    ok_one, out_one = _invoke_lake_build(
+                        lake_bin, layout.lake_workspace_dir, [f"+{res.gate_module}"]
+                    )
+                    if ok_one:
+                        _finalize_module_after_lake(
+                            res,
+                            gate_text,
+                            out_one,
+                            layout=layout,
+                            target_set=target_set,
+                            line_directives=line_directives,
+                            ffi_c_rust=ffi_c_rust,
+                            manifest=manifest,
+                        )
+                    else:
+                        _record_lake_failure(res, gate_text, out_one, layout)
+
+        manifest["compiler_hash"] = comp_hash
+        manifest["lean_toolchain"] = toolchain_str
+        save_manifest(layout.manifest_path, manifest)
+
+    ordered = [results_by_mod[to_lean_module_name(sp.stem)] for sp in resolved_sources]
+    return BuildSummary(layout=layout, results=ordered)
+
+
+def _invoke_lake_build(
+    lake_bin: Path,
+    lake_workspace_dir: Path,
+    targets: Sequence[str],
+    *,
+    reconfigure: bool = False,
+) -> Tuple[bool, str]:
+    cmd = [str(lake_bin), "build"]
+    if reconfigure:
+        cmd.append("-R")
+    cmd.extend(targets)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(lake_workspace_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Lean 4 kernel `lake build` timed out (300s)."
+    except OSError as exc:
+        return False, f"Failed to execute Lean 4 kernel: {exc}"
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return proc.returncode == 0, combined
+
+
+def _record_lake_failure(
+    res: ModuleBuildResult,
+    gate_text: str,
+    lake_output: str,
+    layout: ProjectLayout,
+) -> None:
+    _unlink_verified_outputs(layout, res.stem)
+    res.verified = False
+    res.quarantined = True
+    res.unauthorized_axioms = _extract_unauthorized_from_error(lake_output)
+    if any(tok in ("sorry", "sorryAx") for _, tok in res.forbidden_tokens):
+        if "sorryAx" not in res.unauthorized_axioms:
+            res.unauthorized_axioms.append("sorryAx")
+    res.failed_obligations = _map_gate_errors_to_obligations(
+        gate_text, res.gate_lean_path, lake_output
+    )
+    res.error_message = f"Lean 4 kernel / AxiomAudit rejected {res.gate_module}:\n{lake_output}"
+
+
+def _finalize_module_after_lake(
+    res: ModuleBuildResult,
+    gate_text: str,
+    lake_output: str,
+    *,
+    layout: ProjectLayout,
+    target_set: Set[str],
+    line_directives: bool,
+    ffi_c_rust: bool,
+    manifest: Dict[str, Any],
+) -> None:
+    verified_sym = f"{res.gate_module}.verified_module"
+    parsed_axioms = _parse_semantic_axiom_ok(lake_output, verified_sym)
+    if parsed_axioms is None or res.forbidden_tokens:
+        _record_lake_failure(res, gate_text, lake_output, layout)
+        if parsed_axioms is None and res.error_message:
+            res.error_message = (
+                f"Lean 4 kernel exited 0 but Zensin.AxiomAudit confirmation was missing for "
+                f"'{verified_sym}'.\n{lake_output}"
+            )
+        return
+
+    assert res.checked is not None
+    res.verified = True
+    res.quarantined = False
+    res.verified_axioms = parsed_axioms
+    rel_src = _rel_posix(res.source_path, layout.project_root)
+
+    emitted_manifest: Dict[str, Dict[str, str]] = {}
+    emitted_paths: Dict[str, Path] = {}
+
+    if "c" in target_set:
+        c_code = emit_c(
+            res.checked,
+            line_directives=line_directives,
+            source_label=rel_src,
+            source_sha256=res.source_sha256,
+            gate_module=res.gate_module,
+        )
+        c_path = layout.build_dir / "c" / f"{res.stem}.c"
+        _write_if_changed(c_path, c_code)
+        emitted_paths["c"] = c_path
+        emitted_manifest["c"] = {
+            "path": _rel_posix(c_path, layout.project_root),
+            "sha256": sha256_file(c_path),
+        }
+
+    if "rs" in target_set:
+        rs_code = emit_rust(res.checked, extern_c_abi=ffi_c_rust)
+        rs_path = layout.build_dir / "rs" / f"{res.stem}.rs"
+        _write_if_changed(rs_path, rs_code)
+        emitted_paths["rs"] = rs_path
+        emitted_manifest["rs"] = {
+            "path": _rel_posix(rs_path, layout.project_root),
+            "sha256": sha256_file(rs_path),
+        }
+
+    if "py" in target_set:
+        py_code = emit_python(res.checked)
+        py_path = layout.build_dir / "py" / f"{res.stem}.py"
+        _write_if_changed(py_path, py_code)
+        emitted_paths["py"] = py_path
+        emitted_manifest["py"] = {
+            "path": _rel_posix(py_path, layout.project_root),
+            "sha256": sha256_file(py_path),
+        }
+
+    if "audit" in target_set:
+        base_rep = generate_audit_report(res.checked, rel_src, proof_file=None)
+        audit_md = _format_audit_markdown(res, base_rep.summary_text, rel_src)
+        audit_path = layout.build_dir / "audit" / f"{res.stem}.audit.md"
+        _write_if_changed(audit_path, audit_md)
+        emitted_paths["audit"] = audit_path
+        emitted_manifest["audit"] = {
+            "path": _rel_posix(audit_path, layout.project_root),
+            "sha256": sha256_file(audit_path),
+        }
+
+    res.emitted_targets = emitted_paths
+    manifest.setdefault("modules", {})[res.module_name] = {
+        "source_path": rel_src,
+        "source_sha256": res.source_sha256,
+        "proof_path": (
+            _rel_posix(res.proof_path, layout.project_root) if res.proof_path else None
+        ),
+        "proof_sha256": res.proof_sha256,
+        "gen_lean_sha256": sha256_file(res.gen_lean_path),
+        "gate_module": res.gate_module,
+        "obligations_total": res.obligations_total,
+        "custom_overrides": res.custom_overrides,
+        "authored_theorems": res.authored_theorems,
+        "verified": True,
+        "status": "verified",
+        "line_directives": line_directives,
+        "verified_axioms": res.verified_axioms,
+        "emitted_targets": emitted_manifest,
+    }
+
+
+def build_single_module(
+    source_path: Path,
+    *,
+    targets: Tuple[str, ...] = ("c", "rs", "py", "audit"),
+    line_directives: bool = True,
+    ffi_c_rust: bool = False,
+    force: bool = False,
+) -> ModuleBuildResult:
+    summary = build_project(
+        [source_path],
+        targets=targets,
+        line_directives=line_directives,
+        ffi_c_rust=ffi_c_rust,
+        force=force,
+    )
+    return summary.results[0]

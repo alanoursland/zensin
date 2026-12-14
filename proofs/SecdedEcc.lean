@@ -1,14 +1,15 @@
-/- Universal 64-Bit Lean 4 Proofs for Branchless Extended Hamming(64, 57) SECDED Capabilities.
+/- Universal 64-Bit Lean 4 Proofs for Branchless Extended Hamming(64, 57) SECDED Capabilities
+   (`examples/secded_ecc.zs`).
    Proves three hardware fault-tolerance laws across all 2^57 capability payloads:
    1. Lossless Clean Round-Trip (`parity == 0`, `syndrome == 0`, `gather(encode(d)) == d`).
    2. 100% Single-Bit Self-Healing (`cw ^^^ (1 <<< syndrome(cw)) == encode(d)` for all 64 bits).
    3. 100% Double-Bit Fault Trapping (`parity == 0 && syndrome != 0` for all 2,016 bit pairs `i != j`). -/
 
 import Std.Tactic.BVDecide
-import Zensin.Generated.SecdedEcc
+import Gen.SecdedEcc
 
-namespace Zensin.SecdedTheorems
-open SecdedEcc
+namespace Proofs.SecdedEcc
+open Gen.SecdedEcc
 
 /-- Clean SECDED codewords have zero parity, zero syndrome, and decode losslessly. -/
 theorem secded_roundtrip_exact :
@@ -50,4 +51,4 @@ theorem secded_detects_any_2bit_flip :
   intros
   bv_decide
 
-end Zensin.SecdedTheorems
+end Proofs.SecdedEcc

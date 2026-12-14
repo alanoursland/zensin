@@ -48,6 +48,9 @@
 13. **[VS Code Language Support & Proving-IDE Extension Plan (`vscode-zensin`)](vscode-extension-plan.md)**
     - Four-milestone vertical plan for `editors/vscode-zensin/` (VS Code, Antigravity, Cursor) and `zsc lsp --stdio` (migrating cleanly to `lake exe zsc-lsp`): authority-aware `.zs` TextMate grammar, sub-30ms diagnostics/hover/canonical formatting, bidirectional `Alt+P` `.zs` $\leftrightarrow$ `*Proofs.lean` jumping with real Lean 4 kernel CodeLens status, and a native Audit Surface sidebar TreeView—plus strict anti-sprawl guardrails.
 
+14. **[Build Directory, Authored `proofs/`, and Quarantine Architecture Plan (`zsc build`)](build-and-proofs-architecture.md)**
+    - Four-milestone architecture replacing checked-in `lean/Zensin/Generated/` (`22` files / `401` boilerplate `zs_discharge` theorems) with top-level authored `proofs/*.lean` and a gitignored, content-addressed `build/` directory (`build/manifest.json`, auto-discharging `build/lean/Gate/*Gate.lean` with `zs_discharge_or` custom overrides, `#line`-mapped C11 outputs, and automatic deletion/quarantine of unproven `.c`/`.rs` artifacts).
+
 ---
 
 ## Open Questions & Unsettled Decisions

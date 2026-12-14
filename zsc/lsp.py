@@ -36,9 +36,24 @@ from .ast_nodes import (
     Stmt,
     WhileStmt,
 )
-from .audit import AuditReport, LeanProofAudit, audit_lean_proof_file, generate_audit_report
+from .audit import AuditReport, LeanProofAudit, generate_audit_report
+from .builder import (
+    ProjectLayout,
+    _rel_posix,
+    _write_if_changed,
+    build_single_module,
+    ensure_lake_workspace,
+    load_manifest,
+    quarantine_if_dirty,
+    resolve_project_layout,
+    sha256_text,
+)
 from .codegen_c import emit_c
-from .codegen_lean import emit_lean_spec, sync_lean_proof_file
+from .codegen_lean import (
+    emit_lean_gate,
+    emit_lean_spec,
+    upsert_authored_obligation_override,
+)
 from .codegen_py import load_python_module
 from .grow import GrowError, grow_source
 from .lexer import LexError, Token, tokenize
@@ -54,7 +69,20 @@ from .verify_lite import VerifyLiteSummary, verify_lite
 
 
 ROOT_DIR: Path = Path(__file__).resolve().parent.parent
-LSP_TOKENS_ZS_PATH: Path = ROOT_DIR / "editors" / "vscode-zensin" / "lsp_tokens.zs"
+
+
+def _resolve_lsp_tokens_zs() -> Path:
+    for candidate in (
+        ROOT_DIR / "editors" / "vscode-zensin" / "lsp_tokens.zs",
+        ROOT_DIR / "lsp_tokens.zs",
+        ROOT_DIR.parent / "lsp_tokens.zs",
+    ):
+        if candidate.is_file():
+            return candidate
+    return ROOT_DIR / "editors" / "vscode-zensin" / "lsp_tokens.zs"
+
+
+LSP_TOKENS_ZS_PATH: Path = _resolve_lsp_tokens_zs()
 
 # Must match `ST_*` and `MOD_*` constants in `editors/vscode-zensin/lsp_tokens.zs` 1-to-1!
 SEMANTIC_TOKEN_TYPES: List[str] = [
@@ -317,6 +345,8 @@ class ZensinLanguageServer:
                 return self._ok(msg_id, self._handle_switch_source_proof(params))
             if method == "zensin/syncProofStubs":
                 return self._ok(msg_id, self._handle_sync_proof_stubs(params))
+            if method == "zensin/extractObligationOverride":
+                return self._ok(msg_id, self._handle_sync_proof_stubs(params))
             if method == "zensin/previewVerifiedC":
                 return self._ok(msg_id, self._handle_preview_verified_c(params))
             if method == "zensin/auditSurface":
@@ -396,6 +426,11 @@ class ZensinLanguageServer:
                 state.audit_report = prev.audit_report
             self._docs[uri] = state
 
+        # Quarantine stale `build/c/<stem>.c` immediately if buffer diverges from verified manifest!
+        zs_disk = uri_to_path(uri)
+        if zs_disk is not None and zs_disk.is_file():
+            quarantine_if_dirty(zs_disk, source_text_override=text)
+
         if run_fast_falsify and checked is not None and not is_grow:
             self._run_stage_a_falsification(state)
         else:
@@ -442,67 +477,23 @@ class ZensinLanguageServer:
     # Speed 2: Two-Stage Verification (Fast Falsify -> Real Lean 4 Kernel)
     # -----------------------------------------------------------------------
 
-    def _resolve_lean_workspace(self, zs_path: Optional[Path]) -> Optional[Path]:
-        """Resolves a Lake workspace belonging to `zs_path`'s own project tree.
-        Never falls back to the compiler's own `ROOT_DIR / "lean"` for external projects,
-        preventing cross-project filename collisions.
-        """
-        if self.lean_workspace_override:
-            cand = Path(self.lean_workspace_override)
-            if not cand.is_absolute():
-                cand = self.workspace_root / cand
-            if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
-                return cand.resolve()
-
-        if zs_path is None:
-            return None
-
-        resolved_zs = zs_path.resolve()
-        for anc in [resolved_zs.parent, *resolved_zs.parents]:
-            if (anc / "lakefile.lean").is_file() or (anc / "lakefile.toml").is_file():
-                return anc
-            cand = anc / "lean"
-            if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
-                return cand
-        return None
-
-    def _resolve_companion_lean_paths(self, uri: str) -> Tuple[str, Path, Path, str]:
-        """Returns `(module_name, spec_lean_path, proofs_lean_path, import_prefix)`.
-        Isolates external projects (and duplicate-stem files outside canonical directories)
-        into their own directory so they can never overwrite compiler or sibling specs.
+    def _resolve_project_and_paths(
+        self, uri: str
+    ) -> Tuple[str, ProjectLayout, Path, Path, Path]:
+        """Returns `(module_name, layout, gen_spec_path, gate_path, authored_proofs_path)`.
+        Uses `resolve_project_layout` so external projects build and store proofs strictly inside
+        their own `<project>/build/` and `<project>/proofs/` directories, never colliding with
+        the compiler's own workspace.
         """
         zs_path = uri_to_path(uri)
+        anchor = zs_path if (zs_path is not None and zs_path.parent.exists()) else self.workspace_root
+        layout = resolve_project_layout(anchor)
         stem = zs_path.stem if zs_path is not None else "ZsModule"
         mod_name = _to_lean_module_name(stem)
-        lean_ws = self._resolve_lean_workspace(zs_path)
-
-        if lean_ws is not None and zs_path is not None:
-            gen_dir = lean_ws / "Zensin" / "Generated"
-            if gen_dir.is_dir():
-                project_root = lean_ws.parent
-                resolved_zs = zs_path.resolve()
-                # Check if another canonical `.zs` file in `examples/` or `editors/vscode-zensin/`
-                # already owns `gen_dir / <Mod>.lean` to prevent intra-project collisions too.
-                canonical_owners = [
-                    (project_root / "examples" / f"{zs_path.name}").resolve(),
-                    (project_root / "editors" / "vscode-zensin" / f"{zs_path.name}").resolve(),
-                ]
-                existing_owner = next((p for p in canonical_owners if p.is_file()), None)
-                if existing_owner is None or existing_owner == resolved_zs:
-                    return (
-                        mod_name,
-                        gen_dir / f"{mod_name}.lean",
-                        gen_dir / f"{mod_name}Proofs.lean",
-                        "Zensin.Generated.",
-                    )
-
-        base_dir = zs_path.resolve().parent if zs_path is not None else self.workspace_root
-        return (
-            mod_name,
-            base_dir / f"{mod_name}.lean",
-            base_dir / f"{mod_name}Proofs.lean",
-            "",
-        )
+        spec_path = layout.gen_dir / f"{mod_name}.lean"
+        gate_path = layout.gate_dir / f"{mod_name}Gate.lean"
+        proofs_path = layout.proofs_dir / f"{mod_name}.lean"
+        return mod_name, layout, spec_path, gate_path, proofs_path
 
     def _run_stage_a_falsification(self, state: DocumentState) -> bool:
         """Runs sub-50ms counterexample falsification. Returns True iff 0 falsifications."""
@@ -536,15 +527,24 @@ class ZensinLanguageServer:
 
     def _on_save(self, uri: str) -> None:
         state = self._get_or_load_doc(uri)
-        if state is None or state.checked is None or self.verify_on_save_mode == "off":
+        if state is None:
+            return
+        zs_disk = uri_to_path(uri)
+        if zs_disk is not None and zs_disk.is_file():
+            quarantine_if_dirty(zs_disk, source_text_override=state.text)
+        if state.checked is None or self.verify_on_save_mode == "off":
             return
 
         # Stage A: Fast falsification pre-check (<50 ms)
         clean_stage_a = self._run_stage_a_falsification(state)
-        if not clean_stage_a or self.verify_on_save_mode == "fast-falsify":
+        if not clean_stage_a:
+            if zs_disk is not None and zs_disk.is_file():
+                quarantine_if_dirty(zs_disk, force_quarantine=True)
+            return
+        if self.verify_on_save_mode == "fast-falsify":
             return
 
-        # Stage B: Real Lean 4 Kernel Gate (`lake build` + `Zensin.AxiomAudit`)
+        # Stage B: Real Lean 4 Kernel Gate (`zsc build` -> `Gate.<Mod>Gate` + `Zensin.AxiomAudit`)
         gen = state.verify_generation
         if self._background_lean:
             t = threading.Thread(
@@ -562,56 +562,50 @@ class ZensinLanguageServer:
             checked = state.checked
             text_snap = state.text
 
-        _mod_name, _spec_path, proofs_path, _imp = self._resolve_companion_lean_paths(uri)
-        if not proofs_path.is_file():
+        zs_path = uri_to_path(uri)
+        if zs_path is None or not zs_path.is_file():
             return None
 
-        rep = generate_audit_report(checked, uri, proof_file=proofs_path)
-        la = rep.lean_audit
+        bres = build_single_module(zs_path)
+        la = bres.to_lean_proof_audit()
+        rep = generate_audit_report(checked, uri, proof_file=None)
+        rep.lean_audit = la
+
         new_diags: List[Dict[str, Any]] = []
-        if la is not None and not la.passed:
+        if not la.passed:
             all_obs = {
                 ob.id: ob for c in checked.fn_contracts.values() for ob in c.obligations
             }
-            if la.stale_spec:
+            matched_any = False
+            err_txt = la.kernel_error or ""
+            failed_set = set(bres.failed_obligations)
+            for ob_id, ob in all_obs.items():
+                if (
+                    ob_id in failed_set
+                    or re.search(rf"\b{re.escape(ob_id)}_(?:gate|proof)\b", err_txt)
+                ):
+                    matched_any = True
+                    new_diags.append(
+                        self._make_diag(
+                            text_snap,
+                            ob.span,
+                            f"Lean 4 Kernel Proof Failed for '{ob_id}' ({ob.description}). "
+                            f"Use Quick Fix to extract a custom proof override into proofs/{bres.module_name}.lean.",
+                            severity=2,
+                            code=ob_id,
+                        )
+                    )
+            if not matched_any:
                 first_sp = next((ob.span for ob in all_obs.values()), Span(1, 1))
                 new_diags.append(
                     self._make_diag(
                         text_snap,
                         first_sp,
-                        la.kernel_error or "Companion Lean 4 specification is out of sync with .zs source.",
+                        la.kernel_error or "Lean 4 kernel rejected module proof gate.",
                         severity=2,
-                        code="zensin.staleSpec",
+                        code="zensin.leanKernelFail",
                     )
                 )
-            else:
-                matched_any = False
-                err_txt = la.kernel_error or ""
-                for ob_id, ob in all_obs.items():
-                    if f"{ob_id}_proof" in la.missing_theorems or re.search(
-                        rf"\b{re.escape(ob_id)}_proof\b", err_txt
-                    ):
-                        matched_any = True
-                        new_diags.append(
-                            self._make_diag(
-                                text_snap,
-                                ob.span,
-                                f"Lean 4 Kernel Proof Failed for '{ob_id}_proof' ({ob.description})",
-                                severity=2,
-                                code=ob_id,
-                            )
-                        )
-                if not matched_any:
-                    first_sp = next((ob.span for ob in all_obs.values()), Span(1, 1))
-                    new_diags.append(
-                        self._make_diag(
-                            text_snap,
-                            first_sp,
-                            la.kernel_error or "Lean 4 kernel rejected companion proof suite.",
-                            severity=2,
-                            code="zensin.leanKernelFail",
-                        )
-                    )
 
         with self._lock:
             cur = self._docs.get(uri)
@@ -960,7 +954,7 @@ class ZensinLanguageServer:
         if state is None or state.program is None or state.checked is None:
             return []
 
-        _mod, _spec_p, proofs_p, _imp = self._resolve_companion_lean_paths(uri)
+        mod_name, _layout, _spec_p, gate_p, proofs_p = self._resolve_project_and_paths(uri)
         has_proofs = proofs_p.is_file()
         la = state.lean_audit
         lenses: List[Dict[str, Any]] = []
@@ -978,27 +972,18 @@ class ZensinLanguageServer:
             if la is not None and la.passed and la.kernel_verified:
                 status_title = f"✓ {n_obs}/{n_obs} Lean 4 Kernel Verified"
             elif la is not None and not la.passed:
-                status_title = (
-                    f"⚠ Stale Lean Spec ({n_obs} obs) — Click to Sync"
-                    if la.stale_spec
-                    else f"⚠ Lean 4 Kernel Proof Failed ({n_obs} obs)"
-                )
+                status_title = f"⚠ Lean 4 Kernel Proof Failed ({n_obs} obs)"
             elif n_obs == 0:
-                status_title = "0 Obligations (Unverified — Save/Sync to Run Lean 4 Kernel)"
+                status_title = "0 Obligations (Unverified — Save to Run Lean 4 Kernel)"
             else:
                 status_title = f"Pre-checked ({n_obs} obs — Save to Run Lean 4 Kernel Gate)"
 
-            primary_cmd = (
-                "zensin.switchSourceProof"
-                if (has_proofs and not (la and la.stale_spec))
-                else "zensin.syncProofStubs"
-            )
             lenses.append(
                 {
                     "range": rng,
                     "command": {
                         "title": status_title,
-                        "command": primary_cmd,
+                        "command": "zensin.switchSourceProof",
                         "arguments": [uri, ln0, 0],
                     },
                 }
@@ -1008,7 +993,7 @@ class ZensinLanguageServer:
                     {
                         "range": rng,
                         "command": {
-                            "title": f"Go to {proofs_p.name}",
+                            "title": f"Go to proofs/{proofs_p.name}",
                             "command": "zensin.switchSourceProof",
                             "arguments": [uri, ln0, 0],
                         },
@@ -1019,9 +1004,9 @@ class ZensinLanguageServer:
                     {
                         "range": rng,
                         "command": {
-                            "title": f"Create {proofs_p.name}",
-                            "command": "zensin.syncProofStubs",
-                            "arguments": [uri],
+                            "title": f"Inspect {gate_p.name}" if gate_p.is_file() else f"Create proofs/{mod_name}.lean",
+                            "command": "zensin.switchSourceProof" if gate_p.is_file() else "zensin.syncProofStubs",
+                            "arguments": [uri, ln0, 0] if gate_p.is_file() else [uri],
                         },
                     }
                 )
@@ -1041,54 +1026,110 @@ class ZensinLanguageServer:
         uri = (params.get("textDocument") or {}).get("uri", "")
         ctx = params.get("context") or {}
         diags = ctx.get("diagnostics") or []
+        mod_name, _layout, _spec_p, _gate_p, _proofs_p = self._resolve_project_and_paths(uri)
         actions: List[Dict[str, Any]] = []
+        seen_obs: set[str] = set()
+        saw_zensin_diag = False
         for dg in diags:
             if dg.get("source") == "zensin":
-                actions.append(
-                    {
-                        "title": "Zensin: Sync Companion Lean Spec & Proof Stubs",
-                        "kind": "quickfix",
-                        "command": {
-                            "title": "Sync Companion Lean Spec & Proof Stubs",
-                            "command": "zensin.syncProofStubs",
-                            "arguments": [uri],
-                        },
-                    }
-                )
-                break
+                saw_zensin_diag = True
+                code = dg.get("code")
+                if isinstance(code, str) and re.match(r"^[A-Za-z0-9_]+_ob_\d+$", code) and code not in seen_obs:
+                    seen_obs.add(code)
+                    actions.append(
+                        {
+                            "title": f"Zensin: Extract custom proof override '{code}_proof' to proofs/{mod_name}.lean",
+                            "kind": "quickfix",
+                            "command": {
+                                "title": f"Extract '{code}_proof' override",
+                                "command": "zensin.extractObligationOverride",
+                                "arguments": [uri, code],
+                            },
+                        }
+                    )
+        if saw_zensin_diag:
+            actions.append(
+                {
+                    "title": f"Zensin: Open / Sync authored proofs/{mod_name}.lean & Generated Spec",
+                    "kind": "quickfix",
+                    "command": {
+                        "title": "Open / Sync Companion Lean Proof File",
+                        "command": "zensin.syncProofStubs",
+                        "arguments": [uri],
+                    },
+                }
+            )
         return actions
+
+    def _materialize_gen_and_gate(
+        self, uri: str, state: DocumentState
+    ) -> Tuple[str, ProjectLayout, Path, Path, Path]:
+        assert state.checked is not None
+        mod_name, layout, spec_path, gate_path, proofs_path = self._resolve_project_and_paths(uri)
+        ensure_lake_workspace(layout)
+        zs_path = uri_to_path(uri)
+        rel_src = (
+            _rel_posix(zs_path, layout.project_root)
+            if zs_path is not None
+            else f"{mod_name}.zs"
+        )
+        src_sha = sha256_text(state.text)
+        spec_mod = f"Gen.{mod_name}"
+        spec_code = emit_lean_spec(
+            state.checked,
+            module_name=spec_mod,
+            source_label=rel_src,
+            source_sha256=src_sha,
+        )
+        _write_if_changed(spec_path, spec_code)
+
+        has_proof = proofs_path.is_file()
+        gate_code = emit_lean_gate(
+            state.checked,
+            mod_name,
+            spec_module=spec_mod,
+            gate_module=f"Gate.{mod_name}Gate",
+            authored_proof_import=mod_name if has_proof else None,
+            source_label=rel_src,
+            source_sha256=src_sha,
+        )
+        _write_if_changed(gate_path, gate_code)
+        return mod_name, layout, spec_path, gate_path, proofs_path
 
     def _handle_sync_proof_stubs(self, params: Dict[str, Any]) -> Dict[str, Any]:
         uri = params.get("uri", "")
+        ob_id = params.get("obligationId")
         state = self._get_or_load_doc(uri)
         if state is None or state.checked is None:
             raise ValueError("Cannot sync Lean proofs while .zs has syntax or semantic errors.")
 
-        mod_name, spec_path, proofs_path, imp_prefix = self._resolve_companion_lean_paths(uri)
-        spec_path.parent.mkdir(parents=True, exist_ok=True)
-        spec_code = emit_lean_spec(state.checked, module_name=mod_name, import_prefix=imp_prefix)
-        spec_path.write_text(spec_code, encoding="utf-8")
-
+        mod_name, _layout, spec_path, gate_path, proofs_path = self._materialize_gen_and_gate(
+            uri, state
+        )
         existing_proofs = (
             proofs_path.read_text(encoding="utf-8") if proofs_path.is_file() else None
         )
-        synced_proofs, added_ids, pruned_ids = sync_lean_proof_file(
+        updated_proofs, inserted_id, target_line0 = upsert_authored_obligation_override(
             state.checked,
             existing_proofs,
-            module_name=mod_name,
-            import_prefix=imp_prefix,
+            mod_name,
+            obligation_id=ob_id if isinstance(ob_id, str) else None,
         )
-        proofs_path.write_text(synced_proofs, encoding="utf-8")
+        _write_if_changed(proofs_path, updated_proofs)
+        # Re-emit Gate so `import <Mod>` & `zs_discharge_or` are active immediately
+        self._materialize_gen_and_gate(uri, state)
         return {
             "moduleName": mod_name,
             "specUri": path_to_uri(spec_path),
+            "gateUri": path_to_uri(gate_path),
             "proofsUri": path_to_uri(proofs_path),
-            "addedObligations": added_ids,
-            "prunedObligations": pruned_ids,
+            "addedObligations": [inserted_id] if inserted_id else [],
+            "prunedObligations": [],
+            "line": target_line0,
         }
 
     def _handle_switch_source_proof(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Bidirectional `Alt+P` navigation between `.zs` and `*Proofs.lean`."""
+        """Bidirectional `Alt+P` navigation between `.zs` and `proofs/<Module>.lean` / `Gate/<Module>Gate.lean`."""
         uri = params.get("uri", "")
         line0 = int(params.get("line", 0))
         _col0 = int(params.get("character", 0))
@@ -1096,90 +1137,164 @@ class ZensinLanguageServer:
         if file_path is None:
             return None
 
-        # Direction 1: `.zs` -> `<Module>Proofs.lean`
+        # Direction 1: `.zs` -> `proofs/<Module>.lean` (if authored) else `build/lean/Gate/<Module>Gate.lean`
         if file_path.suffix in (".zs", ".zsg"):
             state = self._get_or_load_doc(uri)
-            _mod_name, _spec_path, proofs_path, _imp = self._resolve_companion_lean_paths(uri)
-            if not proofs_path.is_file():
-                if state is not None and state.checked is not None:
-                    self._handle_sync_proof_stubs({"uri": uri})
-                else:
-                    return None
-
-            proof_text = proofs_path.read_text(encoding="utf-8")
-            target_thm = "verified_module"
-            if state is not None and state.checked is not None:
-                line1 = line0 + 1
-                all_obs = [
-                    ob
-                    for c in state.checked.fn_contracts.values()
-                    for ob in c.obligations
-                ]
-                # Exact or nearest obligation within enclosing function
-                exact = [ob for ob in all_obs if ob.span.line == line1]
-                if exact:
-                    target_thm = f"{exact[0].id}_proof"
-                else:
-                    fn_name = self._enclosing_fn_name(state, line1)
-                    if fn_name and fn_name in state.checked.fn_contracts:
-                        fn_obs = state.checked.fn_contracts[fn_name].obligations
-                        if fn_obs:
-                            nearest = min(fn_obs, key=lambda o: abs(o.span.line - line1))
-                            target_thm = f"{nearest.id}_proof"
-
-            t_line0, t_col0 = 0, 0
-            for idx, pline in enumerate(proof_text.splitlines()):
-                m = re.match(rf"^\s*(?:theorem|lemma|def)\s+{re.escape(target_thm)}\b", pline)
-                if m:
-                    t_line0 = idx
-                    t_col0 = pline.find(target_thm)
-                    break
-
-            return {
-                "targetUri": path_to_uri(proofs_path),
-                "line": t_line0,
-                "character": max(0, t_col0),
-                "symbol": target_thm,
-            }
-
-        # Direction 2: `<Module>Proofs.lean` -> `.zs`
-        if file_path.name.endswith("Proofs.lean") and file_path.is_file():
-            mod_name = file_path.stem[: -len("Proofs")]
-            snake_stem = _camel_to_snake(mod_name)
-            candidate_zs = [
-                self.workspace_root / "examples" / f"{snake_stem}.zs",
-                self.workspace_root / "editors" / "vscode-zensin" / f"{snake_stem}.zs",
-                file_path.parent / f"{snake_stem}.zs",
-            ]
-            # Also search workspace `.zs` files matching `_to_lean_module_name`
-            for folder in (
-                self.workspace_root / "examples",
-                self.workspace_root / "editors" / "vscode-zensin",
-                self.workspace_root,
-            ):
-                if folder.is_dir():
-                    for p in folder.glob("*.zs"):
-                        if _to_lean_module_name(p.stem) == mod_name and p not in candidate_zs:
-                            candidate_zs.append(p)
-
-            zs_target = next((p for p in candidate_zs if p.is_file()), None)
-            if zs_target is None:
+            if state is None or state.checked is None:
                 return None
 
+            mod_name, _layout, _spec_path, gate_path, proofs_path = self._materialize_gen_and_gate(
+                uri, state
+            )
+            line1 = line0 + 1
+            all_obs = [
+                ob
+                for c in state.checked.fn_contracts.values()
+                for ob in c.obligations
+            ]
+            target_ob_id: Optional[str] = None
+            fn_name = self._enclosing_fn_name(state, line1)
+            exact = [ob for ob in all_obs if ob.span.line == line1]
+            if exact:
+                target_ob_id = exact[0].id
+            elif fn_name and fn_name in state.checked.fn_contracts:
+                fn_obs = state.checked.fn_contracts[fn_name].obligations
+                if fn_obs:
+                    nearest = min(fn_obs, key=lambda o: abs(o.span.line - line1))
+                    target_ob_id = nearest.id
+
+            # Prefer jumping to authored `proofs/<Module>.lean` if it exists and either overrides
+            # `target_ob_id` or contains an architectural theorem mentioning `fn_name`!
+            if proofs_path.is_file():
+                p_txt = proofs_path.read_text(encoding="utf-8")
+                p_lines = p_txt.splitlines()
+                if target_ob_id:
+                    cand_sym = f"{target_ob_id}_proof"
+                    for idx, pl in enumerate(p_lines):
+                        if re.match(rf"^\s*(?:theorem|lemma|def)\s+{re.escape(cand_sym)}\b", pl):
+                            return {
+                                "targetUri": path_to_uri(proofs_path),
+                                "line": idx,
+                                "character": max(0, pl.find(cand_sym)),
+                                "symbol": cand_sym,
+                            }
+                if fn_name:
+                    for idx, pl in enumerate(p_lines):
+                        m_thm = re.match(r"^\s*(?:theorem|lemma)\s+([A-Za-z0-9_']+)\b", pl)
+                        if m_thm and fn_name in m_thm.group(1):
+                            sym = m_thm.group(1)
+                            return {
+                                "targetUri": path_to_uri(proofs_path),
+                                "line": idx,
+                                "character": max(0, pl.find(sym)),
+                                "symbol": sym,
+                            }
+
+            # Otherwise jump to `theorem <ob_id>_gate` (or `verified_module`) in `Gate/<Module>Gate.lean`
+            gate_text = gate_path.read_text(encoding="utf-8")
+            target_sym = f"{target_ob_id}_gate" if target_ob_id else "verified_module"
+            t_line0, t_col0 = 0, 0
+            for idx, gline in enumerate(gate_text.splitlines()):
+                if re.match(rf"^\s*(?:theorem|lemma|def)\s+{re.escape(target_sym)}\b", gline):
+                    t_line0 = idx
+                    t_col0 = max(0, gline.find(target_sym))
+                    break
+            return {
+                "targetUri": path_to_uri(gate_path),
+                "line": t_line0,
+                "character": t_col0,
+                "symbol": target_sym,
+            }
+
+        # Direction 2: `.lean` (`proofs/<Mod>.lean`, `build/lean/Gate/<Mod>Gate.lean`, `build/lean/Gen/<Mod>.lean`) -> `.zs`
+        if file_path.suffix == ".lean" and file_path.is_file():
+            layout = resolve_project_layout(file_path)
             plines = file_path.read_text(encoding="utf-8").splitlines()
             start_idx = min(max(0, line0), max(0, len(plines) - 1))
-            # Scan nearby lines (cursor line, 1 line above, or upward to nearest `Discharges` comment)
-            zs_line0, zs_col0 = 0, 0
             search_indices = list(range(start_idx, -1, -1))
             if start_idx + 1 < len(plines):
                 search_indices.insert(1, start_idx + 1)
 
+            # 2a. Direct `@zs-span <rel_path>:<line>:<col>` lookup in `Gen/*.lean` and `Gate/*Gate.lean`
             for idx in search_indices:
-                dm = re.search(r"Discharges\s+\[[A-Z_]+\]\s+\((\d+):(\d+)\)", plines[idx])
+                sm = re.search(
+                    r"@zs-span\s+([^\s:]+(?:\.zsg?)):(\d+):(\d+)", plines[idx]
+                )
+                if sm:
+                    rel_p, ln_s, col_s = sm.group(1), sm.group(2), sm.group(3)
+                    cand_p = (layout.project_root / rel_p).resolve()
+                    if cand_p.is_file():
+                        return {
+                            "targetUri": path_to_uri(cand_p),
+                            "line": max(0, int(ln_s) - 1),
+                            "character": max(0, int(col_s) - 1),
+                            "symbol": cand_p.name,
+                        }
+
+            # 2b. Infer module name from `proofs/<Mod>.lean`, `<Mod>Gate.lean`, or `<Mod>Proofs.lean`
+            mod_name = file_path.stem
+            for suf in ("Gate", "Proofs"):
+                if mod_name.endswith(suf) and len(mod_name) > len(suf):
+                    mod_name = mod_name[: -len(suf)]
+                    break
+
+            zs_target: Optional[Path] = None
+            manifest = load_manifest(layout.manifest_path)
+            m_entry = manifest.get("modules", {}).get(mod_name)
+            if m_entry and m_entry.get("source_path"):
+                cand = (layout.project_root / m_entry["source_path"]).resolve()
+                if cand.is_file():
+                    zs_target = cand
+
+            if zs_target is None:
+                snake_stem = _camel_to_snake(mod_name)
+                candidate_zs = [
+                    layout.project_root / "src" / f"{snake_stem}.zs",
+                    layout.project_root / "examples" / f"{snake_stem}.zs",
+                    layout.project_root / "editors" / "vscode-zensin" / f"{snake_stem}.zs",
+                    layout.project_root / f"{snake_stem}.zs",
+                    file_path.parent / f"{snake_stem}.zs",
+                ]
+                for folder in (
+                    layout.project_root / "src",
+                    layout.project_root / "examples",
+                    layout.project_root / "editors" / "vscode-zensin",
+                    layout.project_root,
+                ):
+                    if folder.is_dir():
+                        for p in folder.glob("*.zs"):
+                            if _to_lean_module_name(p.stem) == mod_name and p not in candidate_zs:
+                                candidate_zs.append(p)
+                zs_target = next((p for p in candidate_zs if p.is_file()), None)
+
+            if zs_target is None:
+                return None
+
+            zs_line0, zs_col0 = 0, 0
+            for idx in search_indices:
+                dm = re.search(r"\((\d+):(\d+)\)", plines[idx])
                 if dm:
                     zs_line0 = max(0, int(dm.group(1)) - 1)
                     zs_col0 = max(0, int(dm.group(2)) - 1)
                     break
+
+            # If inside an authored theorem in `proofs/<Mod>.lean`, match any referenced `.zs` fn name!
+            if zs_line0 == 0:
+                zs_state = self._get_or_load_doc(path_to_uri(zs_target))
+                if zs_state is not None and zs_state.program is not None:
+                    fn_spans = {
+                        d.name: d.span
+                        for d in zs_state.program.decls
+                        if isinstance(d, FnDecl)
+                    }
+                    window = "\n".join(
+                        plines[max(0, start_idx - 5) : min(len(plines), start_idx + 15)]
+                    )
+                    for fname, fsp in fn_spans.items():
+                        if re.search(rf"\b{re.escape(fname)}\b", window):
+                            zs_line0 = max(0, fsp.line - 1)
+                            zs_col0 = max(0, fsp.col - 1)
+                            break
 
             return {
                 "targetUri": path_to_uri(zs_target),

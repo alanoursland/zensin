@@ -81,10 +81,47 @@ def verifyConstantAxioms (target : Name) (allowBVDecide : Bool := true) : MetaM 
 
   return ordered
 
+/-- Semantically verifies every constant declared in an imported module `modName` (e.g. an authored
+    `proofs/<Module>.lean` file), ensuring zero `sorryAx`, zero custom `axiom` declarations, and
+    verified LRAT certificates across all architectural theorems and helper lemmas. -/
+def verifyModuleAxioms (modName : Name) (allowBVDecide : Bool := true) : MetaM (Array Name) := do
+  let env ← getEnv
+  let some modIdx := env.getModuleIdx? modName
+    | throwError s!"Imported proof module '{modName}' not found in Lean environment"
+  let modData := env.header.moduleData[modIdx.toNat]!
+  let mut allAxioms : Array Name := #[]
+  let mut seen : Std.HashSet Name := {}
+  for cname in modData.constNames do
+    if (env.find? cname).isNone then
+      continue
+    let axs ← verifyConstantAxioms cname allowBVDecide
+    for ax in axs do
+      if !seen.contains ax then
+        seen := seen.insert ax
+        allAxioms := allAxioms.push ax
+  return allAxioms
+
 /-- Entry point invoked by `zsc audit` / `zsc emit-c` / `zsc emit-rs` via `#eval`. -/
 def cliAuditTarget (target : Name) (allowBVDecide : Bool := true) : MetaM Unit := do
   let axs ← verifyConstantAxioms target allowBVDecide
   let rendered := String.intercalate ", " (axs.toList.map toString)
   IO.println s!"ZENSIN_AXIOM_AUDIT_OK {target}: [{rendered}]"
+
+/-- Compile-time gate invoked inside `build/lean/Gate/<Module>Gate.lean` to verify both
+    `verified_module` AND every theorem/declaration inside an optional `proofs/<Module>.lean` module. -/
+def cliAuditGate (verifiedSuite : Name) (authoredProofMod? : Option Name := none) (allowBVDecide : Bool := true) : MetaM Unit := do
+  let suiteAxs ← verifyConstantAxioms verifiedSuite allowBVDecide
+  let mut merged : Array Name := suiteAxs
+  let mut seen : Std.HashSet Name := {}
+  for ax in suiteAxs do
+    seen := seen.insert ax
+  if let some modName := authoredProofMod? then
+    let modAxs ← verifyModuleAxioms modName allowBVDecide
+    for ax in modAxs do
+      if !seen.contains ax then
+        seen := seen.insert ax
+        merged := merged.push ax
+  let rendered := String.intercalate ", " (merged.toList.map toString)
+  IO.println s!"ZENSIN_AXIOM_AUDIT_OK {verifiedSuite}: [{rendered}]"
 
 end Zensin.AxiomAudit

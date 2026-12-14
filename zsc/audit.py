@@ -39,7 +39,7 @@ FOUNDATIONAL_LEAN_AXIOMS: FrozenSet[str] = frozenset(
     }
 )
 
-DEFAULT_LEAN_WORKSPACE: Path = Path(__file__).resolve().parent.parent / "lean"
+DEFAULT_LEAN_WORKSPACE: Path = Path(__file__).resolve().parent.parent
 
 
 @dataclass
@@ -89,10 +89,20 @@ def _find_lake_workspace(proof_file: Path) -> Optional[Path]:
     for parent in [resolved.parent, *resolved.parents]:
         if (parent / "lakefile.lean").is_file() or (parent / "lakefile.toml").is_file():
             return parent
+        cand_build_lean = parent / "build" / "lean"
+        if (cand_build_lean / "lakefile.lean").is_file():
+            return cand_build_lean
     if (DEFAULT_LEAN_WORKSPACE / "lakefile.lean").is_file() or (
         DEFAULT_LEAN_WORKSPACE / "lakefile.toml"
     ).is_file():
         return DEFAULT_LEAN_WORKSPACE
+    # Materialize a standalone ephemeral Lake workspace under `proof_file.parent / "build" / "lean"`
+    from .builder import ensure_lake_workspace, resolve_project_layout
+
+    layout = resolve_project_layout(resolved)
+    ensure_lake_workspace(layout)
+    if (layout.lake_workspace_dir / "lakefile.lean").is_file():
+        return layout.lake_workspace_dir
     return None
 
 
@@ -152,13 +162,43 @@ def _resolve_imported_spec_file(
     ]
     for imp in matching_imps:
         rel = Path(*imp.split(".")).with_suffix(".lean")
-        cand_ws = lean_root / rel
-        if cand_ws.is_file():
-            return cand_ws
-        cand_local = proof_dir / rel
-        if cand_local.is_file():
-            return cand_local
+        for base in (
+            lean_root,
+            lean_root / "build" / "lean",
+            lean_root / "lean",
+            proof_dir,
+        ):
+            cand = base / rel
+            if cand.is_file():
+                return cand
     return None
+
+
+def _resolve_lake_module_name(rel_to_root: Path) -> Optional[str]:
+    parts = rel_to_root.with_suffix("").parts
+    if len(parts) >= 3 and parts[:2] == ("build", "lean") and parts[2] in ("Gen", "Gate", "Zensin"):
+        return ".".join(parts[2:])
+    if len(parts) >= 2 and parts[0] == "lean" and parts[1] == "Zensin":
+        return ".".join(parts[1:])
+    if len(parts) == 2 and parts[0] == "proofs":
+        return parts[1]
+    if len(parts) >= 2 and parts[0] in ("Gen", "Gate", "Zensin"):
+        return ".".join(parts)
+    return None
+
+
+def _is_workspace_import_resolvable(imp: str, lean_root: Path) -> bool:
+    rel = Path(*imp.split(".")).with_suffix(".lean")
+    return any(
+        (base / rel).is_file()
+        for base in (
+            lean_root,
+            lean_root / "build" / "lean",
+            lean_root / "lean",
+            lean_root / "proofs",
+            lean_root.parent.parent / "proofs" if lean_root.name == "lean" else lean_root / "proofs",
+        )
+    )
 
 
 def _parse_semantic_axiom_ok(output: str, target_const: str) -> Optional[List[str]]:
@@ -216,18 +256,181 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 forbidden.append((line_no, bad))
 
     all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
-    expected_theorems = ["verified_module"] + [f"{ob.id}_proof" for ob in all_obs]
-
-    missing: List[str] = []
-    for thm in expected_theorems:
-        if not re.search(rf"\b(theorem|lemma|def)\s+{re.escape(thm)}\b", clean):
-            missing.append(thm)
+    imports = re.findall(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean)
 
     ns_match = re.search(r"(?m)^\s*namespace\s+([A-Za-z0-9_.]+)", clean)
     suite_match = re.search(
         r"\b(?:theorem|lemma|def)\s+verified_module\s*:\s*([A-Za-z0-9_.]+)\.ProofSuite\b",
         clean,
     )
+
+    # Support minimal authored `proofs/<Module>.lean` files (which import `Gen.<Module>` and omit
+    # `verified_module` boilerplate because `Gate.<Module>Gate` auto-discharges via `zs_discharge_or`)!
+    gen_imp_match = next((imp for imp in imports if imp.startswith("Gen.")), None)
+    is_authored_minimal_proof = suite_match is None and gen_imp_match is not None
+
+    if is_authored_minimal_proof:
+        assert gen_imp_match is not None
+        mod_short = gen_imp_match.split(".", 1)[1]
+        lean_root = _find_lake_workspace(proof_file)
+        if lean_root is None:
+            return LeanProofAudit(
+                proof_path=str(proof_file),
+                passed=False,
+                forbidden_tokens=forbidden,
+                kernel_verified=False,
+                kernel_error="Could not locate Lean 4 Lake workspace (lakefile.lean).",
+            )
+        resolved_proof = proof_file.resolve()
+        resolved_root = lean_root.resolve()
+        spec_file = _resolve_imported_spec_file(
+            imports, gen_imp_match, resolved_proof.parent, resolved_root
+        )
+        if spec_file is None:
+            return LeanProofAudit(
+                proof_path=str(proof_file),
+                passed=False,
+                forbidden_tokens=forbidden,
+                stale_spec=True,
+                kernel_verified=False,
+                kernel_error=f"Generated spec '{gen_imp_match}' not found; run `zsc build` first.",
+            )
+        actual_spec = spec_file.read_text(encoding="utf-8")
+        src_m = re.search(r"(?m)^\s*source\s*:\s*(.+)$", actual_spec)
+        sha_m = re.search(r"(?m)^\s*sha256\s*:\s*([0-9a-fA-F]+)\s*$", actual_spec)
+        expected_spec = emit_lean_spec(
+            checked,
+            module_name=gen_imp_match,
+            source_label=src_m.group(1).strip() if src_m else None,
+            source_sha256=sha_m.group(1).strip() if sha_m else None,
+        )
+        if _normalize_newlines(actual_spec) != _normalize_newlines(expected_spec):
+            return LeanProofAudit(
+                proof_path=str(proof_file),
+                passed=False,
+                forbidden_tokens=forbidden,
+                stale_spec=True,
+                kernel_verified=False,
+                kernel_error=(
+                    f"STALE SPECIFICATION: '{spec_file}' does not match the current .zs source. "
+                    f"Run `zsc build` to regenerate."
+                ),
+            )
+        toolchain = find_lean_toolchain()
+        if toolchain is None:
+            return LeanProofAudit(
+                proof_path=str(proof_file),
+                passed=False,
+                forbidden_tokens=forbidden,
+                kernel_verified=False,
+                kernel_error="Lean 4 kernel (lake/lean) not found on PATH or ~/.elan/bin.",
+            )
+        lake_bin, lean_bin = toolchain
+        authored_ns_list = tuple(
+            dict.fromkeys(re.findall(r"(?m)^\s*namespace\s+([A-Za-z0-9_.]+)", clean))
+        )
+        from .codegen_lean import emit_lean_gate
+
+        proof_in_proofs_dir = resolved_proof.parent.name == "proofs" and resolved_proof.stem == mod_short
+        if proof_in_proofs_dir:
+            b_proc = subprocess.run(
+                [str(lake_bin), "--dir", str(resolved_root), "build", "+Zensin.Tactics", "+Zensin.AxiomAudit", f"+{gen_imp_match}", f"+{mod_short}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if b_proc.returncode != 0:
+                err_out = (b_proc.stdout + "\n" + b_proc.stderr).strip()
+                unauth = _extract_unauthorized_from_error(err_out)
+                return LeanProofAudit(
+                    proof_path=str(proof_file),
+                    passed=False,
+                    forbidden_tokens=forbidden,
+                    unauthorized_axioms=unauth,
+                    kernel_verified=False,
+                    kernel_error=f"`lake build {mod_short}` failed:\n{err_out}",
+                )
+            gate_harness = emit_lean_gate(
+                checked,
+                mod_short,
+                spec_module=gen_imp_match,
+                gate_module=f"__AuditGate_{mod_short}",
+                authored_proof_import=mod_short,
+                authored_proof_namespaces=authored_ns_list,
+            )
+        else:
+            b_proc = subprocess.run(
+                [str(lake_bin), "--dir", str(resolved_root), "build", "+Zensin.Tactics", "+Zensin.AxiomAudit", f"+{gen_imp_match}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if b_proc.returncode != 0:
+                err_out = (b_proc.stdout + "\n" + b_proc.stderr).strip()
+                return LeanProofAudit(
+                    proof_path=str(proof_file),
+                    passed=False,
+                    forbidden_tokens=forbidden,
+                    kernel_verified=False,
+                    kernel_error=f"`lake build` failed:\n{err_out}",
+                )
+            inline_gate = emit_lean_gate(
+                checked,
+                mod_short,
+                spec_module=gen_imp_match,
+                gate_module=f"__AuditGate_{mod_short}",
+                authored_proof_import="__InlineProof",
+                authored_proof_namespaces=authored_ns_list,
+            ).replace("import __InlineProof\n", "").replace("(some `__InlineProof)", "none")
+            # Strip imports from `raw` and inline above `inline_gate`
+            raw_body = re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", raw)
+            gate_harness = (
+                f"import Std.Tactic.BVDecide\nimport Zensin.Tactics\nimport Zensin.AxiomAudit\nimport {gen_imp_match}\n\n"
+                + raw_body
+                + "\n\n"
+                + re.sub(r"(?m)^\s*import\s+[A-Za-z0-9_.]+\s*$", "", inline_gate)
+            )
+        axiom_proc = subprocess.run(
+            [str(lake_bin), "--dir", str(resolved_root), "env", str(lean_bin), "--stdin"],
+            input=gate_harness,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ax_out = ((axiom_proc.stdout or "") + "\n" + (axiom_proc.stderr or "")).strip()
+        target_sym = f"__AuditGate_{mod_short}.verified_module"
+        parsed_axs = _parse_semantic_axiom_ok(ax_out, target_sym)
+        if axiom_proc.returncode != 0 or parsed_axs is None or forbidden:
+            unauth = _extract_unauthorized_from_error(ax_out)
+            if any(tok in ("sorry", "sorryAx") for _, tok in forbidden) and "sorryAx" not in unauth:
+                unauth.append("sorryAx")
+            return LeanProofAudit(
+                proof_path=str(proof_file),
+                passed=False,
+                forbidden_tokens=forbidden,
+                unauthorized_axioms=unauth,
+                kernel_verified=False,
+                kernel_error=f"Lean 4 kernel / AxiomAudit rejected proof suite:\n{ax_out}",
+            )
+        return LeanProofAudit(
+            proof_path=str(proof_file),
+            passed=True,
+            kernel_verified=True,
+            axioms_used=parsed_axs,
+        )
+
+    uses_gate_suffix = all(
+        bool(re.search(rf"\b(theorem|lemma|def)\s+{re.escape(ob.id)}_gate\b", clean))
+        for ob in all_obs
+    ) and bool(all_obs)
+    ob_suffix = "_gate" if uses_gate_suffix else "_proof"
+    expected_theorems = ["verified_module"] + [f"{ob.id}{ob_suffix}" for ob in all_obs]
+
+    missing: List[str] = []
+    for thm in expected_theorems:
+        if not re.search(rf"\b(theorem|lemma|def)\s+{re.escape(thm)}\b", clean):
+            missing.append(thm)
+
     if not ns_match or not suite_match:
         return LeanProofAudit(
             proof_path=str(proof_file),
@@ -258,7 +461,6 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
 
     resolved_proof = proof_file.resolve()
     resolved_root = lean_root.resolve()
-    imports = re.findall(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean)
 
     # 1. Anti-Stale-Proof Gate: verify the imported `<SpecNs>.lean` file matches the live `.zs` AST!
     spec_file = _resolve_imported_spec_file(imports, spec_ns, resolved_proof.parent, resolved_root)
@@ -275,8 +477,15 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
             ),
         )
 
-    expected_spec = emit_lean_spec(checked, module_name=spec_ns)
     actual_spec = spec_file.read_text(encoding="utf-8")
+    src_m = re.search(r"(?m)^\s*source\s*:\s*(.+)$", actual_spec)
+    sha_m = re.search(r"(?m)^\s*sha256\s*:\s*([0-9a-fA-F]+)\s*$", actual_spec)
+    expected_spec = emit_lean_spec(
+        checked,
+        module_name=spec_ns,
+        source_label=src_m.group(1).strip() if src_m else None,
+        source_sha256=sha_m.group(1).strip() if sha_m else None,
+    )
     if _normalize_newlines(actual_spec) != _normalize_newlines(expected_spec):
         return LeanProofAudit(
             proof_path=str(proof_file),
@@ -287,7 +496,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
             kernel_verified=False,
             kernel_error=(
                 f"STALE SPECIFICATION: '{spec_file}' does not match the current .zs source. "
-                f"Re-run `zsc emit-lean` and re-verify proofs before compiling."
+                f"Re-run `zsc build` or `zsc emit-lean` and re-verify proofs before compiling."
             ),
         )
 
@@ -314,31 +523,31 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
         check_lines.append(live_inline_spec)
         for idx, ob in enumerate(all_obs):
             check_lines.append(
-                f"theorem __zsc_live_ob_{idx} : __ZscLiveKernelSpec.{ob.id}_Prop := {proof_ns}.{ob.id}_proof"
+                f"theorem __zsc_live_ob_{idx} : __ZscLiveKernelSpec.{ob.id}_Prop := {proof_ns}.{ob.id}{ob_suffix}"
             )
 
     check_lines.append(f"theorem __zsc_gate_suite : {spec_ns}.ProofSuite := {verified_sym}")
     for idx, ob in enumerate(all_obs):
         check_lines.append(
-            f"theorem __zsc_gate_ob_{idx} : {spec_ns}.{ob.id}_Prop := {proof_ns}.{ob.id}_proof"
+            f"theorem __zsc_gate_ob_{idx} : {spec_ns}.{ob.id}_Prop := {proof_ns}.{ob.id}{ob_suffix}"
         )
     check_lines.append(
         f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{verified_sym} true"
     )
     trailer = "\n".join(check_lines) + "\n"
 
+    lake_mod_name: Optional[str] = None
     try:
         rel_to_root = resolved_proof.relative_to(resolved_root)
-        in_workspace = True
+        lake_mod_name = _resolve_lake_module_name(rel_to_root)
     except ValueError:
-        rel_to_root = None
-        in_workspace = False
+        lake_mod_name = None
 
     try:
-        if in_workspace and rel_to_root is not None:
-            mod_name = ".".join(rel_to_root.with_suffix("").parts)
+        if lake_mod_name is not None:
+            mod_name = lake_mod_name
             build_proc = subprocess.run(
-                [str(lake_bin), "--dir", str(resolved_root), "build", "Zensin.AxiomAudit", mod_name],
+                [str(lake_bin), "--dir", str(resolved_root), "build", "+Zensin.AxiomAudit", f"+{mod_name}"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -368,10 +577,10 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
             ws_imports = [
                 imp
                 for imp in imports
-                if (resolved_root / Path(*imp.split(".")).with_suffix(".lean")).is_file()
+                if _is_workspace_import_resolvable(imp, resolved_root)
             ]
-            targets_to_build = ["Zensin.AxiomAudit"] + [
-                imp for imp in ws_imports if imp != "Zensin.AxiomAudit"
+            targets_to_build = ["+Zensin.AxiomAudit"] + [
+                f"+{imp}" for imp in ws_imports if imp != "Zensin.AxiomAudit"
             ]
             b_proc = subprocess.run(
                 [str(lake_bin), "--dir", str(resolved_root), "build", *targets_to_build],
