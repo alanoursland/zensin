@@ -1,0 +1,106 @@
+"""Tests for property fuzzing counterexamples, exhaustive 256-bit hardware SEU
+fault-injection coverage, Audit Surface spec-gaming detection, and Lean proof gates.
+"""
+
+from pathlib import Path
+import tempfile
+import unittest
+from zsc.audit import generate_audit_report
+from zsc.cli import main as cli_main
+from zsc.fuzzer import fuzz_program, run_single_bit_fault_campaign
+from zsc.parser import parse
+from zsc.sema import analyze
+
+
+EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
+LEAN_GEN_DIR = Path(__file__).resolve().parent.parent / "lean" / "Zensin" / "Generated"
+
+
+class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
+    def test_fuzzer_catches_64bit_wraparound_cve_and_passes_fix(self) -> None:
+        src = (EXAMPLES_DIR / "cve_wraparound_demo.zs").read_text(encoding="utf-8")
+        checked = analyze(parse(src))
+        reports = {r.fn_name: r for r in fuzz_program(checked, trials_per_fn=600)}
+
+        self.assertEqual(len(reports["check_slice_buggy"].counterexamples), 1)
+        cx = reports["check_slice_buggy"].counterexamples[0]
+        self.assertEqual(cx.failure_kind, "MUST_OR_POSTCOND")
+
+        self.assertEqual(len(reports["check_slice_safe"].counterexamples), 0)
+        self.assertEqual(reports["check_slice_safe"].valid_inputs_tested, 600)
+
+    def test_exhaustive_256_bit_single_event_upset_fault_detection(self) -> None:
+        """Flips every single bit (4 words x 64 bits = 256 bits) of an active capability
+        in `cap_table` and verifies 100% deterministic corruption detection (`0xDEAD`)
+        with zero silent privilege escalations.
+        """
+        src = (EXAMPLES_DIR / "capability_vault.zs").read_text(encoding="utf-8")
+        checked = analyze(parse(src))
+
+        rep = run_single_bit_fault_campaign(
+            checked=checked,
+            mem_name="cap_table",
+            setup_fn_name="mint_root_cap",
+            setup_args=(0, 0x8000_0000, 0x10_000, 3),  # R|W capability at slot 0 (words 0..3)
+            check_fn_name="check_cap_access",
+            check_args=(0, 0x8000_1000, 0x1000, 1),     # Valid read check -> STATUS_OK (1) when clean
+            expected_clean_result=1,
+            error_sentinel=0xDEAD,
+            word_Indices=(0, 1, 2, 3),
+        )
+        self.assertEqual(rep.total_faults_injected, 256)
+        self.assertEqual(rep.detected_cleanly, 256)
+        self.assertEqual(rep.silent_corruption_escapes, 0)
+        self.assertEqual(rep.caught_by_must_or_trap, 0)
+
+    def test_audit_surface_catches_ai_specification_gaming(self) -> None:
+        gamed_src = """
+        // Lazy AI weakened predicate to always return true!
+        pred FakeAligned(addr: u64) {
+            true
+        }
+
+        // Lazy AI snuck contradictory precondition `x < 5 && x > 10` so proof holds vacuously!
+        fn sneaky_fn(x: u64) -> (r: FakeAligned)
+        where (x < 5, x > 10) {
+            return x + 3
+        }
+        """
+        checked = analyze(parse(gamed_src))
+        rep = generate_audit_report(checked, "gamed.zs")
+        joined = "\n".join(rep.warnings)
+        self.assertIn("SPEC-GAMING WARNING: pred 'FakeAligned'", joined)
+        self.assertIn("VACUITY SUSPECT: fn 'sneaky_fn'", joined)
+
+    def test_lean_proof_gate_blocks_sorry_and_unlocks_when_clean(self) -> None:
+        zs_path = EXAMPLES_DIR / "page_align.zs"
+        clean_proofs = LEAN_GEN_DIR / "PageAlignProofs.lean"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            out_c = tmp / "page_align.c"
+
+            # 1. Without `--proofs`, C compilation gate refuses to emit C (exit code 2)
+            rc_locked = cli_main(["emit-c", str(zs_path), "-o", str(out_c)])
+            self.assertEqual(rc_locked, 2)
+            self.assertFalse(out_c.exists())
+
+            # 2. With a tampered proof file containing `sorry`, C compilation gate still refuses!
+            bad_proofs = tmp / "TamperedProofs.lean"
+            bad_text = clean_proofs.read_text(encoding="utf-8").replace(
+                "first | bv_decide | simp_all", "sorry", 1
+            )
+            bad_proofs.write_text(bad_text, encoding="utf-8")
+            rc_sorry = cli_main(["emit-c", str(zs_path), "--proofs", str(bad_proofs), "-o", str(out_c)])
+            self.assertEqual(rc_sorry, 2)
+            self.assertFalse(out_c.exists())
+
+            # 3. With clean companion `PageAlignProofs.lean`, C compilation gate unlocks!
+            rc_ok = cli_main(["emit-c", str(zs_path), "--proofs", str(clean_proofs), "-o", str(out_c)])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(out_c.exists())
+            self.assertIn("uint64_t align_up_4k", out_c.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

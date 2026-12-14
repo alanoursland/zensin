@@ -108,3 +108,8 @@ Suppose `p: Cap#` (hash of a tuple) and `n: Node` where `Node = (val: u64, next:
 
 ### Problem E: Minor Lexical Neighbor With `#[ ... ]` Attributes
 - If `#` is prefix "hash-of", `#[1, 2, 3]` looks like taking the hash of an array literal—meaning if compiler attributes/directives are added later, they may want a non-colliding delimiter instead of `#[align(4096)]` (unless array literals can never follow `#`).
+
+### Problem F: Indirect Call Precedence With Prefix `@` (`@f(x)` vs. `(@f)(x)`)
+- Discovered while implementing the zero-symbol-table `Zs-0` parser: looking purely at `@f(x)` without a symbol table, neither a human nor a parser can tell whether `f` is a function returning a reference (`@(f(x))`) or a variable holding a function reference (`(@f)(x)`).
+- In `Zs-0`, postfix `(...)` binds tighter than prefix `@`, so indirect calls are written explicitly as `(@handler)(a, b)` (with a tailored compiler diagnostic if someone writes `@handler(a, b)` on a `Fn#` variable).
+- Notably, **postfix `@`** (`handler@(a, b)` vs. `get_ptr(a, b)@`) resolves this in 1 token with zero parentheses—an additional datapoint when revisiting prefix `@p` vs. postfix `p@`.

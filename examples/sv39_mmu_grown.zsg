@@ -1,0 +1,61 @@
+// RISC-V Sv39 Address-Space (`satp` CSR + PTE Bitfields + ASID Process Table)
+// Written in `.zsg` using Guy Steele / IDL-capture `bitfield` and `table` declarations,
+// which expand via `py -m zsc grow` into 100% pure, readable, verified `Zs-0`!
+
+const SV39_MODE_VAL: u64 = 8
+
+pred PageAligned4K(pa: u64) {
+    (pa != 0) && ((pa & 0xFFF) == 0) && ((pa >> 56) == 0)
+}
+
+// RISC-V 64-bit `satp` CSR layout:
+//   [0..44)  PPN  (44-bit root page-table physical page number)
+//   [44..60) ASID (16-bit address-space identifier)
+//   [60..64) MODE (4-bit translation mode: 8 = Sv39)
+bitfield SatpCsr {
+    ppn:  0..44
+    asid: 44..60
+    mode: 60..64
+}
+
+// RISC-V Sv39 Leaf Page-Table Entry layout:
+bitfield Sv39Leaf {
+    valid:    0..1
+    read:     1..2
+    write:    2..3
+    exec:     3..4
+    user:     4..5
+    global:   5..6
+    accessed: 6..7
+    dirty:    7..8
+    ppn:      10..54
+}
+
+// 16-entry Hardware ASID Address-Space Table (grows to `mem AsidTable_mem[64]`)
+table AsidTable[16] {
+    active:      u64
+    root_pt_pa:  PageAligned4K
+    satp_cached: u64
+    tlb_flushes: u64
+}
+
+fn register_address_space(slot: AsidTable_Row, root_pa: PageAligned4K) -> (satp_val: u64) {
+    let root_ppn = root_pa >> 12
+    must(root_ppn: SatpCsr_ppn_Fits)
+    must(slot: SatpCsr_asid_Fits)
+
+    let satp0 = SatpCsr_set_ppn(0, root_ppn)
+    let satp1 = SatpCsr_set_asid(satp0, slot)
+    let satp_final = SatpCsr_set_mode(satp1, SV39_MODE_VAL)
+
+    AsidTable_set_active(slot, 1)
+    AsidTable_set_root_pt_pa(slot, root_pa)
+    AsidTable_set_satp_cached(slot, satp_final)
+    return satp_final
+}
+
+fn record_tlb_shootdown(slot: AsidTable_Row) -> (new_count: u64) {
+    let cnt_ptr: u64# = AsidTable_ref_tlb_flushes(slot)
+    @cnt_ptr = @cnt_ptr + 1
+    return @cnt_ptr
+}
