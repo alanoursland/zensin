@@ -1,5 +1,6 @@
 import * as cp from "child_process";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import {
@@ -33,7 +34,7 @@ class VerifiedCPreviewProvider implements vscode.TextDocumentContentProvider {
   }
 }
 
-function findPythonExecutable(): string {
+function findPythonExecutable(): string | undefined {
   const candidates = process.platform === "win32" ? ["py", "python", "python3"] : ["python3", "python"];
   for (const cmd of candidates) {
     try {
@@ -48,13 +49,27 @@ function findPythonExecutable(): string {
       // Try next candidate
     }
   }
-  return process.platform === "win32" ? "python" : "python3";
+  return undefined;
+}
+
+function hasLeanToolchain(): boolean {
+  const exe = process.platform === "win32" ? "lake.exe" : "lake";
+  const elanHome = process.env.ELAN_HOME || path.join(os.homedir(), ".elan");
+  if (fs.existsSync(path.join(elanHome, "bin", exe))) {
+    return true;
+  }
+  try {
+    const res = cp.spawnSync("lake", ["--version"], { timeout: 2500, windowsHide: true });
+    return res.status === 0;
+  } catch {
+    return false;
+  }
 }
 
 function resolveServerCommand(
   extensionPath: string,
   workspaceRoot: string | undefined
-): { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv } {
+): { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; pythonMissing: boolean } {
   const cfg = vscode.workspace.getConfiguration("zensin");
   const custom = cfg.get<string[]>("server.command", []);
 
@@ -75,16 +90,49 @@ function resolveServerCommand(
   };
 
   if (custom.length > 0) {
-    return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot, env };
+    return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot, env, pythonMissing: false };
   }
   const pyCmd = findPythonExecutable();
-  return { command: pyCmd, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot, env };
+  if (!pyCmd) {
+    const fallback = process.platform === "win32" ? "python" : "python3";
+    return { command: fallback, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot, env, pythonMissing: true };
+  }
+  return { command: pyCmd, args: ["-m", "zsc", "lsp", "--stdio"], cwd: workspaceRoot, env, pythonMissing: false };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const srv = resolveServerCommand(context.extensionPath, wsFolder);
   const cfg = vscode.workspace.getConfiguration("zensin");
+
+  if (srv.pythonMissing) {
+    const pick = await vscode.window.showErrorMessage(
+      "Zensin Language Server requires Python 3.9+ on PATH (syntax highlighting remains active).",
+      "Install Python 3"
+    );
+    if (pick === "Install Python 3") {
+      await vscode.env.openExternal(vscode.Uri.parse("https://www.python.org/downloads/"));
+    }
+    return;
+  }
+
+  if (cfg.get<string>("verifyOnSave", "lean-kernel") === "lean-kernel" && !hasLeanToolchain()) {
+    void vscode.window
+      .showInformationMessage(
+        "Zensin: Lean 4 toolchain (elan / lake) not found yet. Fast diagnostics & hovers are active; install Lean 4 to unlock kernel proof verification.",
+        "Open Lean 4 Setup Guide"
+      )
+      .then(async (choice) => {
+        if (choice === "Open Lean 4 Setup Guide") {
+          const cmds = await vscode.commands.getCommands(true);
+          if (cmds.includes("lean4.doc.showSetupGuide")) {
+            await vscode.commands.executeCommand("lean4.doc.showSetupGuide");
+          } else {
+            await vscode.env.openExternal(vscode.Uri.parse("https://lean-lang.org/install/"));
+          }
+        }
+      });
+  }
 
   const serverOptions: ServerOptions = {
     command: srv.command,

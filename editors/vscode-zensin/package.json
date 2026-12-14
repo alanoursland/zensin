@@ -22,6 +22,9 @@
     "Linters",
     "Formatters"
   ],
+  "extensionDependencies": [
+    "leanprover.lean4"
+  ],
   "activationEvents": [
     "onLanguage:zensin",
     "onLanguage:zensin-grow",
