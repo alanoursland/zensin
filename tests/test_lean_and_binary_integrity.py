@@ -45,6 +45,7 @@ GENERATED_MAPPING = (
     ("riscv_trap_kernel.zs", "RiscvTrapKernel"),
     ("secded_ecc.zs", "SecdedEcc"),
     ("cfi_glitch_guard.zs", "CfiGlitchGuard"),
+    ("../editors/vscode-zensin/lsp_tokens.zs", "LspTokens"),
 )
 
 LEAN_BUILTINS = {

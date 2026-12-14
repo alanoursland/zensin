@@ -1,0 +1,253 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zensin",
+  "scopeName": "source.zensin",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#contract-keywords"
+    },
+    {
+      "include": "#external-boundaries"
+    },
+    {
+      "include": "#control-keywords"
+    },
+    {
+      "include": "#literals"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#reference-sigils"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#function-calls"
+    },
+    {
+      "include": "#constants-and-identifiers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.zensin",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.zensin",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            {
+              "include": "#comments"
+            }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(ext)\\s+(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.external.zensin"
+            },
+            "2": {
+              "name": "keyword.declaration.function.zensin"
+            },
+            "3": {
+              "name": "entity.name.function.external.zensin"
+            }
+          }
+        },
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.function.zensin"
+            },
+            "2": {
+              "name": "entity.name.function.zensin"
+            }
+          }
+        },
+        {
+          "match": "\\b(pred)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.control.contract.zensin"
+            },
+            "2": {
+              "name": "entity.name.type.predicate.zensin"
+            }
+          }
+        },
+        {
+          "match": "\\b(mem)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.external.zensin"
+            },
+            "2": {
+              "name": "variable.other.global.memory.zensin"
+            }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.const.zensin"
+            },
+            "2": {
+              "name": "variable.other.constant.zensin"
+            }
+          }
+        },
+        {
+          "match": "\\b(bitfield|table)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.grow.zensin"
+            },
+            "2": {
+              "name": "entity.name.type.grow.zensin"
+            }
+          }
+        }
+      ]
+    },
+    "contract-keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.contract.zensin",
+          "match": "\\b(must|where|invariant|pred)\\b"
+        }
+      ]
+    },
+    "external-boundaries": {
+      "patterns": [
+        {
+          "name": "storage.modifier.external.zensin",
+          "match": "\\b(ext|mem)\\b"
+        }
+      ]
+    },
+    "control-keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.zensin",
+          "match": "\\b(if|else|while|return)\\b"
+        },
+        {
+          "name": "keyword.declaration.zensin",
+          "match": "\\b(fn|let|const|bitfield|table)\\b"
+        }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.zensin",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.numeric.hex.zensin",
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.zensin",
+          "match": "\\b0[bB][01][01_]*\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.zensin",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.zensin",
+          "match": "\\b(u64|bool|Word|Type)\\b"
+        },
+        {
+          "name": "entity.name.type.predicate.zensin",
+          "match": "\\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "reference-sigils": {
+      "patterns": [
+        {
+          "name": "keyword.operator.reference.zensin",
+          "match": "(#|@)"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.zensin",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.comparison.zensin",
+          "match": "(==|!=|<=|>=|<|>)"
+        },
+        {
+          "name": "keyword.operator.logical.zensin",
+          "match": "(&&|\\|\\||!)"
+        },
+        {
+          "name": "keyword.operator.bitwise.zensin",
+          "match": "(<<|>>|&|\\||\\^|~)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.zensin",
+          "match": "(\\+|-|\\*|/|%)"
+        },
+        {
+          "name": "keyword.operator.assignment.zensin",
+          "match": "="
+        }
+      ]
+    },
+    "function-calls": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "entity.name.function.call.zensin"
+            }
+          }
+        }
+      ]
+    },
+    "constants-and-identifiers": {
+      "patterns": [
+        {
+          "name": "variable.other.constant.zensin",
+          "match": "\\b[A-Z][A-Z0-9_]*\\b"
+        },
+        {
+          "name": "variable.other.zensin",
+          "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}

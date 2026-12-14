@@ -1,0 +1,211 @@
+{
+  "name": "vscode-zensin",
+  "displayName": "Zensin Proving Compiler & Language Support",
+  "description": "Two-speed proving IDE support for Zensin (.zs / .zsg): authority-aware highlighting, sub-30ms diagnostics & obligation hovers, Alt+P Lean 4 proof jumping, real Lean 4 kernel CodeLens gate, and Audit Surface TreeView.",
+  "version": "0.1.0",
+  "publisher": "zensin",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:zensin",
+    "onLanguage:zensin-grow",
+    "onView:zensinAuditSurface",
+    "onCommand:zensin.switchSourceProof"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "zensin",
+        "aliases": [
+          "Zensin",
+          "zensin",
+          "zs"
+        ],
+        "extensions": [
+          ".zs"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "zensin-grow",
+        "aliases": [
+          "Zensin Grow",
+          "zsg"
+        ],
+        "extensions": [
+          ".zsg"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zensin",
+        "scopeName": "source.zensin",
+        "path": "./syntaxes/zensin.tmLanguage.json"
+      },
+      {
+        "language": "zensin-grow",
+        "scopeName": "source.zensin",
+        "path": "./syntaxes/zensin.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "zensin",
+        "path": "./snippets/zensin.code-snippets"
+      },
+      {
+        "language": "zensin-grow",
+        "path": "./snippets/zensin.code-snippets"
+      }
+    ],
+    "semanticTokenModifiers": [
+      {
+        "id": "referenceSigil",
+        "description": "Zensin # (hash/address) and @ (at/dereference) indirection sigils"
+      },
+      {
+        "id": "contractGate",
+        "description": "Compile-time proof & specification gates (must, where, invariant, pred)"
+      },
+      {
+        "id": "externalBoundary",
+        "description": "Hardware CSR/MMIO and global memory trust boundaries (ext, mem)"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "zensin",
+        "scopes": {
+          "macro.contractGate": [
+            "keyword.control.contract.zensin"
+          ],
+          "modifier.externalBoundary": [
+            "storage.modifier.external.zensin"
+          ],
+          "operator.referenceSigil": [
+            "keyword.operator.reference.zensin"
+          ]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "zensin.switchSourceProof",
+        "title": "Zensin: Switch Between .zs Source and Companion Proofs.lean",
+        "category": "Zensin"
+      },
+      {
+        "command": "zensin.syncProofStubs",
+        "title": "Zensin: Sync Companion Lean Spec & Proof Stubs",
+        "category": "Zensin"
+      },
+      {
+        "command": "zensin.previewVerifiedC",
+        "title": "Zensin: Preview Verified Freestanding C11",
+        "category": "Zensin"
+      },
+      {
+        "command": "zensin.refreshAuditSurface",
+        "title": "Zensin: Refresh Audit Surface",
+        "category": "Zensin",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "zensin.jumpToLocation",
+        "title": "Zensin: Jump to Location"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "zensin.switchSourceProof",
+        "key": "alt+p",
+        "mac": "alt+p",
+        "when": "editorLangId == zensin || (editorTextFocus && resourceFilename =~ /Proofs\\.lean$/)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "zensin-sidebar",
+          "title": "Zensin Audit",
+          "icon": "$(shield)"
+        }
+      ]
+    },
+    "views": {
+      "zensin-sidebar": [
+        {
+          "id": "zensinAuditSurface",
+          "name": "Zensin Audit Surface"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "zensin.refreshAuditSurface",
+          "when": "view == zensinAuditSurface",
+          "group": "navigation"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "zensin.previewVerifiedC",
+          "when": "editorLangId == zensin",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Zensin",
+      "properties": {
+        "zensin.server.command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Command array to start the Zensin stdio LSP server. Empty auto-selects `py -m zsc lsp --stdio` / `python3 -m zsc lsp --stdio` (swappable to `[\"lake\", \"exe\", \"zsc-lsp\", \"--stdio\"]`)."
+        },
+        "zensin.lean.workspacePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the Lean 4 workspace containing `lakefile.lean` (auto-detected upward from workspace root when empty)."
+        },
+        "zensin.verifyOnSave": {
+          "type": "string",
+          "enum": [
+            "off",
+            "fast-falsify",
+            "lean-kernel"
+          ],
+          "default": "lean-kernel",
+          "description": "Verification depth on save: `fast-falsify` runs sub-50ms counterexample falsification only; `lean-kernel` additionally runs `lake build` + `Zensin.AxiomAudit` LRAT verification when companion `*Proofs.lean` exists."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

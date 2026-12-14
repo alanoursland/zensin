@@ -40,6 +40,11 @@ target/
 *.pdb
 *.dSYM/
 
+# Node.js / VS Code extension build & package outputs
+node_modules/
+editors/vscode-zensin/out/
+*.vsix
+
 # Editor / OS temporary files
 .DS_Store
 Thumbs.db

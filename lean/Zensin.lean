@@ -24,6 +24,8 @@ import Zensin.Generated.SecdedEcc
 import Zensin.Generated.SecdedEccProofs
 import Zensin.Generated.CfiGlitchGuard
 import Zensin.Generated.CfiGlitchGuardProofs
+import Zensin.Generated.LspTokens
+import Zensin.Generated.LspTokensProofs
 import Zensin.FaultResilience
 import Zensin.SecdedTheorems
 import Zensin.CfiGlitchTheorems

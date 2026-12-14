@@ -1691,3 +1691,119 @@ def emit_lean_proof_template(
     checked: CheckedProgram, module_name: str = "ZsModule", import_prefix: str = ""
 ) -> str:
     return LeanEmitter(checked, module_name, import_prefix).emit_proof_template()
+
+
+def sync_lean_proof_file(
+    checked: CheckedProgram,
+    existing_proof_text: Optional[str],
+    module_name: str = "ZsModule",
+    import_prefix: str = "",
+) -> Tuple[str, List[str], List[str]]:
+    """Non-destructively synchronizes `<Module>Proofs.lean` with `checked`:
+    - Preserves all custom user tactic bodies, helper lemmas, imports, and macros.
+    - Updates `/-- Discharges [...] (line:col): ... -/` doc comments on surviving obligations.
+    - Prunes auto-generated `<fn>_ob_<k>_proof` theorems whose obligation no longer exists.
+    - Appends `zs_discharge` stubs ONLY for newly added obligations and rebuilds `verified_module`.
+    Returns `(synced_text, added_obligation_ids, pruned_obligation_ids)`.
+    """
+    import re
+
+    all_obs: List[ProofObligation] = [
+        ob for c in checked.fn_contracts.values() for ob in c.obligations
+    ]
+    if not existing_proof_text or not existing_proof_text.strip():
+        return (
+            emit_lean_proof_template(checked, module_name, import_prefix),
+            [ob.id for ob in all_obs],
+            [],
+        )
+
+    wanted_by_id: Dict[str, ProofObligation] = {ob.id: ob for ob in all_obs}
+
+    # Locate `theorem verified_module` ... `end <Module>Proofs`
+    vm_match = re.search(
+        r"(?m)^(?:/--[^\n]*-/\s*\n)?\s*(?:theorem|def)\s+verified_module\b",
+        existing_proof_text,
+    )
+    if vm_match is None:
+        # Fallback: append before `end <Module>Proofs`
+        end_match = re.search(
+            rf"(?m)^\s*end\s+{re.escape(module_name)}Proofs\b",
+            existing_proof_text,
+        )
+        prefix_body = (
+            existing_proof_text[: end_match.start()]
+            if end_match is not None
+            else existing_proof_text
+        )
+    else:
+        prefix_body = existing_proof_text[: vm_match.start()]
+
+    # Parse `prefix_body` for existing `<ob_id>_proof` blocks while keeping everything else intact
+    ob_decl_re = re.compile(
+        r"(?m)^(?P<doc>/--\s*Discharges\s*\[[^\n]*?-/\s*\n)?(?P<head>\s*(?:theorem|lemma|def)\s+(?P<ob_id>[A-Za-z0-9_]+_ob_\d+)_proof\s*:\s*[A-Za-z0-9_]+_Prop\s*:=)"
+    )
+    matches = list(ob_decl_re.finditer(prefix_body))
+
+    seen_ids: Set[str] = set()
+    pruned_ids: List[str] = []
+    rebuilt_chunks: List[str] = []
+    cursor = 0
+
+    for idx, m in enumerate(matches):
+        # Preserve any arbitrary user text/lemmas between cursor and this obligation theorem
+        if m.start() > cursor:
+            rebuilt_chunks.append(prefix_body[cursor : m.start()])
+
+        # Determine where this obligation theorem block ends: at the start of the next
+        # top-level declaration (`theorem`, `lemma`, `private`, `def`, `macro`, `/--`) or end of `prefix_body`
+        search_from = m.end()
+        next_top = re.search(
+            r"(?m)^(?:/--|\s*(?:private\s+)?(?:theorem|lemma|def|abbrev|macro|elab|section|end)\b)",
+            prefix_body[search_from:],
+        )
+        block_end = (search_from + next_top.start()) if next_top is not None else len(prefix_body)
+        ob_id = m.group("ob_id")
+
+        if ob_id in wanted_by_id:
+            seen_ids.add(ob_id)
+            ob = wanted_by_id[ob_id]
+            fresh_doc = f"/-- Discharges [{ob.kind}] ({ob.span}): {ob.description} -/\n"
+            proof_tail = prefix_body[m.start("head") : block_end]
+            rebuilt_chunks.append(fresh_doc + proof_tail)
+        else:
+            pruned_ids.append(ob_id)
+
+        cursor = block_end
+
+    if cursor < len(prefix_body):
+        rebuilt_chunks.append(prefix_body[cursor:])
+
+    base_prefix = "".join(rebuilt_chunks).rstrip() + "\n\n"
+
+    added_ids: List[str] = []
+    new_stubs: List[str] = []
+    for ob in all_obs:
+        if ob.id not in seen_ids:
+            added_ids.append(ob.id)
+            new_stubs.extend(
+                [
+                    f"/-- Discharges [{ob.kind}] ({ob.span}): {ob.description} -/",
+                    f"theorem {ob.id}_proof : {ob.id}_Prop := by",
+                    "  zs_discharge",
+                    "",
+                ]
+            )
+
+    vm_lines: List[str] = [f"theorem verified_module : {module_name}.ProofSuite where"]
+    if not all_obs:
+        vm_lines.append("  trivial_gate := True.intro")
+    else:
+        for ob in all_obs:
+            vm_lines.append(f"  {ob.id}_holds := {ob.id}_proof")
+    vm_lines.append("")
+    vm_lines.append(f"end {module_name}Proofs")
+
+    stubs_s = ("\n".join(new_stubs) + "\n") if new_stubs else ""
+    synced = base_prefix + stubs_s + "\n".join(vm_lines) + "\n"
+    return synced, added_ids, pruned_ids

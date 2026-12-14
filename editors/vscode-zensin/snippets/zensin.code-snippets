@@ -1,0 +1,55 @@
+{
+  "Zensin Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:arg}: ${3:u64}) -> (${4:res}: ${5:u64}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "Zensin function declaration"
+  },
+  "Zensin Function with Contract": {
+    "prefix": "fnw",
+    "body": [
+      "fn ${1:name}(${2:arg}: ${3:u64}) -> (${4:res}: ${5:u64})",
+      "where (",
+      "    ${6:arg > 0}",
+      ") {",
+      "    $0",
+      "}"
+    ],
+    "description": "Zensin function declaration with `where (...)` precondition/postcondition clauses"
+  },
+  "Zensin Predicate": {
+    "prefix": "pred",
+    "body": [
+      "pred ${1:ValidValue}(${2:x}: ${3:u64}) {",
+      "    ${0:x != 0}",
+      "}"
+    ],
+    "description": "First-class Zensin boolean refinement predicate"
+  },
+  "Zensin Global Memory Array": {
+    "prefix": "mem",
+    "body": [
+      "mem ${1:region_name}[${2:64}]"
+    ],
+    "description": "Contiguous fixed-capacity 64-bit word array"
+  },
+  "Zensin External Hardware Hook": {
+    "prefix": "ext",
+    "body": [
+      "ext fn ${1:hw_hook}(${2:arg}: ${3:u64}) -> (${4:val}: ${5:u64})"
+    ],
+    "description": "Audited external CSR / MMIO / assembly trust boundary declaration"
+  },
+  "Zensin While Loop with Invariant": {
+    "prefix": "whilei",
+    "body": [
+      "while ${1:i < limit} invariant (${2:i <= limit}) {",
+      "    $0",
+      "}"
+    ],
+    "description": "While loop with machine-checked inductive invariant"
+  }
+}

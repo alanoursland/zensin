@@ -8,7 +8,7 @@ import sys
 from typing import List, Optional
 from .audit import generate_audit_report
 from .codegen_c import emit_c
-from .codegen_lean import emit_lean_proof_template, emit_lean_spec
+from .codegen_lean import emit_lean_proof_template, emit_lean_spec, sync_lean_proof_file
 from .codegen_py import emit_python
 from .codegen_rust import emit_rust
 from .fuzzer import fuzz_program
@@ -82,8 +82,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_lean.add_argument("--import-prefix", type=str, default="", help="Module prefix for import in Proofs.lean (e.g. 'Zensin.Generated.')")
     p_lean.add_argument("--init-proofs", action="store_true", help="Also write <Module>Proofs.lean template if missing")
     p_lean.add_argument("--overwrite-proofs", action="store_true", help="Overwrite <Module>Proofs.lean template")
+    p_lean.add_argument("--sync-proofs", action="store_true", help="Non-destructively sync <Module>Proofs.lean stubs while preserving custom proofs")
+
+    p_lsp = sub.add_parser("lsp", help="Start the Zensin JSON-RPC 2.0 Language Server over stdio")
+    p_lsp.add_argument("--stdio", action="store_true", help="Communicate via Content-Length framed stdin/stdout (default)")
 
     args = ap.parse_args(argv)
+
+    if args.cmd == "lsp":
+        from .lsp import run_stdio_server
+
+        return run_stdio_server()
 
     try:
         src_text = args.source.read_text(encoding="utf-8")
@@ -208,7 +217,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 spec_path = args.out_dir / f"{mod_name}.lean"
                 spec_path.write_text(spec_code, encoding="utf-8")
                 print(f"Wrote {spec_path}")
-                if args.init_proofs or args.overwrite_proofs:
+                if args.sync_proofs:
+                    proof_path = args.out_dir / f"{mod_name}Proofs.lean"
+                    existing_txt = (
+                        proof_path.read_text(encoding="utf-8") if proof_path.exists() else None
+                    )
+                    synced_txt, added_ids, pruned_ids = sync_lean_proof_file(
+                        checked, existing_txt, mod_name, args.import_prefix
+                    )
+                    proof_path.write_text(synced_txt, encoding="utf-8")
+                    print(
+                        f"Synced {proof_path} (+{len(added_ids)} new, -{len(pruned_ids)} obsolete)"
+                    )
+                elif args.init_proofs or args.overwrite_proofs:
                     proof_path = args.out_dir / f"{mod_name}Proofs.lean"
                     if args.overwrite_proofs or not proof_path.exists():
                         proof_path.write_text(

@@ -1,0 +1,1374 @@
+"""Dependency-Free JSON-RPC 2.0 `stdio` Language Server for Zensin (`py -m zsc lsp --stdio`).
+
+Implements the Two-Speed Proving Loop architecture (`notes/vscode-extension-plan.md`):
+- Speed 1 (<30 ms): Lex/LL(1)/sema diagnostics, obligation-aware Markdown hovers,
+  goto-definition, find-references, structured outline, canonical formatting (`printer.py`),
+  and LSP 3.17 semantic tokens powered directly by the Lean-4-verified `lsp_tokens.zs` engine.
+- Speed 2 (On Save / Background): Sub-50ms counterexample falsification pre-check followed by
+  the authoritative Lean 4 kernel gate (`audit_lean_proof_file` -> live spec freshness +
+  `lake build` + `Zensin.AxiomAudit` semantic LRAT verification), CodeLens status, Quick-Fix
+  non-destructive `--sync-proofs`, bidirectional `Alt+P` `.zs` <-> `*Proofs.lean` jumping,
+  `zensin-c://` virtual C11 preview, and structured `zensin/auditSurface` TreeView data.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
+
+from .ast_nodes import (
+    AssignStmt,
+    ConstDecl,
+    ExtFnDecl,
+    FnDecl,
+    IfStmt,
+    LetStmt,
+    MemDecl,
+    PredDecl,
+    Program,
+    Span,
+    Stmt,
+    WhileStmt,
+)
+from .audit import AuditReport, LeanProofAudit, audit_lean_proof_file, generate_audit_report
+from .codegen_c import emit_c
+from .codegen_lean import emit_lean_spec, sync_lean_proof_file
+from .codegen_py import load_python_module
+from .grow import GrowError, grow_source
+from .lexer import LexError, Token, tokenize
+from .parser import ParseError, parse
+from .printer import format_expr, format_param, format_type, print_program
+from .sema import CheckedProgram, FnContract, ProofObligation, SemanticError, analyze
+from .verify_lite import VerifyLiteSummary, verify_lite
+
+
+ROOT_DIR: Path = Path(__file__).resolve().parent.parent
+LSP_TOKENS_ZS_PATH: Path = ROOT_DIR / "editors" / "vscode-zensin" / "lsp_tokens.zs"
+
+# Must match `ST_*` and `MOD_*` constants in `editors/vscode-zensin/lsp_tokens.zs` 1-to-1!
+SEMANTIC_TOKEN_TYPES: List[str] = [
+    "keyword",   # 0: ST_KEYWORD
+    "macro",     # 1: ST_MACRO (must, where, invariant, pred)
+    "modifier",  # 2: ST_MODIFIER (ext, mem)
+    "type",      # 3: ST_TYPE (u64, bool, UpperCamel predicates)
+    "function",  # 4: ST_FUNCTION
+    "variable",  # 5: ST_VARIABLE
+    "number",    # 6: ST_NUMBER
+    "operator",  # 7: ST_OPERATOR (#, @, ->, ==, ...)
+    "comment",   # 8: ST_COMMENT
+]
+
+SEMANTIC_TOKEN_MODIFIERS: List[str] = [
+    "declaration",       # bit 0 (1): MOD_DECLARATION
+    "readonly",          # bit 1 (2): MOD_READONLY
+    "referenceSigil",    # bit 2 (4): MOD_REFERENCE_SIGIL (# and @)
+    "contractGate",      # bit 3 (8): MOD_CONTRACT_GATE (must, where, invariant, pred)
+    "externalBoundary",  # bit 4 (16): MOD_EXT_BOUNDARY (ext, mem)
+]
+
+
+def uri_to_path(uri: str) -> Optional[Path]:
+    if not uri.startswith("file://"):
+        return None
+    parsed = urlparse(uri)
+    raw_path = unquote(parsed.path)
+    # Windows `file:///e:/Projects/...` or `file:///E:/Projects/...`
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", raw_path):
+        raw_path = raw_path[1:]
+    return Path(raw_path)
+
+
+def path_to_uri(path: Path) -> str:
+    resolved = path.resolve().as_posix()
+    if not resolved.startswith("/"):
+        resolved = "/" + resolved
+    return f"file://{resolved}"
+
+
+def _to_lean_module_name(stem: str) -> str:
+    parts = re.split(r"[^a-zA-Z0-9]+", stem)
+    camel = "".join(p[:1].upper() + p[1:] for p in parts if p)
+    if not camel or camel[0].isdigit():
+        camel = "Zs" + camel
+    return camel
+
+
+def _camel_to_snake(name: str) -> str:
+    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+
+
+class VerifiedZensinSemanticTokenizer:
+    """Wraps the Lean-4-verified `editors/vscode-zensin/lsp_tokens.zs` module."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._mod: Optional[Any] = None
+
+    def _ensure_loaded(self) -> Any:
+        if self._mod is None:
+            src = LSP_TOKENS_ZS_PATH.read_text(encoding="utf-8")
+            checked = analyze(parse(src))
+            self._mod = load_python_module(checked, "zs_verified_lsp_tokens")
+        return self._mod
+
+    def tokenize_delta(self, text: str, checked: Optional[CheckedProgram] = None) -> List[int]:
+        raw_bytes = text.encode("utf-8", errors="replace")
+        with self._lock:
+            mod = self._ensure_loaded()
+            cap = int(mod.LSP_SRC_CAP)
+            n = min(len(raw_bytes), cap)
+            mod.reset_all_mem()
+            src_arr = mod.lsp_src
+            for idx in range(n):
+                src_arr[idx] = raw_bytes[idx]
+            data_words = int(mod.scan_semantic_tokens(n))
+            data = [int(mod.lsp_data[k]) for k in range(data_words)]
+
+        # Optional semantic overlay from `CheckedProgram`: highlight `ext fn` call sites
+        # and global `mem` array usages with `MOD_EXT_BOUNDARY` (16).
+        if checked is not None and data:
+            ext_names = {c.name for c in checked.fn_contracts.values() if c.is_ext}
+            mem_names = set(checked.mems.keys())
+            if ext_names or mem_names:
+                lines = text.splitlines()
+                cur_line = 0
+                cur_col = 0
+                for off in range(0, len(data), 5):
+                    d_line, d_col, length, _ttype, tmods = data[off : off + 5]
+                    if d_line > 0:
+                        cur_line += d_line
+                        cur_col = d_col
+                    else:
+                        cur_col += d_col
+                    if 0 <= cur_line < len(lines):
+                        ident = lines[cur_line][cur_col : cur_col + length]
+                        if ident in ext_names or ident in mem_names:
+                            data[off + 4] = tmods | 16
+        return data
+
+
+@dataclass
+class DocumentState:
+    uri: str
+    text: str
+    version: int = 0
+    tokens: List[Token] = field(default_factory=list)
+    program: Optional[Program] = None
+    checked: Optional[CheckedProgram] = None
+    syntax_diagnostics: List[Dict[str, Any]] = field(default_factory=list)
+    verification_diagnostics: List[Dict[str, Any]] = field(default_factory=list)
+    verify_lite_summary: Optional[VerifyLiteSummary] = None
+    lean_audit: Optional[LeanProofAudit] = None
+    audit_report: Optional[AuditReport] = None
+    verify_generation: int = 0
+
+
+class ZensinLanguageServer:
+    def __init__(
+        self,
+        send_notification: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        background_lean: bool = True,
+    ) -> None:
+        self._send_notification = send_notification or (lambda _m, _p: None)
+        self._background_lean = background_lean
+        self._docs: Dict[str, DocumentState] = {}
+        self._lock = threading.RLock()
+        self._tokenizer = VerifiedZensinSemanticTokenizer()
+        self.workspace_root: Path = ROOT_DIR
+        self.lean_workspace_override: str = ""
+        self.verify_on_save_mode: str = "lean-kernel"
+
+    # -----------------------------------------------------------------------
+    # JSON-RPC 2.0 Dispatch
+    # -----------------------------------------------------------------------
+
+    def handle_message(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            root_uri = params.get("rootUri")
+            if isinstance(root_uri, str):
+                p = uri_to_path(root_uri)
+                if p is not None and p.exists():
+                    self.workspace_root = p
+            init_opts = params.get("initializationOptions") or {}
+            if isinstance(init_opts.get("leanWorkspacePath"), str):
+                self.lean_workspace_override = init_opts["leanWorkspacePath"]
+            if isinstance(init_opts.get("verifyOnSave"), str):
+                self.verify_on_save_mode = init_opts["verifyOnSave"]
+            return self._ok(
+                msg_id,
+                {
+                    "capabilities": {
+                        "textDocumentSync": {
+                            "openClose": True,
+                            "change": 1,  # Full document sync (<30ms onsystems files)
+                            "save": {"includeText": True},
+                        },
+                        "hoverProvider": True,
+                        "definitionProvider": True,
+                        "referencesProvider": True,
+                        "documentSymbolProvider": True,
+                        "documentFormattingProvider": True,
+                        "codeLensProvider": {"resolveProvider": False},
+                        "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+                        "semanticTokensProvider": {
+                            "legend": {
+                                "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                                "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS,
+                            },
+                            "full": True,
+                        },
+                    },
+                    "serverInfo": {"name": "zsc-lsp", "version": "0.1.0"},
+                },
+            )
+
+        if method == "initialized":
+            return None
+
+        if method == "shutdown":
+            return self._ok(msg_id, None)
+
+        if method == "exit":
+            return None
+
+        if method == "workspace/didChangeConfiguration":
+            settings = (params.get("settings") or {}).get("zensin") or {}
+            if isinstance(settings.get("verifyOnSave"), str):
+                self.verify_on_save_mode = settings["verifyOnSave"]
+            if isinstance(settings.get("lean", {}).get("workspacePath"), str):
+                self.lean_workspace_override = settings["lean"]["workspacePath"]
+            return None
+
+        if method == "textDocument/didOpen":
+            td = params.get("textDocument") or {}
+            self._on_open_or_change(
+                uri=td.get("uri", ""),
+                text=td.get("text", ""),
+                version=int(td.get("version", 0)),
+                run_fast_falsify=True,
+            )
+            return None
+
+        if method == "textDocument/didChange":
+            td = params.get("textDocument") or {}
+            changes = params.get("contentChanges") or []
+            if changes:
+                self._on_open_or_change(
+                    uri=td.get("uri", ""),
+                    text=changes[-1].get("text", ""),
+                    version=int(td.get("version", 0)),
+                    run_fast_falsify=False,
+                )
+            return None
+
+        if method == "textDocument/didSave":
+            td = params.get("textDocument") or {}
+            uri = td.get("uri", "")
+            saved_text = params.get("text")
+            if isinstance(saved_text, str):
+                self._on_open_or_change(uri=uri, text=saved_text, version=0, run_fast_falsify=False)
+            self._on_save(uri)
+            return None
+
+        if method == "textDocument/didClose":
+            td = params.get("textDocument") or {}
+            uri = td.get("uri", "")
+            with self._lock:
+                self._docs.pop(uri, None)
+            self._send_notification("textDocument/publishDiagnostics", {"uri": uri, "diagnostics": []})
+            return None
+
+        try:
+            if method == "textDocument/hover":
+                return self._ok(msg_id, self._handle_hover(params))
+            if method == "textDocument/definition":
+                return self._ok(msg_id, self._handle_definition(params))
+            if method == "textDocument/references":
+                return self._ok(msg_id, self._handle_references(params))
+            if method == "textDocument/documentSymbol":
+                return self._ok(msg_id, self._handle_document_symbols(params))
+            if method == "textDocument/formatting":
+                return self._ok(msg_id, self._handle_formatting(params))
+            if method == "textDocument/semanticTokens/full":
+                return self._ok(msg_id, self._handle_semantic_tokens(params))
+            if method == "textDocument/codeLens":
+                return self._ok(msg_id, self._handle_codelens(params))
+            if method == "textDocument/codeAction":
+                return self._ok(msg_id, self._handle_code_action(params))
+
+            # Custom Zensin Proving-IDE Requests
+            if method == "zensin/switchSourceProof":
+                return self._ok(msg_id, self._handle_switch_source_proof(params))
+            if method == "zensin/syncProofStubs":
+                return self._ok(msg_id, self._handle_sync_proof_stubs(params))
+            if method == "zensin/previewVerifiedC":
+                return self._ok(msg_id, self._handle_preview_verified_c(params))
+            if method == "zensin/auditSurface":
+                return self._ok(msg_id, self._handle_audit_surface(params))
+            if method == "zensin/verifyNow":
+                return self._ok(msg_id, self._handle_verify_now(params))
+        except Exception as exc:
+            if msg_id is not None:
+                return self._err(msg_id, -32603, str(exc))
+            return None
+
+        if msg_id is not None:
+            return self._err(msg_id, -32601, f"Method not found: {method}")
+        return None
+
+    @staticmethod
+    def _ok(msg_id: Any, result: Any) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    @staticmethod
+    def _err(msg_id: Any, code: int, message: str) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+    # -----------------------------------------------------------------------
+    # Speed 1: Sub-30ms Analysis & Diagnostics
+    # -----------------------------------------------------------------------
+
+    def _get_or_load_doc(self, uri: str) -> Optional[DocumentState]:
+        with self._lock:
+            if uri in self._docs:
+                return self._docs[uri]
+        path = uri_to_path(uri)
+        if path is not None and path.is_file():
+            txt = path.read_text(encoding="utf-8")
+            self._on_open_or_change(uri, txt, version=0, run_fast_falsify=False)
+            with self._lock:
+                return self._docs.get(uri)
+        return None
+
+    def _on_open_or_change(
+        self, uri: str, text: str, version: int, run_fast_falsify: bool
+    ) -> None:
+        is_grow = uri.endswith(".zsg")
+        syntax_diags: List[Dict[str, Any]] = []
+        tokens: List[Token] = []
+        prog: Optional[Program] = None
+        checked: Optional[CheckedProgram] = None
+
+        try:
+            effective_src = grow_source(text) if is_grow else text
+            tokens = tokenize(effective_src)
+            prog = parse(effective_src)
+            checked = analyze(prog)
+        except (LexError, ParseError, SemanticError) as err:
+            sp: Span = getattr(err, "span", Span(1, 1))
+            syntax_diags.append(self._make_diag(text, sp, str(err), severity=1))
+        except GrowError as err:
+            syntax_diags.append(self._make_diag(text, Span(1, 1), str(err), severity=1))
+
+        with self._lock:
+            prev = self._docs.get(uri)
+            state = DocumentState(
+                uri=uri,
+                text=text,
+                version=version,
+                tokens=tokens,
+                program=prog,
+                checked=checked,
+                syntax_diagnostics=syntax_diags,
+                # Invalidate previous Lean kernel stamp on edit until re-verified!
+                lean_audit=None if (prev is None or prev.text != text) else prev.lean_audit,
+                verify_generation=(prev.verify_generation + 1) if prev else 1,
+            )
+            if prev is not None and prev.text == text:
+                state.verification_diagnostics = prev.verification_diagnostics
+                state.verify_lite_summary = prev.verify_lite_summary
+                state.audit_report = prev.audit_report
+            self._docs[uri] = state
+
+        if run_fast_falsify and checked is not None and not is_grow:
+            self._run_stage_a_falsification(state)
+        else:
+            self._publish_diagnostics(state)
+
+    def _publish_diagnostics(self, state: DocumentState) -> None:
+        combined = list(state.syntax_diagnostics) + list(state.verification_diagnostics)
+        self._send_notification(
+            "textDocument/publishDiagnostics",
+            {"uri": state.uri, "diagnostics": combined},
+        )
+
+    @staticmethod
+    def _make_diag(
+        text: str,
+        span: Span,
+        message: str,
+        severity: int = 1,
+        code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        lines = text.splitlines()
+        line0 = max(0, (span.line - 1) if span.line > 0 else 0)
+        col0 = max(0, (span.col - 1) if span.col > 0 else 0)
+        end_col = col0 + 1
+        if 0 <= line0 < len(lines):
+            ln = lines[line0]
+            col0 = min(col0, len(ln))
+            m = re.match(r"[A-Za-z0-9_#@]+", ln[col0:])
+            end_col = col0 + (len(m.group(0)) if m else max(1, len(ln) - col0))
+        diag: Dict[str, Any] = {
+            "range": {
+                "start": {"line": line0, "character": col0},
+                "end": {"line": line0, "character": max(col0 + 1, end_col)},
+            },
+            "severity": severity,
+            "source": "zensin",
+            "message": message,
+        }
+        if code:
+            diag["code"] = code
+        return diag
+
+    # -----------------------------------------------------------------------
+    # Speed 2: Two-Stage Verification (Fast Falsify -> Real Lean 4 Kernel)
+    # -----------------------------------------------------------------------
+
+    def _resolve_lean_workspace(self, zs_path: Optional[Path]) -> Path:
+        if self.lean_workspace_override:
+            cand = Path(self.lean_workspace_override)
+            if not cand.is_absolute():
+                cand = self.workspace_root / cand
+            if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
+                return cand
+        start = zs_path.parent if zs_path is not None else self.workspace_root
+        for anc in [start, *start.parents]:
+            cand = anc / "lean"
+            if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
+                return cand
+        return ROOT_DIR / "lean"
+
+    def _resolve_companion_lean_paths(self, uri: str) -> Tuple[str, Path, Path, str]:
+        """Returns `(module_name, spec_lean_path, proofs_lean_path, import_prefix)`."""
+        zs_path = uri_to_path(uri)
+        stem = zs_path.stem if zs_path is not None else "ZsModule"
+        mod_name = _to_lean_module_name(stem)
+        lean_ws = self._resolve_lean_workspace(zs_path)
+        gen_dir = lean_ws / "Zensin" / "Generated"
+        if gen_dir.is_dir():
+            return (
+                mod_name,
+                gen_dir / f"{mod_name}.lean",
+                gen_dir / f"{mod_name}Proofs.lean",
+                "Zensin.Generated.",
+            )
+        base_dir = zs_path.parent if zs_path is not None else self.workspace_root
+        return (
+            mod_name,
+            base_dir / f"{mod_name}.lean",
+            base_dir / f"{mod_name}Proofs.lean",
+            "",
+        )
+
+    def _run_stage_a_falsification(self, state: DocumentState) -> bool:
+        """Runs sub-50ms counterexample falsification. Returns True iff 0 falsifications."""
+        if state.checked is None:
+            return False
+        summary = verify_lite(state.checked)
+        v_diags: List[Dict[str, Any]] = []
+        for v in summary.verdicts:
+            if v.status == "FALSIFIED":
+                cx_s = ""
+                if v.counterexample:
+                    kv = ", ".join(
+                        f"{k} = {hex(val) if isinstance(val, int) and val >= 16 else val}"
+                        for k, val in v.counterexample.items()
+                    )
+                    cx_s = f" | Counterexample: {{{kv}}}"
+                v_diags.append(
+                    self._make_diag(
+                        state.text,
+                        v.obligation.span,
+                        f"FALSIFIED [{v.obligation.id}] ({v.obligation.kind}): {v.reason}{cx_s}",
+                        severity=1,
+                        code=v.obligation.id,
+                    )
+                )
+        with self._lock:
+            state.verify_lite_summary = summary
+            state.verification_diagnostics = v_diags
+        self._publish_diagnostics(state)
+        return summary.falsified == 0
+
+    def _on_save(self, uri: str) -> None:
+        state = self._get_or_load_doc(uri)
+        if state is None or state.checked is None or self.verify_on_save_mode == "off":
+            return
+
+        # Stage A: Fast falsification pre-check (<50 ms)
+        clean_stage_a = self._run_stage_a_falsification(state)
+        if not clean_stage_a or self.verify_on_save_mode == "fast-falsify":
+            return
+
+        # Stage B: Real Lean 4 Kernel Gate (`lake build` + `Zensin.AxiomAudit`)
+        gen = state.verify_generation
+        if self._background_lean:
+            t = threading.Thread(
+                target=self._run_stage_b_lean_kernel, args=(uri, gen), daemon=True
+            )
+            t.start()
+        else:
+            self._run_stage_b_lean_kernel(uri, gen)
+
+    def _run_stage_b_lean_kernel(self, uri: str, expected_gen: int) -> Optional[LeanProofAudit]:
+        with self._lock:
+            state = self._docs.get(uri)
+            if state is None or state.checked is None or state.verify_generation != expected_gen:
+                return None
+            checked = state.checked
+            text_snap = state.text
+
+        _mod_name, _spec_path, proofs_path, _imp = self._resolve_companion_lean_paths(uri)
+        if not proofs_path.is_file():
+            return None
+
+        rep = generate_audit_report(checked, uri, proof_file=proofs_path)
+        la = rep.lean_audit
+        new_diags: List[Dict[str, Any]] = []
+        if la is not None and not la.passed:
+            all_obs = {
+                ob.id: ob for c in checked.fn_contracts.values() for ob in c.obligations
+            }
+            if la.stale_spec:
+                first_sp = next((ob.span for ob in all_obs.values()), Span(1, 1))
+                new_diags.append(
+                    self._make_diag(
+                        text_snap,
+                        first_sp,
+                        la.kernel_error or "Companion Lean 4 specification is out of sync with .zs source.",
+                        severity=2,
+                        code="zensin.staleSpec",
+                    )
+                )
+            else:
+                matched_any = False
+                err_txt = la.kernel_error or ""
+                for ob_id, ob in all_obs.items():
+                    if f"{ob_id}_proof" in la.missing_theorems or re.search(
+                        rf"\b{re.escape(ob_id)}_proof\b", err_txt
+                    ):
+                        matched_any = True
+                        new_diags.append(
+                            self._make_diag(
+                                text_snap,
+                                ob.span,
+                                f"Lean 4 Kernel Proof Failed for '{ob_id}_proof' ({ob.description})",
+                                severity=2,
+                                code=ob_id,
+                            )
+                        )
+                if not matched_any:
+                    first_sp = next((ob.span for ob in all_obs.values()), Span(1, 1))
+                    new_diags.append(
+                        self._make_diag(
+                            text_snap,
+                            first_sp,
+                            la.kernel_error or "Lean 4 kernel rejected companion proof suite.",
+                            severity=2,
+                            code="zensin.leanKernelFail",
+                        )
+                    )
+
+        with self._lock:
+            cur = self._docs.get(uri)
+            if cur is None or cur.verify_generation != expected_gen:
+                return la
+            cur.lean_audit = la
+            cur.audit_report = rep
+            cur.verification_diagnostics = new_diags
+            self._publish_diagnostics(cur)
+        self._send_notification("zensin/verificationUpdated", {"uri": uri})
+        return la
+
+    def _handle_verify_now(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = params.get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None or state.checked is None:
+            return {"status": "syntax_error"}
+        ok_a = self._run_stage_a_falsification(state)
+        if not ok_a:
+            return {"status": "falsified", "falsified": state.verify_lite_summary.falsified if state.verify_lite_summary else 1}
+        la = self._run_stage_b_lean_kernel(uri, state.verify_generation)
+        if la is None:
+            return {"status": "no_proof_file"}
+        return {
+            "status": "verified" if (la.passed and la.kernel_verified) else "failed",
+            "passed": la.passed,
+            "kernelVerified": la.kernel_verified,
+            "staleSpec": la.stale_spec,
+            "axiomsUsed": la.axioms_used,
+            "kernelError": la.kernel_error,
+        }
+
+    # -----------------------------------------------------------------------
+    # Hover, Goto Definition, Find References, Outline, Formatting & Tokens
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _word_at_position(text: str, line0: int, col0: int) -> Optional[str]:
+        lines = text.splitlines()
+        if not (0 <= line0 < len(lines)):
+            return None
+        ln = lines[line0]
+        for m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]*", ln):
+            if m.start() <= col0 <= m.end():
+                return m.group(0)
+        return None
+
+    def _handle_hover(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        pos = params.get("position") or {}
+        line0 = int(pos.get("line", 0))
+        col0 = int(pos.get("character", 0))
+        state = self._get_or_load_doc(uri)
+        if state is None or state.checked is None:
+            return None
+
+        checked = state.checked
+        word = self._word_at_position(state.text, line0, col0)
+        md_sections: List[str] = []
+
+        if word:
+            # 1. Function or `ext fn` contract card
+            if word in checked.fn_contracts:
+                fc = checked.fn_contracts[word]
+                kind_kw = "ext fn" if fc.is_ext else "fn"
+                ps = ", ".join(format_param(p) for p in fc.params)
+                rs = format_type(fc.ret_phys_type) if fc.ret_phys_type else "()"
+                card = [f"```zensin\n{kind_kw} {fc.name}({ps}) -> {rs}\n```"]
+                if fc.preconditions:
+                    card.append(
+                        "**Assumes (Caller Pre):** "
+                        + "; ".join(f"`{format_expr(e)}`" for e in fc.preconditions)
+                    )
+                else:
+                    card.append("**Assumes (Caller Pre):** *(unrestricted)*")
+                if fc.postconditions:
+                    label = "**Hardware Axiom:** " if fc.is_ext else "**Guarantees (Post):** "
+                    card.append(label + "; ".join(f"`{format_expr(e)}`" for e in fc.postconditions))
+                if fc.reads_mem or fc.writes_mem:
+                    rw = []
+                    if fc.reads_mem:
+                        rw.append("reads `" + "`, `".join(sorted(fc.reads_mem)) + "`")
+                    if fc.writes_mem:
+                        rw.append("writes `" + "`, `".join(sorted(fc.writes_mem)) + "`")
+                    card.append("**Memory Footprint:** " + ", ".join(rw))
+                if not fc.is_ext:
+                    gate_badge = self._fn_verification_badge(state, fc)
+                    card.append(f"**Proof Obligations ({len(fc.obligations)}):** {gate_badge}")
+                md_sections.append("\n\n".join(card))
+
+            # 2. Refinement Predicate expansion
+            elif word in checked.preds:
+                pd = checked.preds[word]
+                ps = ", ".join(format_param(p) for p in pd.params)
+                md_sections.append(
+                    f"```zensin\npred {pd.name}({ps}) {{\n    {format_expr(pd.body)}\n}}\n```"
+                )
+
+            # 3. Constant or Memory region
+            elif word in checked.consts:
+                ct, cv = checked.consts[word]
+                md_sections.append(
+                    f"```zensin\nconst {word}: {format_type(ct)} = {format_expr(cv)}\n```"
+                )
+            elif word in checked.mems:
+                md = checked.mems[word]
+                md_sections.append(
+                    f"```zensin\nmem {md.name}[{md.size}]: {format_type(md.elem_type)}\n```\n"
+                    f"Contiguous global word region ({md.size} × 64-bit words)."
+                )
+
+        # 4. Extracted Proof Obligations on `line0 + 1`
+        target_line1 = line0 + 1
+        line_obs: List[ProofObligation] = [
+            ob
+            for c in checked.fn_contracts.values()
+            for ob in c.obligations
+            if ob.span.line == target_line1
+        ]
+        if line_obs:
+            ob_lines = ["**Extracted Lean 4 Proof Obligations:**"]
+            for ob in line_obs:
+                ob_lines.append(
+                    f"- `{ob.id}` (**{ob.kind}**): `{format_expr(ob.condition)}`"
+                )
+                if ob.path_assumptions:
+                    assump_preview = ", ".join(
+                        f"`{format_expr(a)}`" for a in ob.path_assumptions[-4:]
+                    )
+                    prefix = "…, " if len(ob.path_assumptions) > 4 else ""
+                    ob_lines.append(f"  - *Path assumptions:* {prefix}{assump_preview}")
+            md_sections.append("\n".join(ob_lines))
+
+        if not md_sections:
+            return None
+
+        return {
+            "contents": {
+                "kind": "markdown",
+                "value": "\n\n---\n\n".join(md_sections),
+            }
+        }
+
+    def _fn_verification_badge(self, state: DocumentState, fc: FnContract) -> str:
+        n = len(fc.obligations)
+        if n == 0:
+            return "0 obligations (trivially total)"
+        if state.lean_audit is not None and state.lean_audit.passed and state.lean_audit.kernel_verified:
+            return f"✓ {n}/{n} Lean 4 Kernel Verified"
+        if state.verify_lite_summary is not None:
+            fn_verdicts = [
+                v for v in state.verify_lite_summary.verdicts if v.obligation.fn_name == fc.name
+            ]
+            fals = sum(1 for v in fn_verdicts if v.status == "FALSIFIED")
+            if fals:
+                return f"✗ {fals}/{n} Falsified by Counterexample"
+            alg = sum(1 for v in fn_verdicts if v.status in ("PROVEN_ALGEBRAIC", "PROVEN_FINITE"))
+            return f"Pre-checked ({alg}/{n} algebraic; awaiting Lean 4 kernel gate)"
+        return f"{n} extracted (save or run Lean 4 kernel gate to verify)"
+
+    def _collect_symbol_defs(self, state: DocumentState) -> Dict[str, Span]:
+        defs: Dict[str, Span] = {}
+        if state.program is None:
+            return defs
+        for d in state.program.decls:
+            defs[d.name] = d.span
+            if isinstance(d, FnDecl):
+                for p in d.params:
+                    defs[f"{d.name}::{p.name}"] = p.span
+                self._collect_local_defs(d.name, d.body, defs)
+        return defs
+
+    def _collect_local_defs(
+        self, fn_name: str, stmts: Tuple[Stmt, ...], defs: Dict[str, Span]
+    ) -> None:
+        for st in stmts:
+            if isinstance(st, LetStmt):
+                defs[f"{fn_name}::{st.name}"] = st.span
+            elif isinstance(st, IfStmt):
+                self._collect_local_defs(fn_name, st.then_body, defs)
+                self._collect_local_defs(fn_name, st.else_body, defs)
+            elif isinstance(st, WhileStmt):
+                self._collect_local_defs(fn_name, st.body, defs)
+
+    def _enclosing_fn_name(self, state: DocumentState, line1: int) -> Optional[str]:
+        if state.program is None:
+            return None
+        best: Optional[FnDecl] = None
+        for d in state.program.decls:
+            if isinstance(d, FnDecl) and d.span.line <= line1:
+                best = d
+        return best.name if best is not None else None
+
+    def _handle_definition(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        pos = params.get("position") or {}
+        line0 = int(pos.get("line", 0))
+        col0 = int(pos.get("character", 0))
+        state = self._get_or_load_doc(uri)
+        if state is None or state.program is None:
+            return None
+        word = self._word_at_position(state.text, line0, col0)
+        if not word:
+            return None
+        defs = self._collect_symbol_defs(state)
+        fn_ctx = self._enclosing_fn_name(state, line0 + 1)
+        sp = defs.get(f"{fn_ctx}::{word}") if fn_ctx else None
+        if sp is None:
+            sp = defs.get(word)
+        if sp is None:
+            return None
+        r_line = max(0, sp.line - 1)
+        r_col = max(0, sp.col - 1)
+        return {
+            "uri": uri,
+            "range": {
+                "start": {"line": r_line, "character": r_col},
+                "end": {"line": r_line, "character": r_col + len(word)},
+            },
+        }
+
+    def _handle_references(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        pos = params.get("position") or {}
+        line0 = int(pos.get("line", 0))
+        col0 = int(pos.get("character", 0))
+        state = self._get_or_load_doc(uri)
+        if state is None:
+            return []
+        word = self._word_at_position(state.text, line0, col0)
+        if not word:
+            return []
+        locs: List[Dict[str, Any]] = []
+        for tok in state.tokens:
+            if tok.kind == "IDENT" and tok.value == word:
+                tl = max(0, tok.span.line - 1)
+                tc = max(0, tok.span.col - 1)
+                locs.append(
+                    {
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": tl, "character": tc},
+                            "end": {"line": tl, "character": tc + len(word)},
+                        },
+                    }
+                )
+        return locs
+
+    def _handle_document_symbols(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None or state.program is None:
+            return []
+
+        groups: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {
+            "Constants": (14, []),
+            "Memory Regions": (8, []),
+            "Predicates": (23, []),
+            "External Hardware Hooks": (9, []),
+            "Functions": (12, []),
+        }
+        for d in state.program.decls:
+            ln0 = max(0, d.span.line - 1)
+            col0 = max(0, d.span.col - 1)
+            rng = {
+                "start": {"line": ln0, "character": col0},
+                "end": {"line": ln0, "character": col0 + len(d.name)},
+            }
+            if isinstance(d, ConstDecl):
+                groups["Constants"][1].append(
+                    {"name": d.name, "kind": 14, "range": rng, "selectionRange": rng}
+                )
+            elif isinstance(d, MemDecl):
+                groups["Memory Regions"][1].append(
+                    {
+                        "name": f"{d.name}[{d.size}]",
+                        "kind": 18,
+                        "range": rng,
+                        "selectionRange": rng,
+                    }
+                )
+            elif isinstance(d, PredDecl):
+                groups["Predicates"][1].append(
+                    {"name": d.name, "kind": 23, "range": rng, "selectionRange": rng}
+                )
+            elif isinstance(d, ExtFnDecl):
+                groups["External Hardware Hooks"][1].append(
+                    {"name": d.name, "kind": 12, "range": rng, "selectionRange": rng}
+                )
+            elif isinstance(d, FnDecl):
+                groups["Functions"][1].append(
+                    {"name": d.name, "kind": 12, "range": rng, "selectionRange": rng}
+                )
+
+        top_syms: List[Dict[str, Any]] = []
+        for gname, (gkind, children) in groups.items():
+            if children:
+                top_syms.append(
+                    {
+                        "name": gname,
+                        "kind": gkind,
+                        "range": children[0]["range"],
+                        "selectionRange": children[0]["selectionRange"],
+                        "children": children,
+                    }
+                )
+        return top_syms
+
+    def _handle_formatting(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        if uri.endswith(".zsg"):
+            return []
+        state = self._get_or_load_doc(uri)
+        if state is None or state.program is None:
+            return []
+        formatted = print_program(state.program)
+        if formatted == state.text:
+            return []
+        lines = state.text.splitlines()
+        end_line = len(lines)
+        end_col = len(lines[-1]) if lines else 0
+        return [
+            {
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": end_line, "character": end_col},
+                },
+                "newText": formatted,
+            }
+        ]
+
+    def _handle_semantic_tokens(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None:
+            return {"data": []}
+        return {"data": self._tokenizer.tokenize_delta(state.text, state.checked)}
+
+    # -----------------------------------------------------------------------
+    # Milestone 3: CodeLens, Quick-Fix Proof Sync, Alt+P Bridge & C11 Preview
+    # -----------------------------------------------------------------------
+
+    def _handle_codelens(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None or state.program is None or state.checked is None:
+            return []
+
+        _mod, _spec_p, proofs_p, _imp = self._resolve_companion_lean_paths(uri)
+        has_proofs = proofs_p.is_file()
+        la = state.lean_audit
+        lenses: List[Dict[str, Any]] = []
+
+        for d in state.program.decls:
+            if not isinstance(d, FnDecl):
+                continue
+            fc = state.checked.fn_contracts[d.name]
+            ln0 = max(0, d.span.line - 1)
+            rng = {
+                "start": {"line": ln0, "character": 0},
+                "end": {"line": ln0, "character": len(d.name)},
+            }
+            n_obs = len(fc.obligations)
+            if n_obs == 0:
+                status_title = "0 Obligations (Total)"
+            elif la is not None and la.passed and la.kernel_verified:
+                status_title = f"✓ {n_obs}/{n_obs} Lean 4 Kernel Verified"
+            elif la is not None and not la.passed:
+                status_title = (
+                    f"⚠ Stale Lean Spec ({n_obs} obs) — Click to Sync"
+                    if la.stale_spec
+                    else f"⚠ Lean 4 Kernel Proof Failed ({n_obs} obs)"
+                )
+            else:
+                status_title = f"Pre-checked ({n_obs} obs — Save to Run Lean 4 Kernel Gate)"
+
+            primary_cmd = (
+                "zensin.switchSourceProof"
+                if (has_proofs and not (la and la.stale_spec))
+                else "zensin.syncProofStubs"
+            )
+            lenses.append(
+                {
+                    "range": rng,
+                    "command": {
+                        "title": status_title,
+                        "command": primary_cmd,
+                        "arguments": [uri, ln0, 0],
+                    },
+                }
+            )
+            if has_proofs:
+                lenses.append(
+                    {
+                        "range": rng,
+                        "command": {
+                            "title": f"Go to {proofs_p.name}",
+                            "command": "zensin.switchSourceProof",
+                            "arguments": [uri, ln0, 0],
+                        },
+                    }
+                )
+            else:
+                lenses.append(
+                    {
+                        "range": rng,
+                        "command": {
+                            "title": f"Create {proofs_p.name}",
+                            "command": "zensin.syncProofStubs",
+                            "arguments": [uri],
+                        },
+                    }
+                )
+            lenses.append(
+                {
+                    "range": rng,
+                    "command": {
+                        "title": "Preview Verified C11",
+                        "command": "zensin.previewVerifiedC",
+                        "arguments": [uri],
+                    },
+                }
+            )
+        return lenses
+
+    def _handle_code_action(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        ctx = params.get("context") or {}
+        diags = ctx.get("diagnostics") or []
+        actions: List[Dict[str, Any]] = []
+        for dg in diags:
+            if dg.get("source") == "zensin":
+                actions.append(
+                    {
+                        "title": "Zensin: Sync Companion Lean Spec & Proof Stubs",
+                        "kind": "quickfix",
+                        "command": {
+                            "title": "Sync Companion Lean Spec & Proof Stubs",
+                            "command": "zensin.syncProofStubs",
+                            "arguments": [uri],
+                        },
+                    }
+                )
+                break
+        return actions
+
+    def _handle_sync_proof_stubs(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = params.get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None or state.checked is None:
+            raise ValueError("Cannot sync Lean proofs while .zs has syntax or semantic errors.")
+
+        mod_name, spec_path, proofs_path, imp_prefix = self._resolve_companion_lean_paths(uri)
+        spec_path.parent.mkdir(parents=True, exist_ok=True)
+        spec_code = emit_lean_spec(state.checked, module_name=mod_name, import_prefix=imp_prefix)
+        spec_path.write_text(spec_code, encoding="utf-8")
+
+        existing_proofs = (
+            proofs_path.read_text(encoding="utf-8") if proofs_path.is_file() else None
+        )
+        synced_proofs, added_ids, pruned_ids = sync_lean_proof_file(
+            state.checked,
+            existing_proofs,
+            module_name=mod_name,
+            import_prefix=imp_prefix,
+        )
+        proofs_path.write_text(synced_proofs, encoding="utf-8")
+        return {
+            "moduleName": mod_name,
+            "specUri": path_to_uri(spec_path),
+            "proofsUri": path_to_uri(proofs_path),
+            "addedObligations": added_ids,
+            "prunedObligations": pruned_ids,
+        }
+
+    def _handle_switch_source_proof(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Bidirectional `Alt+P` navigation between `.zs` and `*Proofs.lean`."""
+        uri = params.get("uri", "")
+        line0 = int(params.get("line", 0))
+        _col0 = int(params.get("character", 0))
+        file_path = uri_to_path(uri)
+        if file_path is None:
+            return None
+
+        # Direction 1: `.zs` -> `<Module>Proofs.lean`
+        if file_path.suffix in (".zs", ".zsg"):
+            state = self._get_or_load_doc(uri)
+            _mod_name, _spec_path, proofs_path, _imp = self._resolve_companion_lean_paths(uri)
+            if not proofs_path.is_file():
+                if state is not None and state.checked is not None:
+                    self._handle_sync_proof_stubs({"uri": uri})
+                else:
+                    return None
+
+            proof_text = proofs_path.read_text(encoding="utf-8")
+            target_thm = "verified_module"
+            if state is not None and state.checked is not None:
+                line1 = line0 + 1
+                all_obs = [
+                    ob
+                    for c in state.checked.fn_contracts.values()
+                    for ob in c.obligations
+                ]
+                # Exact or nearest obligation within enclosing function
+                exact = [ob for ob in all_obs if ob.span.line == line1]
+                if exact:
+                    target_thm = f"{exact[0].id}_proof"
+                else:
+                    fn_name = self._enclosing_fn_name(state, line1)
+                    if fn_name and fn_name in state.checked.fn_contracts:
+                        fn_obs = state.checked.fn_contracts[fn_name].obligations
+                        if fn_obs:
+                            nearest = min(fn_obs, key=lambda o: abs(o.span.line - line1))
+                            target_thm = f"{nearest.id}_proof"
+
+            t_line0, t_col0 = 0, 0
+            for idx, pline in enumerate(proof_text.splitlines()):
+                m = re.match(rf"^\s*(?:theorem|lemma|def)\s+{re.escape(target_thm)}\b", pline)
+                if m:
+                    t_line0 = idx
+                    t_col0 = pline.find(target_thm)
+                    break
+
+            return {
+                "targetUri": path_to_uri(proofs_path),
+                "line": t_line0,
+                "character": max(0, t_col0),
+                "symbol": target_thm,
+            }
+
+        # Direction 2: `<Module>Proofs.lean` -> `.zs`
+        if file_path.name.endswith("Proofs.lean") and file_path.is_file():
+            mod_name = file_path.stem[: -len("Proofs")]
+            snake_stem = _camel_to_snake(mod_name)
+            candidate_zs = [
+                self.workspace_root / "examples" / f"{snake_stem}.zs",
+                self.workspace_root / "editors" / "vscode-zensin" / f"{snake_stem}.zs",
+                file_path.parent / f"{snake_stem}.zs",
+            ]
+            # Also search workspace `.zs` files matching `_to_lean_module_name`
+            for folder in (
+                self.workspace_root / "examples",
+                self.workspace_root / "editors" / "vscode-zensin",
+                self.workspace_root,
+            ):
+                if folder.is_dir():
+                    for p in folder.glob("*.zs"):
+                        if _to_lean_module_name(p.stem) == mod_name and p not in candidate_zs:
+                            candidate_zs.append(p)
+
+            zs_target = next((p for p in candidate_zs if p.is_file()), None)
+            if zs_target is None:
+                return None
+
+            plines = file_path.read_text(encoding="utf-8").splitlines()
+            start_idx = min(max(0, line0), max(0, len(plines) - 1))
+            # Scan nearby lines (cursor line, 1 line above, or upward to nearest `Discharges` comment)
+            zs_line0, zs_col0 = 0, 0
+            search_indices = list(range(start_idx, -1, -1))
+            if start_idx + 1 < len(plines):
+                search_indices.insert(1, start_idx + 1)
+
+            for idx in search_indices:
+                dm = re.search(r"Discharges\s+\[[A-Z_]+\]\s+\((\d+):(\d+)\)", plines[idx])
+                if dm:
+                    zs_line0 = max(0, int(dm.group(1)) - 1)
+                    zs_col0 = max(0, int(dm.group(2)) - 1)
+                    break
+
+            return {
+                "targetUri": path_to_uri(zs_target),
+                "line": zs_line0,
+                "character": zs_col0,
+                "symbol": zs_target.name,
+            }
+
+        return None
+
+    def _handle_preview_verified_c(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = params.get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None or state.checked is None:
+            return {
+                "verified": False,
+                "cSource": "/* Cannot emit C11 preview: fix syntax or semantic errors in .zs first. */\n",
+            }
+        c_body = emit_c(state.checked)
+        total_obs = sum(len(c.obligations) for c in state.checked.fn_contracts.values())
+        la = state.lean_audit
+        is_kernel_verified = (total_obs == 0) or (
+            la is not None and la.passed and la.kernel_verified
+        )
+        if is_kernel_verified:
+            banner = (
+                "/* =========================================================================\n"
+                " * [LEAN 4 KERNEL VERIFIED FREESTANDING C11]\n"
+                " * All `must(...)` and `pred` contracts discharged with zero `sorryAx`\n"
+                " * and semantically verified LRAT certificates (`Zensin.AxiomAudit`).\n"
+                " * ========================================================================= */\n\n"
+            )
+        else:
+            banner = (
+                "/* =========================================================================\n"
+                " * [UNVERIFIED PREVIEW — COMPILATION GATE LOCKED]\n"
+                " * Save with companion `*Proofs.lean` passing `lake build` + `Zensin.AxiomAudit`\n"
+                " * to unlock verified Freestanding C11 emission.\n"
+                " * ========================================================================= */\n\n"
+            )
+        return {"verified": is_kernel_verified, "cSource": banner + c_body}
+
+    # -----------------------------------------------------------------------
+    # Milestone 4: Structured `zensin/auditSurface` for VS Code TreeView
+    # -----------------------------------------------------------------------
+
+    def _handle_audit_surface(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = params.get("uri", "")
+        state = self._get_or_load_doc(uri)
+        if state is None or state.checked is None or state.program is None:
+            return {"status": "unavailable"}
+
+        checked = state.checked
+        rep = state.audit_report or generate_audit_report(checked, uri, proof_file=None)
+        warn_text = "\n".join(rep.warnings)
+
+        pred_items = []
+        for pname, pd in checked.preds.items():
+            badge = "ok"
+            if f"SPEC-GAMING WARNING: pred '{pname}'" in warn_text:
+                badge = "spec_gaming"
+            elif f"VACUITY WARNING: pred '{pname}'" in warn_text:
+                badge = "vacuous"
+            pred_items.append(
+                {
+                    "name": pname,
+                    "formula": format_expr(pd.body),
+                    "badge": badge,
+                    "line": max(0, pd.span.line - 1),
+                    "character": max(0, pd.span.col - 1),
+                }
+            )
+
+        mem_items = [
+            {
+                "name": m.name,
+                "size": m.size,
+                "elemType": format_type(m.elem_type),
+                "line": max(0, m.span.line - 1),
+                "character": max(0, m.span.col - 1),
+            }
+            for m in checked.mems.values()
+        ]
+
+        ext_items = [
+            {
+                "name": ec.name,
+                "requires": [format_expr(e) for e in ec.preconditions],
+                "hardwareAxioms": [format_expr(e) for e in ec.postconditions],
+                "line": max(
+                    0,
+                    next(
+                        (
+                            d.span.line - 1
+                            for d in state.program.decls
+                            if isinstance(d, ExtFnDecl) and d.name == ec.name
+                        ),
+                        0,
+                    ),
+                ),
+                "character": 0,
+            }
+            for ec in checked.fn_contracts.values()
+            if ec.is_ext
+        ]
+
+        indirect_items = [
+            {
+                "fnName": fc.name,
+                "expr": format_expr(ic),
+                "line": max(0, ic.span.line - 1),
+                "character": max(0, ic.span.col - 1),
+            }
+            for fc in checked.fn_contracts.values()
+            for ic in fc.indirect_calls
+        ]
+
+        contract_items = []
+        for d in state.program.decls:
+            if isinstance(d, FnDecl):
+                fc = checked.fn_contracts[d.name]
+                vacuous = (
+                    f"VACUOUS PRECONDITION: fn '{fc.name}'" in warn_text
+                    or f"VACUITY SUSPECT: fn '{fc.name}'" in warn_text
+                )
+                contract_items.append(
+                    {
+                        "name": fc.name,
+                        "obligations": len(fc.obligations),
+                        "assumes": [format_expr(e) for e in fc.preconditions],
+                        "guarantees": [format_expr(e) for e in fc.postconditions],
+                        "vacuousWarning": vacuous,
+                        "statusBadge": self._fn_verification_badge(state, fc),
+                        "line": max(0, d.span.line - 1),
+                        "character": max(0, d.span.col - 1),
+                    }
+                )
+
+        la = state.lean_audit
+        gate_info = {
+            "verified": bool(la and la.passed and la.kernel_verified),
+            "checked": la is not None,
+            "staleSpec": bool(la and la.stale_spec),
+            "axiomsUsed": la.axioms_used if la else [],
+            "kernelError": la.kernel_error if la else None,
+        }
+
+        return {
+            "status": "ok",
+            "uri": uri,
+            "predicates": pred_items,
+            "trustBoundaries": {"mems": mem_items, "extFns": ext_items},
+            "indirectCalls": indirect_items,
+            "contracts": contract_items,
+            "proofGate": gate_info,
+        }
+
+
+# ---------------------------------------------------------------------------
+# `Content-Length` Framed JSON-RPC 2.0 `stdio` Transport
+# ---------------------------------------------------------------------------
+
+
+def read_lsp_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
+    headers: Dict[str, str] = {}
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        decoded = line.decode("ascii", errors="replace").strip()
+        if not decoded:
+            break
+        if ":" in decoded:
+            k, v = decoded.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+
+    content_len = int(headers.get("content-length", "0"))
+    if content_len <= 0:
+        return None
+    body = b""
+    while len(body) < content_len:
+        chunk = stream.read(content_len - len(body))
+        if not chunk:
+            return None
+        body += chunk
+    return json.loads(body.decode("utf-8"))
+
+
+def write_lsp_message(stream: BinaryIO, payload: Dict[str, Any], lock: threading.Lock) -> None:
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+    with lock:
+        stream.write(header)
+        stream.write(encoded)
+        stream.flush()
+
+
+def run_stdio_server(
+    in_stream: Optional[BinaryIO] = None,
+    out_stream: Optional[BinaryIO] = None,
+) -> int:
+    reader = in_stream or sys.stdin.buffer
+    writer = out_stream or sys.stdout.buffer
+    write_lock = threading.Lock()
+
+    def notify(method: str, params: Dict[str, Any]) -> None:
+        write_lsp_message(
+            writer,
+            {"jsonrpc": "2.0", "method": method, "params": params},
+            write_lock,
+        )
+
+    server = ZensinLanguageServer(send_notification=notify, background_lean=True)
+    while True:
+        msg = read_lsp_message(reader)
+        if msg is None:
+            break
+        if msg.get("method") == "exit":
+            break
+        resp = server.handle_message(msg)
+        if resp is not None:
+            write_lsp_message(writer, resp, write_lock)
+    return 0
