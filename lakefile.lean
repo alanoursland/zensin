@@ -37,3 +37,7 @@ lean_lib «Gate» where
   srcDir := "build/lean"
   roots := #[]
   globs := #[.submodules `Gate]
+
+lean_exe «zensin» where
+  srcDir := "lean"
+  root := `Zensin.Main

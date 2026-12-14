@@ -58,6 +58,7 @@ def wpStmt (mod : ModuleIR) (specs : FnSpecEnv) (st : Stmt)
     (Q : State → Prop) (R : Option Val → State → Prop) (s : State) : Prop :=
   match st with
   | .skip => Q s
+  | .srcLine _ => Q s
   | .seq s1 s2 => wpStmt mod specs s1 (fun sMid => wpStmt mod specs s2 Q R sMid) R s
   | .letBind x e _ => ∃ v, evalExpr mod s e = some v ∧ Q (s.setVar x v)
   | .letTmp idx e _ => ∃ v, evalExpr mod s e = some v ∧ Q (s.setTmp idx v)
@@ -166,6 +167,10 @@ theorem vc_soundness
           intro s Q R h
           simp [execStmt, wpStmt, SafeOutcome] at *
           exact h
+      | srcLine _ =>
+          intro s Q R h
+          simp [execStmt, wpStmt, SafeOutcome] at *
+          exact h
       | seq s1 s2 ih1 ih2 =>
           intro s Q R h
           simp only [wpStmt] at h
@@ -231,6 +236,10 @@ theorem vc_soundness
       intro st
       induction st with
       | skip =>
+          intro s Q R h
+          simp [execStmt, wpStmt, SafeOutcome] at *
+          exact h
+      | srcLine _ =>
           intro s Q R h
           simp [execStmt, wpStmt, SafeOutcome] at *
           exact h

@@ -640,12 +640,20 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
                 f"Standalone bundled `zsc build` failed:\n{build_proc.stdout}\n{build_proc.stderr}",
             )
             self.assertIn("[VERIFIED] boot_guard.zs -> Gate.BootGuardGate", build_proc.stdout)
-            self.assertTrue((ext_root / "build" / "lean" / "Zensin" / "Tactics.lean").is_file())
-            self.assertTrue((ext_root / "build" / "lean" / "Zensin" / "AxiomAudit.lean").is_file())
+            for core_lean in ("Parser.lean", "Sema.lean", "EmitLean.lean", "Main.lean", "CLowering.lean", "AST.lean", "Tactics.lean", "AxiomAudit.lean"):
+                self.assertTrue((ext_root / "build" / "lean" / "Zensin" / core_lean).is_file())
             self.assertTrue((ext_root / "build" / "lean" / "lean-toolchain").is_file())
             self.assertTrue((ext_root / "build" / "lean" / "lakefile.lean").is_file())
+            exe_name = "zensin.exe" if os.name == "nt" else "zensin"
+            self.assertTrue(
+                (ext_root / "build" / "lean" / ".lake" / "bin" / exe_name).is_file()
+                or (ext_root / "build" / "lean" / ".lake" / "build" / "bin" / exe_name).is_file(),
+                "Standalone project did not compile its own self-enclosed `zensin` binary!",
+            )
             self.assertTrue((ext_root / "build" / "c" / "boot_guard.c").is_file())
-            self.assertIn('#line 6 "src/boot_guard.zs"', (ext_root / "build" / "c" / "boot_guard.c").read_text(encoding="utf-8"))
+            boot_c_text = (ext_root / "build" / "c" / "boot_guard.c").read_text(encoding="utf-8")
+            self.assertIn("emitted directly by Lean 4 (Zensin.CompileC)", boot_c_text)
+            self.assertIn('#line 6 "src/boot_guard.zs"', boot_c_text)
 
             # 2. Run `py -m zsc lsp --stdio` from `ext_root` using ONLY `bundled/`
             lsp_proc = subprocess.Popen(

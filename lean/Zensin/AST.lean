@@ -84,9 +84,16 @@ inductive CallDest where
   | letTmp    (idx : Nat) (ty : PhysType := .u64)
   deriving BEq, Repr
 
+/-- Bind formal parameter names to runtime argument values left-to-right. -/
+def bindParamList {α : Type} : List String → List α → String → Option α
+  | [], _, _ => none
+  | _, [], _ => none
+  | p :: ps, v :: vs, x => if x == p then some v else bindParamList ps vs x
+
 /-- Structured ANF Core statement AST using CompCert-style `skip` + `seq` composition. -/
 inductive Stmt where
   | skip
+  | srcLine    (line : Nat)
   | seq        (s1 s2 : Stmt)
   | letBind    (name : String) (init : Expr) (ty : PhysType := .u64)
   | letTmp     (idx : Nat) (init : Expr) (ty : PhysType := .u64)
@@ -118,12 +125,14 @@ structure ConstDecl where
   name  : String
   ty    : PhysType := .u64
   value : Expr
+  line  : Nat := 0
   deriving Repr
 
 structure MemDecl where
   name     : String
   size     : Word
   elemType : PhysType := .u64
+  line     : Nat := 0
   deriving BEq, Repr
 
 structure PredDecl where
@@ -150,6 +159,7 @@ structure FnIR where
   retName : Option String := none
   retType : Option PhysType := some .u64
   body    : Stmt
+  line    : Nat := 0
   deriving Repr
 
 structure ModuleIR where
@@ -206,6 +216,7 @@ end
 /-- Surface statements before ANF call hoisting. -/
 inductive SurfaceStmt where
   | skip
+  | srcLine    (line : Nat)
   | seq        (s1 s2 : SurfaceStmt)
   | letBind    (name : String) (init : SurfaceExpr) (ty : PhysType := .u64)
   | assignVar  (name : String) (rhs : SurfaceExpr)
@@ -328,6 +339,7 @@ end
     array indices, pointer targets, and expressions) into an ANF Core `Stmt`. -/
 def anfStmt (ctr : Nat) : SurfaceStmt → Stmt × Nat
   | .skip => (.skip, ctr)
+  | .srcLine line => (.srcLine line, ctr)
   | .seq s1 s2 =>
       let (c1, ctr1) := anfStmt ctr s1
       let (c2, ctr2) := anfStmt ctr1 s2
@@ -370,6 +382,126 @@ def anfStmt (ctr : Nat) : SurfaceStmt → Stmt × Nat
   | .ret none => (.ret none, ctr)
   | .ret (some e) =>
       let (stE, eE, ctr1) := anfExpr ctr e
+      (.seq stE (.ret (some eE)), ctr1)
+
+def SurfaceStmt.ofList : List SurfaceStmt → SurfaceStmt
+  | [] => .skip
+  | s :: ss => .seq s (SurfaceStmt.ofList ss)
+
+mutual
+def SurfaceExpr.hasCall : SurfaceExpr → Bool
+  | .wordLit _ | .boolLit _ | .var _ _ | .constVar _ _ | .refVar _ _ | .fnRef _ _ _ => false
+  | .memLoad _ idx _ | .refMem _ idx _ | .deref idx _ | .unary _ idx => idx.hasCall
+  | .binary _ l r => l.hasCall || r.hasCall
+  | .predCall _ args => SurfaceExpr.listHasCall args
+  | .call _ _ _ => true
+termination_by se => sizeOf se
+
+def SurfaceExpr.listHasCall : List SurfaceExpr → Bool
+  | [] => false
+  | a :: as => a.hasCall || SurfaceExpr.listHasCall as
+termination_by as => sizeOf as
+end
+
+def SurfaceCallee.hasCall : SurfaceCallee → Bool
+  | .direct _ => false
+  | .indirect ptr _ => ptr.hasCall
+
+mutual
+/-- Fast path lowering for call-free `SurfaceExpr` trees (zero redundant ANF temporaries). -/
+def lowerPureSurfaceExpr : SurfaceExpr → Expr
+  | .wordLit w => .wordLit w
+  | .boolLit b => .boolLit b
+  | .var x _ => .var x
+  | .constVar c _ => .constVar c
+  | .memLoad r idx _ => .memLoad r (lowerPureSurfaceExpr idx)
+  | .refVar x _ => .refVar x
+  | .refMem r idx _ => .refMem r (lowerPureSurfaceExpr idx)
+  | .fnRef f _ _ => .fnRef f
+  | .deref ptr _ => .deref (lowerPureSurfaceExpr ptr)
+  | .unary op arg => .unary op (lowerPureSurfaceExpr arg)
+  | .binary op l r => .binary op (lowerPureSurfaceExpr l) (lowerPureSurfaceExpr r)
+  | .predCall pName args => .predCall pName (lowerPureSurfaceExprList args)
+  | .call _ _ _ => .wordLit 0#64
+termination_by se => sizeOf se
+
+def lowerPureSurfaceExprList : List SurfaceExpr → List Expr
+  | [] => []
+  | a :: as => lowerPureSurfaceExpr a :: lowerPureSurfaceExprList as
+termination_by as => sizeOf as
+end
+
+def lowerPureSurfaceCallee : SurfaceCallee → Callee
+  | .direct f => .direct f
+  | .indirect ptr _ => .indirect (lowerPureSurfaceExpr ptr)
+
+def anfExprOpt (ctr : Nat) (se : SurfaceExpr) : Stmt × Expr × Nat :=
+  if se.hasCall then anfExpr ctr se else (.skip, lowerPureSurfaceExpr se, ctr)
+
+/-- Lowers `SurfaceStmt` into `Stmt`, keeping call-free expressions flat and direct while
+    routing any expression containing stateful calls through `anfExpr` left-to-right hoisting. -/
+def anfStmtOpt (ctr : Nat) : SurfaceStmt → Stmt × Nat
+  | .skip => (.skip, ctr)
+  | .srcLine line => (.srcLine line, ctr)
+  | .seq s1 s2 =>
+      let (c1, ctr1) := anfStmtOpt ctr s1
+      let (c2, ctr2) := anfStmtOpt ctr1 s2
+      (.seq c1 c2, ctr2)
+  | .letBind x (.call _ callee args) ty =>
+      if !callee.hasCall && !SurfaceExpr.listHasCall args then
+        (.callStmt (.letVar x ty) (lowerPureSurfaceCallee callee) (lowerPureSurfaceExprList args), ctr)
+      else
+        let (stI, eI, ctr1) := anfExpr ctr (.call ty callee args)
+        (.seq stI (.letBind x eI ty), ctr1)
+  | .letBind x init ty =>
+      let (stI, eI, ctr1) := anfExprOpt ctr init
+      (.seq stI (.letBind x eI ty), ctr1)
+  | .assignVar x (.call _ callee args) =>
+      if !callee.hasCall && !SurfaceExpr.listHasCall args then
+        (.callStmt (.assignVar x) (lowerPureSurfaceCallee callee) (lowerPureSurfaceExprList args), ctr)
+      else
+        let (stR, eR, ctr1) := anfExpr ctr (.call .u64 callee args)
+        (.seq stR (.assignVar x eR), ctr1)
+  | .assignVar x rhs =>
+      let (stR, eR, ctr1) := anfExprOpt ctr rhs
+      (.seq stR (.assignVar x eR), ctr1)
+  | .storeMem r idx rhs =>
+      if !idx.hasCall && !rhs.hasCall then
+        (.storeMem r (lowerPureSurfaceExpr idx) (lowerPureSurfaceExpr rhs), ctr)
+      else
+        anfStmt ctr (.storeMem r idx rhs)
+  | .storeDeref ptr ptrTy rhs =>
+      if !ptr.hasCall && !rhs.hasCall then
+        (.storeDeref (lowerPureSurfaceExpr ptr) (lowerPureSurfaceExpr rhs), ctr)
+      else
+        anfStmt ctr (.storeDeref ptr ptrTy rhs)
+  | .exprCall _ callee args =>
+      if !callee.hasCall && !SurfaceExpr.listHasCall args then
+        (.callStmt .none (lowerPureSurfaceCallee callee) (lowerPureSurfaceExprList args), ctr)
+      else
+        anfStmt ctr (.exprCall none callee args)
+  | .must cond =>
+      let (stC, eC, ctr1) := anfExprOpt ctr cond
+      (.seq stC (.must eC), ctr1)
+  | .ite cond tBr eBr =>
+      let (stC, eC, ctr1) := anfExprOpt ctr cond
+      let (cT, ctr2) := anfStmtOpt ctr1 tBr
+      let (cE, ctr3) := anfStmtOpt ctr2 eBr
+      (.seq stC (.ite eC cT cE), ctr3)
+  | .whileLoop cond body =>
+      if !cond.hasCall then
+        let (cBody, ctr1) := anfStmtOpt ctr body
+        (.whileLoop (lowerPureSurfaceExpr cond) cBody, ctr1)
+      else
+        let (stC0, eC0, ctr1) := anfExpr ctr cond
+        let tCond := ctr1
+        let (cBody, ctr2) := anfStmtOpt (ctr1 + 1) body
+        let (stCN, eCN, ctr3) := anfExpr ctr2 cond
+        let loopBody := Stmt.seq cBody (.seq stCN (.assignTmp tCond eCN))
+        (.seq stC0 (.seq (.letTmp tCond eC0 .bool) (.whileLoop (.tmp tCond) loopBody)), ctr3)
+  | .ret none => (.ret none, ctr)
+  | .ret (some e) =>
+      let (stE, eE, ctr1) := anfExprOpt ctr e
       (.seq stE (.ret (some eE)), ctr1)
 
 end Zensin

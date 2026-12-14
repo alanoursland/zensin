@@ -15,79 +15,10 @@
       proves end-to-end that any verified `Zs-0` module executes in compiled Freestanding C11
       with ZERO Undefined Behavior (`.ub`) and satisfies its specification. -/
 
+import Zensin.CLowering
 import Zensin.VCGen
 
 namespace Zensin
-
-/- =========================================================================
-   Freestanding C11 Target IR (`CExpr`, `CCallee`, `CStmt`, `CFn`, `CModule`)
-   ========================================================================= -/
-
-/-- Pure (call-free) Freestanding C11 Target Expression AST.
-    Because `CExpr` contains zero function calls, C11 unsequenced side-effect UB is
-    structurally impossible; all calls execute at sequenced `CStmt.cCall` boundaries. -/
-inductive CExpr where
-  | u64Lit      (w : Word)
-  | boolLit     (b : Bool)
-  | var         (name : String)
-  | tmp         (idx : Nat)
-  | constVar    (name : String)
-  | arrayIdx    (arr : String) (idx : CExpr)
-  | addrOfVar   (name : String)                -- `(&x)`
-  | addrOfArr   (arr : String) (idx : CExpr)   -- `(&arr[idx])`
-  | fnAddr      (fnName : String)              -- `(&fn)`
-  | deref       (ptr : CExpr)                  -- `(*ptr)`
-  | neg64       (e : CExpr)                    -- `((uint64_t)(0ULL - e))`
-  | bitNot64    (e : CExpr)                    -- `((uint64_t)(~e))`
-  | logNot      (e : CExpr)                    -- `(!e)`
-  | shlSafe64   (a sh : CExpr)                 -- `zs_shl64(a, sh)`
-  | shrSafe64   (a sh : CExpr)                 -- `zs_shr64(a, sh)`
-  | binOp       (op : BinOp) (lhs rhs : CExpr)
-  | invalidExpr                                -- unreachable on verified programs
-  deriving Repr
-
-inductive CCallee where
-  | direct   (fnName : String)
-  | indirect (ptr : CExpr)
-  deriving Repr
-
-/-- Deterministic Freestanding C11 Target Statement AST (`must` and `pred` erased). -/
-inductive CStmt where
-  | cSkip
-  | cSeq        (c1 c2 : CStmt)
-  | cDeclAssign (name : String) (ty : PhysType) (rhs : CExpr)
-  | cDeclTmp    (idx : Nat) (ty : PhysType) (rhs : CExpr)
-  | cAssign     (name : String) (rhs : CExpr)
-  | cAssignTmp  (idx : Nat) (rhs : CExpr)
-  | cArrayStore (arr : String) (idx rhs : CExpr)
-  | cDerefStore (ptr rhs : CExpr)
-  | cCall       (dest : CallDest) (callee : CCallee) (args : List CExpr)
-  | cIf         (cond : CExpr) (thenBr elseBr : CStmt)
-  | cWhile      (cond : CExpr) (body : CStmt)
-  | cReturn     (val : Option CExpr)
-  | cUnreachable
-  deriving Repr
-
-structure CFn where
-  name    : String
-  params  : List ParamIR
-  retType : Option PhysType
-  body    : CStmt
-  deriving Repr
-
-/-- Compiled Freestanding C11 translation unit (`preds` and `must` completely erased). -/
-structure CModule where
-  consts : List (String × PhysType × CExpr) := []
-  mems   : List MemDecl := []
-  extFns : List ExtFnDecl := []
-  fns    : List CFn := []
-  deriving Repr
-
-def CModule.findFn (cMod : CModule) (name : String) : Option CFn :=
-  cMod.fns.find? (fun f => f.name == name)
-
-def CModule.findExtFn (cMod : CModule) (name : String) : Option ExtFnDecl :=
-  cMod.extFns.find? (fun f => f.name == name)
 
 /- =========================================================================
    Target C11 Operational Semantics (`evalCExpr`, `execCStmt`)
@@ -228,6 +159,7 @@ def execCStmt (cMod : CModule) (ext : ExtOracle) (fuel : Nat) (s : State) (cst :
     CExecOutcome :=
   match cst with
   | .cSkip => .next s
+  | .cLine _ => .next s
   | .cSeq c1 c2 =>
       match execCStmt cMod ext fuel s c1 with
       | .next sMid      => execCStmt cMod ext fuel sMid c2
@@ -338,112 +270,6 @@ def execCStmt (cMod : CModule) (ext : ExtOracle) (fuel : Nat) (s : State) (cst :
       | none   => .ub
   | .cUnreachable => .ub
 termination_by (fuel, sizeOf cst)
-
-/- =========================================================================
-   Verified Lowering Passes (`substCExpr`, `compileExpr`, `compileStmt`, `compileModule`)
-   ========================================================================= -/
-
-/-- Pure expression substitution used to inline `pred` calls at compile time so `pred`
-    declarations emit zero C functions / symbols in the target object file. -/
-def substCExpr (env : String → Option CExpr) : CExpr → CExpr
-  | .u64Lit w => .u64Lit w
-  | .boolLit b => .boolLit b
-  | .var x =>
-      match env x with
-      | some ce => ce
-      | none    => .invalidExpr
-  | .tmp _ => .invalidExpr
-  | .constVar c => .constVar c
-  | .arrayIdx r idx => .arrayIdx r (substCExpr env idx)
-  | .addrOfVar _ => .invalidExpr
-  | .addrOfArr r idx => .addrOfArr r (substCExpr env idx)
-  | .fnAddr f => .fnAddr f
-  | .deref ptr => .deref (substCExpr env ptr)
-  | .neg64 e => .neg64 (substCExpr env e)
-  | .bitNot64 e => .bitNot64 (substCExpr env e)
-  | .logNot e => .logNot (substCExpr env e)
-  | .shlSafe64 a sh => .shlSafe64 (substCExpr env a) (substCExpr env sh)
-  | .shrSafe64 a sh => .shrSafe64 (substCExpr env a) (substCExpr env sh)
-  | .binOp op l r => .binOp op (substCExpr env l) (substCExpr env r)
-  | .invalidExpr => .invalidExpr
-
-mutual
-def compileExprAux (pFuel : Nat) (mod : ModuleIR) : Expr → CExpr
-  | .wordLit w => .u64Lit w
-  | .boolLit b => .boolLit b
-  | .var x => .var x
-  | .tmp idx => .tmp idx
-  | .constVar c => .constVar c
-  | .memLoad r idx => .arrayIdx r (compileExprAux pFuel mod idx)
-  | .refVar x => .addrOfVar x
-  | .refMem r idx => .addrOfArr r (compileExprAux pFuel mod idx)
-  | .fnRef fnName => .fnAddr fnName
-  | .deref ptr => .deref (compileExprAux pFuel mod ptr)
-  | .unary .neg e => .neg64 (compileExprAux pFuel mod e)
-  | .unary .bitNot e => .bitNot64 (compileExprAux pFuel mod e)
-  | .unary .logNot e => .logNot (compileExprAux pFuel mod e)
-  | .binary .shl l r => .shlSafe64 (compileExprAux pFuel mod l) (compileExprAux pFuel mod r)
-  | .binary .shr l r => .shrSafe64 (compileExprAux pFuel mod l) (compileExprAux pFuel mod r)
-  | .binary op l r => .binOp op (compileExprAux pFuel mod l) (compileExprAux pFuel mod r)
-  | .predCall pName args =>
-      let cArgs := compileExprListAux pFuel mod args
-      match pFuel, mod.findPred pName with
-      | pFuel' + 1, some pDecl =>
-          if pDecl.params.length == args.length then
-            let pNames := pDecl.params.map (·.name)
-            substCExpr (bindParamList pNames cArgs) (compileExprAux pFuel' mod pDecl.body)
-          else
-            .invalidExpr
-      | _, _ => .invalidExpr
-termination_by e => (pFuel, sizeOf e)
-
-def compileExprListAux (pFuel : Nat) (mod : ModuleIR) : List Expr → List CExpr
-  | [] => []
-  | e :: es => compileExprAux pFuel mod e :: compileExprListAux pFuel mod es
-termination_by es => (pFuel, sizeOf es)
-end
-
-def compileExpr (mod : ModuleIR) (e : Expr) : CExpr :=
-  compileExprAux (mod.preds.length + 1) mod e
-
-def compileExprList (mod : ModuleIR) (es : List Expr) : List CExpr :=
-  compileExprListAux (mod.preds.length + 1) mod es
-
-def compileCallee (mod : ModuleIR) : Callee → CCallee
-  | .direct fnName => .direct fnName
-  | .indirect ptrE => .indirect (compileExpr mod ptrE)
-
-/-- Verified statement compiler from `Zs-0` `Stmt` to Freestanding C11 `CStmt`.
-    Erases `must(...)` to `cSkip` (0 instructions) and `must(false)` to `cUnreachable`. -/
-def compileStmt (mod : ModuleIR) : Stmt → CStmt
-  | .skip => .cSkip
-  | .seq s1 s2 => .cSeq (compileStmt mod s1) (compileStmt mod s2)
-  | .letBind x e ty => .cDeclAssign x ty (compileExpr mod e)
-  | .letTmp idx e ty => .cDeclTmp idx ty (compileExpr mod e)
-  | .assignVar x e => .cAssign x (compileExpr mod e)
-  | .assignTmp idx e => .cAssignTmp idx (compileExpr mod e)
-  | .storeMem r idx rhs => .cArrayStore r (compileExpr mod idx) (compileExpr mod rhs)
-  | .storeDeref ptr rhs => .cDerefStore (compileExpr mod ptr) (compileExpr mod rhs)
-  | .callStmt dest callee args =>
-      .cCall dest (compileCallee mod callee) (compileExprList mod args)
-  | .must (.boolLit false) => .cUnreachable
-  | .must _ => .cSkip
-  | .ite c tBr eBr => .cIf (compileExpr mod c) (compileStmt mod tBr) (compileStmt mod eBr)
-  | .whileLoop c body => .cWhile (compileExpr mod c) (compileStmt mod body)
-  | .ret none => .cReturn none
-  | .ret (some e) => .cReturn (some (compileExpr mod e))
-
-def compileFn (mod : ModuleIR) (fn : FnIR) : CFn :=
-  { name := fn.name
-    params := fn.params
-    retType := fn.retType
-    body := compileStmt mod fn.body }
-
-def compileModule (mod : ModuleIR) : CModule :=
-  { consts := mod.consts.map (fun c => (c.name, c.ty, compileExpr mod c.value))
-    mems   := mod.mems
-    extFns := mod.extFns
-    fns    := mod.fns.map (compileFn mod) }
 
 /- =========================================================================
    Semantic Preservation & Simulation Proofs
@@ -1171,6 +997,8 @@ theorem compileStmt_simulation (mod : ModuleIR) (ext : ExtOracle) :
       induction st with
       | skip =>
           intro s; simp [execStmt, compileStmt, execCStmt, SimulatesOutcome]
+      | srcLine _ =>
+          intro s; simp [execStmt, compileStmt, execCStmt, SimulatesOutcome]
       | seq s1 s2 ih1 ih2 =>
           intro s
           have h1 := ih1 s
@@ -1284,6 +1112,8 @@ theorem compileStmt_simulation (mod : ModuleIR) (ext : ExtOracle) :
       intro st
       induction st with
       | skip =>
+          intro s; simp [execStmt, compileStmt, execCStmt, SimulatesOutcome]
+      | srcLine _ =>
           intro s; simp [execStmt, compileStmt, execCStmt, SimulatesOutcome]
       | seq s1 s2 ih1 ih2 =>
           intro s
@@ -2579,131 +2409,5 @@ theorem anf_c_left_to_right_sound
   rw [hExANF, SimulatesOutcome] at hSim
   have hcEv := compileExpr_correct mod sANF' (anfExpr ctr se).2.1 v hEvANF
   exact ⟨sANF', hSim, hcEv, hSame'⟩
-
-/- =========================================================================
-   Direct Freestanding C11 Translation-Unit Renderer Inside Lean 4
-   ========================================================================= -/
-
-def renderPhysType : PhysType → String
-  | .u64 => "uint64_t"
-  | .bool => "bool"
-  | .ptr target => s!"{renderPhysType target} *"
-  | .fnPtr _ _ => "void *"
-
-def renderOptRetType : Option PhysType → String
-  | none => "void"
-  | some t => renderPhysType t
-
-def renderBinOp : BinOp → String
-  | .add => "+" | .sub => "-" | .mul => "*" | .div => "/" | .mod => "%"
-  | .bitAnd => "&" | .bitOr => "|" | .bitXor => "^"
-  | .shl => "<<" | .shr => ">>"
-  | .eq => "==" | .ne => "!=" | .lt => "<" | .le => "<="
-  | .logAnd => "&&" | .logOr => "||"
-
-def renderCExpr : CExpr → String
-  | .u64Lit w => s!"{w.toNat}ULL"
-  | .boolLit true => "true"
-  | .boolLit false => "false"
-  | .var x => x
-  | .tmp idx => s!"__zs_t{idx}"
-  | .constVar c => c
-  | .arrayIdx arr idx => s!"{arr}[{renderCExpr idx}]"
-  | .addrOfVar x => s!"(&{x})"
-  | .addrOfArr arr idx => s!"(&{arr}[{renderCExpr idx}])"
-  | .fnAddr fnName => s!"(&{fnName})"
-  | .deref ptr => s!"(*{renderCExpr ptr})"
-  | .neg64 e => s!"((uint64_t)(0ULL - {renderCExpr e}))"
-  | .bitNot64 e => s!"((uint64_t)(~{renderCExpr e}))"
-  | .logNot e => s!"(!{renderCExpr e})"
-  | .shlSafe64 a sh => s!"zs_shl64({renderCExpr a}, {renderCExpr sh})"
-  | .shrSafe64 a sh => s!"zs_shr64({renderCExpr a}, {renderCExpr sh})"
-  | .binOp op l r => s!"({renderCExpr l} {renderBinOp op} {renderCExpr r})"
-  | .invalidExpr => "0ULL"
-
-def renderCCallee : CCallee → String
-  | .direct fnName => fnName
-  | .indirect ptr => s!"(*{renderCExpr ptr})"
-
-def renderCStmt (indent : String) : CStmt → String
-  | .cSkip => ""
-  | .cSeq c1 c2 =>
-      let s1 := renderCStmt indent c1
-      let s2 := renderCStmt indent c2
-      if s1.isEmpty then s2 else if s2.isEmpty then s1 else s!"{s1}\n{s2}"
-  | .cDeclAssign x ty rhs => s!"{indent}{renderPhysType ty} ZS_UNUSED {x} = {renderCExpr rhs};"
-  | .cDeclTmp idx ty rhs => s!"{indent}{renderPhysType ty} ZS_UNUSED __zs_t{idx} = {renderCExpr rhs};"
-  | .cAssign x rhs => s!"{indent}{x} = {renderCExpr rhs};"
-  | .cAssignTmp idx rhs => s!"{indent}__zs_t{idx} = {renderCExpr rhs};"
-  | .cArrayStore arr idx rhs => s!"{indent}{arr}[{renderCExpr idx}] = {renderCExpr rhs};"
-  | .cDerefStore ptr rhs => s!"{indent}(*{renderCExpr ptr}) = {renderCExpr rhs};"
-  | .cCall dest callee args =>
-      let callS := s!"{renderCCallee callee}({String.intercalate ", " (args.map renderCExpr)})"
-      match dest with
-      | .none => s!"{indent}{callS};"
-      | .letVar x ty => s!"{indent}{renderPhysType ty} ZS_UNUSED {x} = {callS};"
-      | .assignVar x => s!"{indent}{x} = {callS};"
-      | .letTmp idx ty => s!"{indent}{renderPhysType ty} ZS_UNUSED __zs_t{idx} = {callS};"
-  | .cIf cond tBr eBr =>
-      let ts := renderCStmt (indent ++ "    ") tBr
-      let es := renderCStmt (indent ++ "    ") eBr
-      if es.isEmpty then
-        s!"{indent}if ({renderCExpr cond}) \{\n{ts}\n{indent}}"
-      else
-        s!"{indent}if ({renderCExpr cond}) \{\n{ts}\n{indent}} else \{\n{es}\n{indent}}"
-  | .cWhile cond body =>
-      let bs := renderCStmt (indent ++ "    ") body
-      s!"{indent}while ({renderCExpr cond}) \{\n{bs}\n{indent}}"
-  | .cReturn none => s!"{indent}return;"
-  | .cReturn (some e) => s!"{indent}return {renderCExpr e};"
-  | .cUnreachable => s!"{indent}__builtin_unreachable();"
-
-def renderParamList (params : List ParamIR) : String :=
-  if params.isEmpty then
-    "void"
-  else
-    String.intercalate ", " (params.map (fun p => s!"{renderPhysType p.ty} ZS_UNUSED {p.name}"))
-
-def emitVerifiedC11 (mod : ModuleIR) (fn : FnIR) : String :=
-  let cFn := compileFn mod fn
-  let retS := renderOptRetType cFn.retType
-  let pStr := renderParamList cFn.params
-  let cBody := renderCStmt "    " cFn.body
-  s!"{retS} {cFn.name}({pStr}) \{\n{cBody}\n}\n"
-
-def freestandingC11Preamble : String :=
-  "/* Verified Freestanding C11 output emitted directly by Lean 4 (Zensin.CompileC) */\n" ++
-  "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n" ++
-  "#if defined(__GNUC__) || defined(__clang__)\n" ++
-  "#define ZS_UNUSED __attribute__((unused))\n" ++
-  "#else\n" ++
-  "#define ZS_UNUSED\n" ++
-  "#endif\n\n" ++
-  "static inline uint64_t zs_shl64(uint64_t a, uint64_t sh) {\n" ++
-  "    return (sh < 64ULL) ? (a << sh) : 0ULL;\n}\n\n" ++
-  "static inline uint64_t zs_shr64(uint64_t a, uint64_t sh) {\n" ++
-  "    return (sh < 64ULL) ? (a >> sh) : 0ULL;\n}\n"
-
-/-- Renders a complete verified `ModuleIR` (`const`, `mem`, `ext fn`, `fn`, with all `pred`
-    and `must` declarations completely erased) as a standalone Freestanding C11 file. -/
-def emitVerifiedModuleC11 (mod : ModuleIR) : String :=
-  let cMod := compileModule mod
-  let constLines := cMod.consts.map (fun (name, ty, ce) =>
-    s!"static const {renderPhysType ty} ZS_UNUSED {name} = {renderCExpr ce};")
-  let memLines := cMod.mems.map (fun m =>
-    s!"{renderPhysType m.elemType} {m.name}[{m.size.toNat}] = \{0};")
-  let extLines := cMod.extFns.map (fun e =>
-    s!"extern {renderOptRetType e.retType} {e.name}({renderParamList e.params});")
-  let protoLines := cMod.fns.map (fun f =>
-    s!"{renderOptRetType f.retType} {f.name}({renderParamList f.params});")
-  let fnBodies := mod.fns.map (emitVerifiedC11 mod)
-  let sections :=
-    [freestandingC11Preamble] ++
-    (if constLines.isEmpty then [] else [String.intercalate "\n" constLines]) ++
-    (if memLines.isEmpty then [] else [String.intercalate "\n" memLines]) ++
-    (if extLines.isEmpty && protoLines.isEmpty then []
-     else [String.intercalate "\n" (extLines ++ protoLines)]) ++
-    fnBodies
-  String.intercalate "\n\n" sections
 
 end Zensin

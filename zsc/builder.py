@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,15 +26,11 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .audit import (
     LeanProofAudit,
-    _extract_unauthorized_from_error,
-    _parse_semantic_axiom_ok,
     find_lean_toolchain,
     generate_audit_report,
     strip_lean_comments,
     strip_lean_import_decls,
 )
-from .codegen_c import emit_c
-from .codegen_lean import emit_lean_gate, emit_lean_spec
 from .codegen_py import emit_python
 from .codegen_rust import emit_rust
 from .grow import GrowError, grow_source
@@ -46,6 +43,20 @@ ZSC_PKG_DIR: Path = Path(__file__).resolve().parent
 LEAN_RUNTIME_DIR: Path = ZSC_PKG_DIR / "lean_runtime"
 
 MANIFEST_SCHEMA_VERSION: int = 1
+
+LEAN_CORE_ASSETS: Tuple[str, ...] = (
+    "AST.lean",
+    "CLowering.lean",
+    "CoreSemantics.lean",
+    "VCGen.lean",
+    "CompileC.lean",
+    "Parser.lean",
+    "Sema.lean",
+    "EmitLean.lean",
+    "Main.lean",
+    "Tactics.lean",
+    "AxiomAudit.lean",
+)
 
 
 def to_lean_module_name(stem: str) -> str:
@@ -84,42 +95,52 @@ def _write_if_changed(path: Path, content: str) -> bool:
 
 
 def _load_runtime_asset(filename: str) -> str:
+    repo_root = ZSC_PKG_DIR.parent
+    if filename.endswith(".lean") and (repo_root / "lean" / "Zensin" / filename).is_file():
+        return (repo_root / "lean" / "Zensin" / filename).read_text(encoding="utf-8")
     bundled = LEAN_RUNTIME_DIR / filename
     if bundled.is_file():
         return bundled.read_text(encoding="utf-8")
-    repo_root = ZSC_PKG_DIR.parent
-    if filename in ("Tactics.lean", "AxiomAudit.lean"):
-        fallback = repo_root / "lean" / "Zensin" / filename
-    else:
-        fallback = repo_root / filename
+    fallback = (
+        (repo_root / "lean" / "Zensin" / filename)
+        if filename.endswith(".lean")
+        else (repo_root / filename)
+    )
     if fallback.is_file():
         return fallback.read_text(encoding="utf-8")
     raise FileNotFoundError(f"Missing Lean runtime support asset '{filename}' in {LEAN_RUNTIME_DIR}")
 
 
-def compute_compiler_hash() -> str:
-    """Computes a deterministic SHA-256 over `zsc` codegen/sema modules and Lean audit/tactic support."""
+def compute_lean_tcb_hash() -> str:
+    """Computes a deterministic SHA-256 over the verified Lean 4 compiler core (`lean/Zensin/*.lean`)
+    and `lean-toolchain` powering `lake exe zensin`.
+    """
     h = hashlib.sha256()
-    core_py = (
-        "ast_nodes.py",
-        "lexer.py",
-        "parser.py",
-        "sema.py",
-        "codegen_lean.py",
-        "codegen_c.py",
+    for asset in (*LEAN_CORE_ASSETS, "lean-toolchain"):
+        h.update(asset.encode("utf-8"))
+        h.update(_load_runtime_asset(asset).replace("\r\n", "\n").encode("utf-8"))
+    return h.hexdigest()
+
+
+def compute_compiler_hash() -> str:
+    """Computes a deterministic SHA-256 over the Lean 4 `zensin` TCB compiler sources plus
+    auxiliary target / build driver modules (`rs`, `py`, `audit`).
+    """
+    h = hashlib.sha256()
+    h.update(b"lean_tcb:")
+    h.update(compute_lean_tcb_hash().encode("utf-8"))
+    aux_py = (
+        "grow.py",
         "codegen_rust.py",
         "codegen_py.py",
         "audit.py",
         "builder.py",
     )
-    for fname in core_py:
+    for fname in aux_py:
         p = ZSC_PKG_DIR / fname
         if p.is_file():
             h.update(fname.encode("utf-8"))
             h.update(p.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8"))
-    for asset in ("Tactics.lean", "AxiomAudit.lean", "lean-toolchain"):
-        h.update(asset.encode("utf-8"))
-        h.update(_load_runtime_asset(asset).replace("\r\n", "\n").encode("utf-8"))
     return h.hexdigest()
 
 
@@ -344,7 +365,15 @@ package «zensin_standalone» where
 @[default_target]
 lean_lib «Zensin» where
   srcDir := "."
-  roots := #[`Zensin.Tactics, `Zensin.AxiomAudit]
+  roots := #[
+    `Zensin.Tactics,
+    `Zensin.AxiomAudit,
+    `Zensin.AST,
+    `Zensin.CLowering,
+    `Zensin.Parser,
+    `Zensin.Sema,
+    `Zensin.EmitLean
+  ]
 
 lean_lib «Gen» where
   srcDir := "."
@@ -359,13 +388,17 @@ lean_lib «Gate» where
   srcDir := "."
   roots := #[]
   globs := #[.submodules `Gate]
+
+lean_exe «zensin» where
+  srcDir := "."
+  root := `Zensin.Main
 """
 
 
 def ensure_lake_workspace(layout: ProjectLayout) -> None:
     """Ensures `build/lean/{Gen,Gate}` exist and, for standalone projects outside the Zensin repo,
-    materializes `Tactics.lean`, `AxiomAudit.lean`, `lean-toolchain`, and `lakefile.lean`
-    inside `<project>/build/lean/`.
+    materializes the complete Lean 4 compiler (`Zensin/*.lean`), `lean-toolchain`, and
+    `lakefile.lean` (exposing `lean_exe «zensin»`) inside `<project>/build/lean/`.
     """
     layout.gen_dir.mkdir(parents=True, exist_ok=True)
     layout.gate_dir.mkdir(parents=True, exist_ok=True)
@@ -375,10 +408,135 @@ def ensure_lake_workspace(layout: ProjectLayout) -> None:
     ws = layout.lake_workspace_dir
     zensin_sub = ws / "Zensin"
     zensin_sub.mkdir(parents=True, exist_ok=True)
-    _write_if_changed(zensin_sub / "Tactics.lean", _load_runtime_asset("Tactics.lean"))
-    _write_if_changed(zensin_sub / "AxiomAudit.lean", _load_runtime_asset("AxiomAudit.lean"))
+    for asset in LEAN_CORE_ASSETS:
+        _write_if_changed(zensin_sub / asset, _load_runtime_asset(asset))
     _write_if_changed(ws / "lean-toolchain", _load_runtime_asset("lean-toolchain"))
     _write_if_changed(ws / "lakefile.lean", STANDALONE_LAKEFILE_TEMPLATE)
+
+
+def _zensin_exe_candidates(lake_dir: Path) -> List[Path]:
+    exe_name = "zensin.exe" if os.name == "nt" else "zensin"
+    return [
+        lake_dir / "bin" / exe_name,
+        lake_dir / "build" / "bin" / exe_name,
+    ]
+
+
+def ensure_zensin_exe(lake_bin: Path, layout: ProjectLayout) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolves or builds the Lean-hosted `zensin` compiler binary (`lake build zensin`),
+    verifying via `.zensin_exe_hash` that it matches `compute_lean_tcb_hash()`.
+    """
+    tcb_hash = compute_lean_tcb_hash()
+
+    # 1. Check project's own Lake build directory
+    local_stamp = layout.lake_dir / ".zensin_exe_hash"
+    if local_stamp.is_file():
+        try:
+            if local_stamp.read_text(encoding="utf-8").strip() == tcb_hash:
+                for cand in _zensin_exe_candidates(layout.lake_dir):
+                    if cand.is_file():
+                        return cand, None
+        except OSError:
+            pass
+
+    # 2. If running inside a nested temp project while hosted from the canonical Zensin repo
+    #    (NOT from `bundled/`), reuse the repo's prebuilt `zensin` binary if up to date
+    #    and verify `lake_bin` itself is executable in the current environment!
+    repo_root = ZSC_PKG_DIR.parent
+    if layout.is_standalone and _is_zensin_repo_root(repo_root):
+        repo_lake_dir = repo_root / "build" / "lean" / ".lake"
+        for cand in _zensin_exe_candidates(repo_lake_dir):
+            if cand.is_file():
+                repo_stamp = repo_lake_dir / ".zensin_exe_hash"
+                stamp_ok = (
+                    repo_stamp.is_file()
+                    and repo_stamp.read_text(encoding="utf-8").strip() == tcb_hash
+                )
+                if not stamp_ok:
+                    ok_r, out_r = _invoke_lake_build(lake_bin, repo_root, ["zensin"])
+                    if not ok_r:
+                        return None, out_r
+                    _write_if_changed(repo_stamp, tcb_hash + "\n")
+                else:
+                    # Quick permission check on `lake_bin` so sandboxed environments fail fast and cleanly
+                    try:
+                        probe = subprocess.run(
+                            [str(lake_bin), "--version"],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=10,
+                        )
+                        if probe.returncode != 0:
+                            return None, f"Lean 4 `lake --version` exited {probe.returncode}."
+                    except OSError as exc:
+                        return None, f"Failed to execute Lean 4 kernel: {exc}"
+                return cand, None
+
+    # 3. Build `zensin` executable directly inside `layout.lake_workspace_dir` via `lake build zensin`
+    ok, out = _invoke_lake_build(lake_bin, layout.lake_workspace_dir, ["zensin"])
+    if not ok:
+        return None, out
+    for cand in _zensin_exe_candidates(layout.lake_dir):
+        if cand.is_file():
+            _write_if_changed(local_stamp, tcb_hash + "\n")
+            return cand, None
+    return None, f"`lake build zensin` exited 0 in {layout.lake_workspace_dir} but `zensin` binary was not found.\n{out}"
+
+
+def emit_c_via_lean(
+    source_text: str,
+    *,
+    line_directives: bool = False,
+    source_label: Optional[str] = None,
+    workspace_hint: Optional[Path] = None,
+) -> Optional[str]:
+    """Emits Freestanding C11 directly from Lean 4 (`lake exe zensin emit-c-preview`),
+    using `Zensin.Parser` -> `Zensin.Sema` -> `Zensin.CompileC.emitVerifiedC11`.
+    Returns `None` only if the Lean toolchain is unavailable or source fails Lean checking.
+    """
+    toolchain = find_lean_toolchain()
+    if toolchain is None:
+        return None
+    lake_bin, _ = toolchain
+    anchor = workspace_hint if (workspace_hint is not None and workspace_hint.exists()) else ZSC_PKG_DIR.parent
+    layout = resolve_project_layout(anchor, workspace_hint=workspace_hint)
+    ensure_lake_workspace(layout)
+    zensin_exe, err = ensure_zensin_exe(lake_bin, layout)
+    if zensin_exe is None or err is not None:
+        return None
+
+    tmp_dir = layout.build_dir / "lean"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_in = tmp_dir / f".preview_{os.getpid()}.zs"
+    try:
+        _write_if_changed(tmp_in, source_text)
+        cmd = [str(zensin_exe), "emit-c-preview", str(tmp_in)]
+        if line_directives:
+            cmd.append("--line-directives")
+        if source_label:
+            cmd.extend(["--source-label", source_label.replace("\\", "/")])
+        proc = subprocess.run(
+            cmd,
+            cwd=str(layout.lake_workspace_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+        return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        try:
+            if tmp_in.is_file():
+                tmp_in.unlink()
+        except OSError:
+            pass
 
 
 def load_manifest(manifest_path: Path) -> Dict[str, Any]:
@@ -836,7 +994,7 @@ def _build_single_layout_group(
         seen_mods[mname] = sp
 
     results_by_mod: Dict[str, ModuleBuildResult] = {}
-    dirty_queue: List[Tuple[ModuleBuildResult, str]] = []  # (res, gate_text)
+    dirty_queue: List[Tuple[ModuleBuildResult, str, str]] = []  # (res, staged_zs_path, rel_src)
 
     for sp in resolved_sources:
         stem = sp.stem
@@ -940,64 +1098,32 @@ def _build_single_layout_group(
         }
         save_manifest(layout.manifest_path, manifest)
 
-        # 3. Parse & semantic check `.zs` (expanding `.zsg` if needed)
-        try:
-            zs_text = grow_source(raw_src) if sp.suffix.lower() == ".zsg" else raw_src
-            prog = parse(zs_text)
-            checked = analyze(prog)
-        except (GrowError, LexError, ParseError, SemanticError) as exc:
-            results_by_mod[mod_name] = ModuleBuildResult(
-                module_name=mod_name,
-                stem=stem,
-                source_path=sp,
-                source_sha256=src_sha,
-                proof_path=proof_path,
-                proof_sha256=proof_sha,
-                gen_lean_path=gen_lean_path,
-                gate_lean_path=gate_lean_path,
-                gate_module=gate_mod,
-                verified=False,
-                quarantined=True,
-                error_message=str(exc),
-            )
-            continue
-
-        all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
-        known_ob_ids = {ob.id for ob in all_obs}
+        # 3. Stage `.zs` input for Lean-hosted `lake exe zensin build` (expanding `.zsg` macros if needed)
         rel_src = _rel_posix(sp, layout.project_root)
-
-        authored_ns: Tuple[str, ...] = ()
-        custom_overrides: List[str] = []
-        authored_theorems: List[str] = []
-        forbidden_tokens: List[Tuple[int, str]] = []
-        if has_proof:
-            authored_ns, custom_overrides, authored_theorems, forbidden_tokens = (
-                _inspect_authored_proof_file(proof_cand, known_ob_ids)
-            )
-            forbidden_tokens.extend(proof_dep_forbidden)
-
-        spec_mod = f"Gen.{mod_name}"
-        gen_text = emit_lean_spec(
-            checked,
-            module_name=spec_mod,
-            source_label=rel_src,
-            source_sha256=src_sha,
-        )
-        gate_text = emit_lean_gate(
-            checked,
-            mod_name,
-            spec_module=spec_mod,
-            gate_module=gate_mod,
-            authored_proof_import=mod_name if has_proof else None,
-            authored_proof_namespaces=authored_ns,
-            extra_proof_modules=proof_dep_mods,
-            source_label=rel_src,
-            source_sha256=src_sha,
-        )
-        _write_if_changed(gen_lean_path, gen_text)
-        _write_if_changed(gate_lean_path, gate_text)
-        # Remove Gate `.olean` so `lake build` always executes `#eval Zensin.AxiomAudit.cliAuditGate`
-        _remove_gate_oleans(layout, mod_name)
+        stage_input_path = sp
+        if sp.suffix.lower() == ".zsg":
+            try:
+                zs_text = grow_source(raw_src)
+            except GrowError as exc:
+                results_by_mod[mod_name] = ModuleBuildResult(
+                    module_name=mod_name,
+                    stem=stem,
+                    source_path=sp,
+                    source_sha256=src_sha,
+                    proof_path=proof_path,
+                    proof_sha256=proof_sha,
+                    gen_lean_path=gen_lean_path,
+                    gate_lean_path=gate_lean_path,
+                    gate_module=gate_mod,
+                    verified=False,
+                    quarantined=True,
+                    error_message=str(exc),
+                )
+                continue
+            stage_dir = layout.build_dir / "lean" / ".zsg_stage"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            stage_input_path = stage_dir / f"{stem}.zs"
+            _write_if_changed(stage_input_path, zs_text)
 
         res = ModuleBuildResult(
             module_name=mod_name,
@@ -1011,16 +1137,13 @@ def _build_single_layout_group(
             gate_module=gate_mod,
             verified=False,
             quarantined=was_unlinked,
-            obligations_total=len(all_obs),
-            custom_overrides=custom_overrides,
-            authored_theorems=authored_theorems,
-            forbidden_tokens=forbidden_tokens,
-            checked=checked,
+            forbidden_tokens=list(proof_dep_forbidden),
         )
         results_by_mod[mod_name] = res
-        dirty_queue.append((res, gate_text))
+        dirty_queue.append((res, str(stage_input_path), rel_src))
 
-    # 4. Run real Lean 4 kernel (`lake build +Gate.<Mod>Gate ...`) on dirty modules
+    # 4. Delegate entire TCB build (parse -> sema -> Gen/Gate -> Lean 4 kernel -> C11 emit)
+    #    directly to the Lean 4 `zensin` binary (`lake exe zensin build`)!
     if dirty_queue:
         current_proof_roots = (
             sorted(p.stem for p in layout.proofs_dir.glob("*.lean"))
@@ -1041,55 +1164,194 @@ def _build_single_layout_group(
 
         toolchain = find_lean_toolchain()
         if toolchain is None:
-            for res, _ in dirty_queue:
+            for res, _, _ in dirty_queue:
                 res.error_message = "Lean 4 kernel (lake/lean) not found on PATH or ~/.elan/bin."
         else:
             lake_bin, _ = toolchain
-            batch_targets = [f"+{res.gate_module}" for res, _ in dirty_queue]
-            batch_ok, batch_out = _invoke_lake_build(
-                lake_bin,
-                layout.lake_workspace_dir,
-                batch_targets,
-                reconfigure=need_reconfig,
-            )
-            if batch_ok:
-                for res, gate_text in dirty_queue:
-                    _finalize_module_after_lake(
-                        res,
-                        gate_text,
-                        batch_out,
-                        layout=layout,
-                        target_set=target_set,
-                        line_directives=line_directives,
-                        ffi_c_rust=ffi_c_rust,
-                        comp_hash=comp_hash,
-                        manifest=manifest,
+            zensin_exe, exe_err = ensure_zensin_exe(lake_bin, layout)
+            if zensin_exe is None:
+                for res, _, _ in dirty_queue:
+                    res.quarantined = True
+                    res.error_message = (
+                        f"Lean 4 kernel / AxiomAudit rejected {res.gate_module}:\n{exe_err}"
                     )
-            elif len(dirty_queue) == 1:
-                res, gate_text = dirty_queue[0]
-                _record_lake_failure(res, gate_text, batch_out, layout)
             else:
-                # Isolate passing vs failing modules individually so clean siblings unlock properly
-                for res, gate_text in dirty_queue:
-                    _remove_gate_oleans(layout, res.module_name)
-                    ok_one, out_one = _invoke_lake_build(
-                        lake_bin, layout.lake_workspace_dir, [f"+{res.gate_module}"]
-                    )
-                    if ok_one:
-                        _finalize_module_after_lake(
-                            res,
-                            gate_text,
-                            out_one,
-                            layout=layout,
-                            target_set=target_set,
-                            line_directives=line_directives,
-                            ffi_c_rust=ffi_c_rust,
-                            comp_hash=comp_hash,
-                            manifest=manifest,
-                        )
-                    else:
-                        _record_lake_failure(res, gate_text, out_one, layout)
+                json_out_path = layout.build_dir / "lean" / f".zensin_build_{os.getpid()}.json"
+                if json_out_path.is_file():
+                    try:
+                        json_out_path.unlink()
+                    except OSError:
+                        pass
 
+                cmd: List[str] = [str(zensin_exe), "build"]
+                for _, st_path, rel_lbl in dirty_queue:
+                    cmd.append(st_path)
+                    cmd.extend(["--source-label", rel_lbl])
+                cmd.extend(
+                    [
+                        "--project-root",
+                        str(layout.project_root),
+                        "--workspace",
+                        str(layout.lake_workspace_dir),
+                        "--build-dir",
+                        str(layout.build_dir),
+                        "--proofs-dir",
+                        str(layout.proofs_dir),
+                        "--lake",
+                        str(lake_bin),
+                        "--json-out",
+                        str(json_out_path),
+                    ]
+                )
+                if not line_directives:
+                    cmd.append("--no-line-directives")
+                if "c" not in target_set:
+                    cmd.append("--no-emit-c")
+                if need_reconfig:
+                    cmd.append("--reconfigure")
+
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(layout.lake_workspace_dir),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=300,
+                    )
+                    cli_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    cli_out = f"Failed to execute Lean 4 `zensin` compiler: {exc}"
+
+                lean_results: Dict[str, Dict[str, Any]] = {}
+                if json_out_path.is_file():
+                    try:
+                        payload = json.loads(json_out_path.read_text(encoding="utf-8"))
+                        for item in payload.get("results", []):
+                            if isinstance(item, dict) and "module_name" in item:
+                                lean_results[str(item["module_name"])] = item
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                    finally:
+                        try:
+                            json_out_path.unlink()
+                        except OSError:
+                            pass
+
+                for res, st_path, rel_lbl in dirty_queue:
+                    item = lean_results.get(res.module_name)
+                    if item is None:
+                        _unlink_verified_outputs(layout, res.stem)
+                        res.verified = False
+                        res.quarantined = True
+                        res.error_message = (
+                            f"Lean 4 `zensin` compiler did not return verdict for {res.module_name}:\n{cli_out}"
+                        )
+                        continue
+
+                    res.obligations_total = int(item.get("obligations_total", 0))
+                    res.custom_overrides = list(item.get("custom_overrides", []))
+                    res.authored_theorems = list(item.get("authored_theorems", []))
+                    res.verified_axioms = list(item.get("verified_axioms", []))
+                    res.unauthorized_axioms = list(item.get("unauthorized_axioms", []))
+                    raw_forb = item.get("forbidden_tokens", [])
+                    res.forbidden_tokens = [
+                        (int(pair[0]), str(pair[1]))
+                        for pair in raw_forb
+                        if isinstance(pair, list) and len(pair) == 2
+                    ]
+                    res.failed_obligations = list(item.get("failed_obligations", []))
+
+                    if not bool(item.get("verified", False)):
+                        _unlink_verified_outputs(layout, res.stem)
+                        res.verified = False
+                        res.quarantined = True
+                        res.error_message = str(item.get("error_message") or cli_out)
+                        continue
+
+                    res.verified = True
+                    res.quarantined = False
+                    emitted_manifest: Dict[str, Dict[str, str]] = {}
+                    emitted_paths: Dict[str, Path] = {}
+
+                    # `"c"` was already emitted directly by Lean 4 (`Zensin.CompileC.emitVerifiedC11`)!
+                    if "c" in target_set:
+                        c_path = layout.build_dir / "c" / f"{res.stem}.c"
+                        if not c_path.is_file():
+                            _unlink_verified_outputs(layout, res.stem)
+                            res.verified = False
+                            res.quarantined = True
+                            res.error_message = f"Lean 4 `zensin` verified {res.gate_module} but `{c_path}` was missing."
+                            continue
+                        emitted_paths["c"] = c_path
+                        emitted_manifest["c"] = {
+                            "path": _rel_posix(c_path, layout.project_root),
+                            "sha256": sha256_file(c_path),
+                        }
+
+                    # Non-TCB auxiliary differential / simulation / audit targets (`rs`, `py`, `audit`)
+                    need_aux = bool(target_set & {"rs", "py", "audit"})
+                    if need_aux:
+                        aux_src = Path(st_path).read_text(encoding="utf-8")
+                        aux_checked = analyze(parse(aux_src))
+                        res.checked = aux_checked
+
+                        if "rs" in target_set:
+                            rs_code = emit_rust(aux_checked, extern_c_abi=ffi_c_rust)
+                            rs_path = layout.build_dir / "rs" / f"{res.stem}.rs"
+                            _write_if_changed(rs_path, rs_code)
+                            emitted_paths["rs"] = rs_path
+                            emitted_manifest["rs"] = {
+                                "path": _rel_posix(rs_path, layout.project_root),
+                                "sha256": sha256_file(rs_path),
+                            }
+
+                        if "py" in target_set:
+                            py_code = emit_python(aux_checked)
+                            py_path = layout.build_dir / "py" / f"{res.stem}.py"
+                            _write_if_changed(py_path, py_code)
+                            emitted_paths["py"] = py_path
+                            emitted_manifest["py"] = {
+                                "path": _rel_posix(py_path, layout.project_root),
+                                "sha256": sha256_file(py_path),
+                            }
+
+                        if "audit" in target_set:
+                            base_rep = generate_audit_report(aux_checked, rel_lbl, proof_file=None)
+                            audit_md = _format_audit_markdown(res, base_rep.summary_text, rel_lbl)
+                            audit_path = layout.build_dir / "audit" / f"{res.stem}.audit.md"
+                            _write_if_changed(audit_path, audit_md)
+                            emitted_paths["audit"] = audit_path
+                            emitted_manifest["audit"] = {
+                                "path": _rel_posix(audit_path, layout.project_root),
+                                "sha256": sha256_file(audit_path),
+                            }
+
+                    res.emitted_targets = emitted_paths
+                    manifest.setdefault("modules", {})[res.module_name] = {
+                        "tcb_engine": "lean4-zensin",
+                        "compiler_hash": comp_hash,
+                        "source_path": rel_lbl,
+                        "source_sha256": res.source_sha256,
+                        "proof_path": (
+                            _rel_posix(res.proof_path, layout.project_root) if res.proof_path else None
+                        ),
+                        "proof_sha256": res.proof_sha256,
+                        "gen_lean_sha256": sha256_file(res.gen_lean_path),
+                        "gate_module": res.gate_module,
+                        "obligations_total": res.obligations_total,
+                        "custom_overrides": res.custom_overrides,
+                        "authored_theorems": res.authored_theorems,
+                        "verified": True,
+                        "status": "verified",
+                        "line_directives": line_directives,
+                        "ffi_c_rust": ffi_c_rust,
+                        "verified_axioms": res.verified_axioms,
+                        "emitted_targets": emitted_manifest,
+                    }
+
+        manifest["tcb_engine"] = "lean4-zensin"
         manifest["compiler_hash"] = comp_hash
         manifest["lean_toolchain"] = toolchain_str
         save_manifest(layout.manifest_path, manifest)
@@ -1124,127 +1386,6 @@ def _invoke_lake_build(
         return False, f"Failed to execute Lean 4 kernel: {exc}"
     combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     return proc.returncode == 0, combined
-
-
-def _record_lake_failure(
-    res: ModuleBuildResult,
-    gate_text: str,
-    lake_output: str,
-    layout: ProjectLayout,
-) -> None:
-    _unlink_verified_outputs(layout, res.stem)
-    res.verified = False
-    res.quarantined = True
-    res.unauthorized_axioms = _extract_unauthorized_from_error(lake_output)
-    if any(tok in ("sorry", "sorryAx") for _, tok in res.forbidden_tokens):
-        if "sorryAx" not in res.unauthorized_axioms:
-            res.unauthorized_axioms.append("sorryAx")
-    res.failed_obligations = _map_gate_errors_to_obligations(
-        gate_text, res.gate_lean_path, lake_output
-    )
-    res.error_message = f"Lean 4 kernel / AxiomAudit rejected {res.gate_module}:\n{lake_output}"
-
-
-def _finalize_module_after_lake(
-    res: ModuleBuildResult,
-    gate_text: str,
-    lake_output: str,
-    *,
-    layout: ProjectLayout,
-    target_set: Set[str],
-    line_directives: bool,
-    ffi_c_rust: bool,
-    comp_hash: str,
-    manifest: Dict[str, Any],
-) -> None:
-    verified_sym = f"{res.gate_module}.verified_module"
-    parsed_axioms = _parse_semantic_axiom_ok(lake_output, verified_sym)
-    if parsed_axioms is None or res.forbidden_tokens:
-        _record_lake_failure(res, gate_text, lake_output, layout)
-        if parsed_axioms is None and res.error_message:
-            res.error_message = (
-                f"Lean 4 kernel exited 0 but Zensin.AxiomAudit confirmation was missing for "
-                f"'{verified_sym}'.\n{lake_output}"
-            )
-        return
-
-    assert res.checked is not None
-    res.verified = True
-    res.quarantined = False
-    res.verified_axioms = parsed_axioms
-    rel_src = _rel_posix(res.source_path, layout.project_root)
-
-    emitted_manifest: Dict[str, Dict[str, str]] = {}
-    emitted_paths: Dict[str, Path] = {}
-
-    if "c" in target_set:
-        c_code = emit_c(
-            res.checked,
-            line_directives=line_directives,
-            source_label=rel_src,
-            source_sha256=res.source_sha256,
-            gate_module=res.gate_module,
-        )
-        c_path = layout.build_dir / "c" / f"{res.stem}.c"
-        _write_if_changed(c_path, c_code)
-        emitted_paths["c"] = c_path
-        emitted_manifest["c"] = {
-            "path": _rel_posix(c_path, layout.project_root),
-            "sha256": sha256_file(c_path),
-        }
-
-    if "rs" in target_set:
-        rs_code = emit_rust(res.checked, extern_c_abi=ffi_c_rust)
-        rs_path = layout.build_dir / "rs" / f"{res.stem}.rs"
-        _write_if_changed(rs_path, rs_code)
-        emitted_paths["rs"] = rs_path
-        emitted_manifest["rs"] = {
-            "path": _rel_posix(rs_path, layout.project_root),
-            "sha256": sha256_file(rs_path),
-        }
-
-    if "py" in target_set:
-        py_code = emit_python(res.checked)
-        py_path = layout.build_dir / "py" / f"{res.stem}.py"
-        _write_if_changed(py_path, py_code)
-        emitted_paths["py"] = py_path
-        emitted_manifest["py"] = {
-            "path": _rel_posix(py_path, layout.project_root),
-            "sha256": sha256_file(py_path),
-        }
-
-    if "audit" in target_set:
-        base_rep = generate_audit_report(res.checked, rel_src, proof_file=None)
-        audit_md = _format_audit_markdown(res, base_rep.summary_text, rel_src)
-        audit_path = layout.build_dir / "audit" / f"{res.stem}.audit.md"
-        _write_if_changed(audit_path, audit_md)
-        emitted_paths["audit"] = audit_path
-        emitted_manifest["audit"] = {
-            "path": _rel_posix(audit_path, layout.project_root),
-            "sha256": sha256_file(audit_path),
-        }
-
-    res.emitted_targets = emitted_paths
-    manifest.setdefault("modules", {})[res.module_name] = {
-        "compiler_hash": comp_hash,
-        "source_path": rel_src,
-        "source_sha256": res.source_sha256,
-        "proof_path": (
-            _rel_posix(res.proof_path, layout.project_root) if res.proof_path else None
-        ),
-        "proof_sha256": res.proof_sha256,
-        "gen_lean_sha256": sha256_file(res.gen_lean_path),
-        "gate_module": res.gate_module,
-        "obligations_total": res.obligations_total,
-        "custom_overrides": res.custom_overrides,
-        "authored_theorems": res.authored_theorems,
-        "verified": True,
-        "status": "verified",
-        "line_directives": line_directives,
-        "ffi_c_rust": ffi_c_rust,
-        "verified_axioms": res.verified_axioms,
-        "emitted_targets": emitted_manifest,
-    }
 
 
 def build_single_module(
@@ -1345,29 +1486,10 @@ def verify_in_memory_module(
     lake_bin, lean_bin = toolchain
 
     rel_src = _rel_posix(resolved_src, layout.project_root)
-    gen_code = emit_lean_spec(
-        checked,
-        module_name=spec_mod,
-        source_label=rel_src,
-        source_sha256=src_sha,
-    )
-
-    merged_imports: List[str] = [
-        "Std.Tactic.BVDecide",
-        "Zensin.Tactics",
-        "Zensin.AxiomAudit",
-    ]
-    local_ws_imports: List[str] = list(proof_dep_mods)
-    proof_inline = ""
-    if has_proof:
-        raw_proof = proof_cand.read_text(encoding="utf-8")
-        extracted_imps, stripped_proof = strip_lean_import_decls(raw_proof)
-        for imp in [*extracted_imps, *local_ws_imports]:
-            if imp == f"Gen.{mod_name}":
-                continue
-            if imp not in merged_imports:
-                merged_imports.append(imp)
-        proof_inline = re.sub(rf"\bGen\.{re.escape(mod_name)}\b", spec_mod, stripped_proof)
+    zensin_exe, exe_err = ensure_zensin_exe(lake_bin, layout)
+    if zensin_exe is None:
+        res.error_message = f"Lean 4 dependency build failed:\n{exe_err}"
+        return res
 
     # Reconfigure Lake if new `.lean` modules were added to `proofs/` (e.g. a custom helper library)
     manifest = load_manifest(layout.manifest_path)
@@ -1376,7 +1498,7 @@ def verify_in_memory_module(
         if layout.proofs_dir.is_dir()
         else []
     )
-    need_reconfig = bool(local_ws_imports) and (manifest.get("proof_roots") != current_proof_roots)
+    need_reconfig = bool(proof_dep_mods) and (manifest.get("proof_roots") != current_proof_roots)
     if need_reconfig:
         import shutil
 
@@ -1389,75 +1511,81 @@ def verify_in_memory_module(
         manifest["proof_roots"] = current_proof_roots
         save_manifest(layout.manifest_path, manifest)
 
-    dep_targets = ["+Zensin.Tactics", "+Zensin.AxiomAudit", *[f"+{imp}" for imp in local_ws_imports]]
-    dep_ok, dep_out = _invoke_lake_build(
-        lake_bin,
-        layout.lake_workspace_dir,
-        dep_targets,
-        reconfigure=need_reconfig,
-    )
-    if not dep_ok:
-        res.error_message = f"Lean 4 dependency build failed:\n{dep_out}"
-        return res
-
-    raw_gate = emit_lean_gate(
-        checked,
-        mod_name,
-        spec_module=spec_mod,
-        gate_module=gate_mod,
-        authored_proof_import="__InlineProof" if has_proof else None,
-        authored_proof_namespaces=authored_ns,
-        source_label=rel_src,
-        source_sha256=src_sha,
-    )
-    _, gate_stripped = strip_lean_import_decls(raw_gate)
-    gate_no_imps = gate_stripped.replace("(some `__InlineProof)", "none")
-
-    import_header = "\n".join(f"import {imp}" for imp in merged_imports)
-    stdin_parts = [
-        import_header,
-        "",
-        gen_code,
-    ]
-    if proof_inline.strip():
-        stdin_parts.append(proof_inline)
-    for wimp in local_ws_imports:
-        stdin_parts.append(
-            f"#eval show Lean.Meta.MetaM Unit from do "
-            f"let _ ← Zensin.AxiomAudit.verifyModuleAxioms `{wimp} true; pure ()"
-        )
-    stdin_parts.append(gate_no_imps)
-    harness = "\n\n".join(stdin_parts) + "\n"
+    live_dir = layout.build_dir / "lean"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    tmp_buf = live_dir / f".unsaved_{mod_name}_{os.getpid()}.zs"
+    json_out_path = live_dir / f".unsaved_verdict_{mod_name}_{os.getpid()}.json"
+    zs_input = grow_source(source_text) if resolved_src.suffix.lower() == ".zsg" else source_text
 
     try:
+        _write_if_changed(tmp_buf, zs_input)
+        cmd = [
+            str(zensin_exe),
+            "verify-stdin",
+            "--input-file",
+            str(tmp_buf),
+            "--source-label",
+            rel_src,
+            "--module",
+            mod_name,
+            "--project-root",
+            str(layout.project_root),
+            "--workspace",
+            str(layout.lake_workspace_dir),
+            "--build-dir",
+            str(layout.build_dir),
+            "--proofs-dir",
+            str(layout.proofs_dir),
+            "--lake",
+            str(lake_bin),
+            "--lean",
+            str(lean_bin),
+            "--json-out",
+            str(json_out_path),
+        ]
+        if need_reconfig:
+            cmd.append("--reconfigure")
+
         proc = subprocess.run(
-            [str(lake_bin), "env", str(lean_bin), "--stdin"],
+            cmd,
             cwd=str(layout.lake_workspace_dir),
-            input=harness,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=180,
         )
-        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        rc = proc.returncode
-    except (subprocess.TimeoutExpired, OSError) as exc:
+        cli_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+
+        item: Optional[Dict[str, Any]] = None
+        if json_out_path.is_file():
+            payload = json.loads(json_out_path.read_text(encoding="utf-8"))
+            items = payload.get("results", [])
+            if items and isinstance(items[0], dict):
+                item = items[0]
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
         res.error_message = f"Lean 4 in-memory verification failed: {exc}"
         return res
+    finally:
+        for fp in (tmp_buf, json_out_path):
+            try:
+                if fp.is_file():
+                    fp.unlink()
+            except OSError:
+                pass
 
-    verified_sym = f"{gate_mod}.verified_module"
-    parsed_axs = _parse_semantic_axiom_ok(out, verified_sym)
-    if rc != 0 or parsed_axs is None or forbidden_tokens:
-        res.unauthorized_axioms = _extract_unauthorized_from_error(out)
+    if item is None:
+        res.error_message = f"Lean 4 `zensin verify-stdin` failed:\n{cli_out}"
+        return res
+
+    res.unauthorized_axioms = list(item.get("unauthorized_axioms", []))
+    res.failed_obligations = list(item.get("failed_obligations", []))
+    if not bool(item.get("verified", False)) or forbidden_tokens:
         if any(t in ("sorry", "sorryAx") for _, t in forbidden_tokens) and "sorryAx" not in res.unauthorized_axioms:
             res.unauthorized_axioms.append("sorryAx")
-        res.failed_obligations = _map_gate_errors_to_obligations(
-            harness, Path("<stdin>"), out.replace("<stdin>:", f"{gate_lean_path.name}:")
-        )
-        res.error_message = f"Lean 4 kernel / AxiomAudit rejected unsaved buffer:\n{out}"
+        res.error_message = str(item.get("error_message") or cli_out)
         return res
 
     res.verified = True
-    res.verified_axioms = parsed_axs
+    res.verified_axioms = list(item.get("verified_axioms", []))
     return res

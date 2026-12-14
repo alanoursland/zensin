@@ -269,6 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd in ("emit-c", "emit-rs"):
             total_obs = sum(len(c.obligations) for c in checked.fn_contracts.values())
+            lean_verified_c_text: Optional[str] = None
             if not args.unverified:
                 if getattr(args, "auto_gate", False):
                     from .builder import build_single_module
@@ -282,6 +283,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if not bres.verified:
                         _safe_write(sys.stderr, (bres.error_message or "Lean 4 Gate failed.") + "\n")
                         return 2
+                    if args.cmd == "emit-c" and "c" in bres.emitted_targets:
+                        lean_verified_c_text = bres.emitted_targets["c"].read_text(encoding="utf-8")
                 elif total_obs > 0 or args.proofs is not None:
                     if args.proofs is None:
                         print(
@@ -295,15 +298,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if rep.lean_audit is not None and not rep.lean_audit.passed:
                         _safe_write(sys.stderr, rep.summary_text)
                         return 2
-            code = (
-                emit_c(
-                    checked,
-                    line_directives=getattr(args, "line_directives", False),
-                    source_label=args.source.as_posix(),
+                    if args.cmd == "emit-c":
+                        from .builder import emit_c_via_lean
+
+                        lean_verified_c_text = emit_c_via_lean(
+                            src_text,
+                            line_directives=getattr(args, "line_directives", False),
+                            source_label=args.source.as_posix(),
+                            workspace_hint=args.source.resolve().parent,
+                        )
+                elif args.cmd == "emit-c":
+                    from .builder import emit_c_via_lean
+
+                    lean_verified_c_text = emit_c_via_lean(
+                        src_text,
+                        line_directives=getattr(args, "line_directives", False),
+                        source_label=args.source.as_posix(),
+                        workspace_hint=args.source.resolve().parent,
+                    )
+            if args.cmd == "emit-c":
+                code = (
+                    lean_verified_c_text
+                    if lean_verified_c_text is not None
+                    else emit_c(
+                        checked,
+                        line_directives=getattr(args, "line_directives", False),
+                        source_label=args.source.as_posix(),
+                    )
                 )
-                if args.cmd == "emit-c"
-                else emit_rust(checked, extern_c_abi=getattr(args, "ffi_c", False))
-            )
+            else:
+                code = emit_rust(checked, extern_c_abi=getattr(args, "ffi_c", False))
             if args.output:
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(code, encoding="utf-8")

@@ -17,7 +17,7 @@ from zsc.audit import (
     find_lean_toolchain,
     strip_lean_comments,
 )
-from zsc.builder import build_project, discover_default_sources, sha256_text
+from zsc.builder import LEAN_CORE_ASSETS, build_project, discover_default_sources, ensure_zensin_exe, load_manifest, resolve_project_layout, sha256_text
 from zsc.codegen_c import emit_c
 from zsc.codegen_lean import emit_lean_spec
 from zsc.codegen_py import load_python_module
@@ -105,6 +105,130 @@ LEAN_BUILTINS = {
 }
 
 
+def _strip_lean_comments_and_literals(text: str) -> str:
+    """Single-pass Lean 4 comment (`--`, nested `/- ... -/`), string (`"..."`, `s!"...{e}..."`),
+    and character literal (`'('`, `'\\n'`) scrubber so quotes inside comments and comment
+    tokens inside strings never confuse each other.
+    """
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    comment_depth = 0
+    interp_brace_stack: list[int] = []
+    in_normal_str = False
+    in_interp_str = False
+
+    while i < n:
+        ch = text[i]
+
+        if comment_depth > 0:
+            if ch == "/" and i + 1 < n and text[i + 1] == "-":
+                comment_depth += 1
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "-" and i + 1 < n and text[i + 1] == "/":
+                comment_depth -= 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+
+        if in_normal_str:
+            if ch == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                out.append('"')
+                in_normal_str = False
+                i += 1
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+
+        if in_interp_str:
+            if ch == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "{":
+                interp_brace_stack.append(1)
+                in_interp_str = False
+                out.append("{")
+                i += 1
+                continue
+            if ch == '"':
+                out.append('"')
+                in_interp_str = False
+                i += 1
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "-":
+            comment_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+
+        if interp_brace_stack:
+            if ch == "{":
+                interp_brace_stack[-1] += 1
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "}":
+                interp_brace_stack[-1] -= 1
+                out.append("}")
+                if interp_brace_stack[-1] == 0:
+                    interp_brace_stack.pop()
+                    in_interp_str = True
+                i += 1
+                continue
+
+        if ch == "s" and i + 2 < n and text[i + 1] == "!" and text[i + 2] == '"':
+            prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+            if not prev_is_ident:
+                out.append('s!"')
+                in_interp_str = True
+                i += 3
+                continue
+
+        if ch == '"':
+            out.append('"')
+            in_normal_str = True
+            i += 1
+            continue
+
+        if ch == "'":
+            prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] in ("_", "'"))
+            if not prev_is_ident:
+                if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                    out.append("'  '")
+                    i += 4
+                    continue
+                if i + 2 < n and text[i + 1] != "\n" and text[i + 2] == "'":
+                    out.append("' '")
+                    i += 3
+                    continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
 class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -121,20 +245,36 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "lean/Zensin/Generated/ must not exist; generated specs belong in gitignored build/lean/Gen/!",
         )
         runtime_dir = ROOT_DIR / "zsc" / "lean_runtime"
-        self.assertEqual(
-            (runtime_dir / "Tactics.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
-            (LEAN_DIR / "Zensin" / "Tactics.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
-        )
-        self.assertEqual(
-            (runtime_dir / "AxiomAudit.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
-            (LEAN_DIR / "Zensin" / "AxiomAudit.lean").read_text(encoding="utf-8").replace("\r\n", "\n"),
-        )
+        bundled_zsc = ROOT_DIR / "editors" / "vscode-zensin" / "bundled" / "zsc"
+        bundled_runtime = bundled_zsc / "lean_runtime"
+
+        for lean_asset in LEAN_CORE_ASSETS:
+            canon_text = (LEAN_DIR / "Zensin" / lean_asset).read_text(encoding="utf-8").replace("\r\n", "\n")
+            self.assertEqual(
+                (runtime_dir / lean_asset).read_text(encoding="utf-8").replace("\r\n", "\n"),
+                canon_text,
+                f"zsc/lean_runtime/{lean_asset} is out of sync with lean/Zensin/{lean_asset}",
+            )
+            self.assertEqual(
+                (bundled_runtime / lean_asset).read_text(encoding="utf-8").replace("\r\n", "\n"),
+                canon_text,
+                f"bundled lean_runtime/{lean_asset} is out of sync with lean/Zensin/{lean_asset}",
+            )
+
         self.assertEqual(
             (runtime_dir / "lean-toolchain").read_text(encoding="utf-8").strip(),
             (ROOT_DIR / "lean-toolchain").read_text(encoding="utf-8").strip(),
         )
+        self.assertEqual(
+            (bundled_runtime / "lean-toolchain").read_text(encoding="utf-8").strip(),
+            (ROOT_DIR / "lean-toolchain").read_text(encoding="utf-8").strip(),
+        )
 
-        bundled_zsc = ROOT_DIR / "editors" / "vscode-zensin" / "bundled" / "zsc"
+        # Architectural TCB Firewall: `zsc/builder.py` must NOT import Python `codegen_c` or `codegen_lean`!
+        builder_py_src = (ROOT_DIR / "zsc" / "builder.py").read_text(encoding="utf-8")
+        self.assertNotIn("codegen_c", builder_py_src, "zsc/builder.py must not import Python codegen_c!")
+        self.assertNotIn("codegen_lean", builder_py_src, "zsc/builder.py must not import Python codegen_lean!")
+
         for py_file in sorted((ROOT_DIR / "zsc").glob("*.py")):
             self.assertEqual(
                 (bundled_zsc / py_file.name).read_text(encoding="utf-8").replace("\r\n", "\n"),
@@ -162,7 +302,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             if lf.name == "lakefile.lean":
                 continue
             with self.subTest(lean_file=str(lf.relative_to(ROOT_DIR))):
-                clean = strip_lean_comments(lf.read_text(encoding="utf-8"))
+                clean = _strip_lean_comments_and_literals(lf.read_text(encoding="utf-8"))
 
                 # 1. Every local `import Foo.Bar` resolves inside `{lean/, proofs/, build/lean/}`
                 for imp_m in re.finditer(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean):
@@ -174,7 +314,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                         f"Broken Lean import '{imp_name}' in {lf}",
                     )
 
-                # 2. Balanced `( ... )` and `[ ... ]` delimiters
+                # 2. Balanced `( ... )` and `[ ... ]` delimiters (outside comments & string/char literals)
                 stack = []
                 pairs = {")": "(", "]": "["}
                 for ch in clean:
@@ -626,11 +766,53 @@ def mockExt : ExtOracle := fun fnName args st =>
 
                 with tempfile.TemporaryDirectory() as tmpdir:
                     tmp = Path(tmpdir)
+                    zs_file = tmp / "csmith_prog.zs"
+                    zs_text = print_program(prog)
+                    zs_file.write_text(zs_text, encoding="utf-8")
+
                     cf = tmp / "s.c"
                     ce = tmp / "s_c.exe"
                     cf.write_text(emit_c(checked) + "\n#include <stdio.h>\n#include <inttypes.h>\n" + main_c, encoding="utf-8")
                     subprocess.run([GCC_BIN, "-std=c11", "-O2", str(cf), "-o", str(ce)], check=True, capture_output=True)
                     c_out = subprocess.run([str(ce)], check=True, capture_output=True, text=True).stdout.strip()
+
+                    # Also compile & run C11 emitted directly by Lean 4 (`lake exe zensin emit-c-preview`)!
+                    toolchain = find_lean_toolchain()
+                    self.assertIsNotNone(toolchain)
+                    assert toolchain is not None
+                    zensin_exe, exe_err = ensure_zensin_exe(toolchain[0], resolve_project_layout(ROOT_DIR))
+                    self.assertIsNotNone(zensin_exe, exe_err)
+                    assert zensin_exe is not None
+                    lean_c_src = subprocess.run(
+                        [str(zensin_exe), "emit-c-preview", str(zs_file)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                    ).stdout
+                    self.assertIn("emitted directly by Lean 4 (Zensin.CompileC)", lean_c_src)
+                    lcf = tmp / "s_lean.c"
+                    lce = tmp / "s_lean.exe"
+                    lcf.write_text(lean_c_src + "\n#include <stdio.h>\n#include <inttypes.h>\n" + main_c, encoding="utf-8")
+                    subprocess.run(
+                        [
+                            GCC_BIN,
+                            "-std=c11",
+                            "-Wall",
+                            "-Wextra",
+                            "-Werror",
+                            "-Wno-type-limits",
+                            "-Wno-tautological-compare",
+                            "-pedantic",
+                            "-O2",
+                            str(lcf),
+                            "-o",
+                            str(lce),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    lean_c_out = subprocess.run([str(lce)], check=True, capture_output=True, text=True).stdout.strip()
 
                     rf = tmp / "s.rs"
                     ro = tmp / "s.o"
@@ -645,7 +827,106 @@ def mockExt : ExtOracle := fun fnName args st =>
                     rs_out = subprocess.run([str(rexe)], check=True, capture_output=True, text=True).stdout.strip()
 
                 self.assertEqual(expected, c_out)
+                self.assertEqual(expected, lean_c_out)
                 self.assertEqual(expected, rs_out)
+
+    @unittest.skipIf(GCC_BIN is None, "gcc missing")
+    def test_milestone_b_lake_exe_zensin_cli_and_lean_emitted_c11_execution(self) -> None:
+        """Milestone B End-to-End Gate:
+        1. Invokes `lake exe zensin` directly (`check` + `build`) with zero Python in the loop,
+           verifying negative semantic rejections (`a < b < c`, bare function copy, uninitialized read)
+           and hard quarantine when an obligation fails.
+        2. Verifies `zsc build` emits `build/c/*.c` directly through Lean 4 (`Zensin.CompileC.emitVerifiedC11`)
+           with `tcb_engine == 'lean4-zensin'`, and executes the Lean-emitted `trap_dispatch.c`
+           (including `#fn` function-pointer typedefs and `#local` / `#mem[i]` lenses) natively under
+           `gcc -std=c11 -Wall -Wextra -Werror -pedantic -O2`, matching Python simulation!
+        """
+        toolchain = find_lean_toolchain()
+        self.assertIsNotNone(toolchain)
+        assert toolchain is not None
+        lake_bin, _ = toolchain
+
+        # 1. Direct `lake exe zensin check` on `examples/trap_dispatch.zs`
+        chk = subprocess.run(
+            [str(lake_bin), "exe", "zensin", "check", "examples/trap_dispatch.zs"],
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(chk.returncode, 0, f"`lake exe zensin check` failed:\n{chk.stdout}\n{chk.stderr}")
+        self.assertIn("OK: examples/trap_dispatch.zs", chk.stdout)
+
+        # 2. Negative parser/sema rejections inside Lean's `Parser.lean` & `Sema.lean`
+        bad_cases = (
+            ("fn bad(x: u64) -> bool {\n    return 1 < x < 10\n}\n", "Chained comparison"),
+            ("fn h(x: u64) -> u64 { return x }\nfn bad() -> u64 {\n    let f = h\n    return 0\n}\n", "cannot be copied"),
+            ("fn bad() -> u64 {\n    let x: u64\n    return x\n}\n", "before definite assignment"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            for idx, (bad_src, expected_err) in enumerate(bad_cases):
+                bf = tmp / f"bad_{idx}.zs"
+                bf.write_text(bad_src, encoding="utf-8")
+                bproc = subprocess.run(
+                    [str(lake_bin), "exe", "zensin", "check", str(bf)],
+                    cwd=str(ROOT_DIR),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertNotEqual(bproc.returncode, 0)
+                self.assertIn(expected_err, bproc.stdout + bproc.stderr)
+
+        # 3. Force a fresh `build_project` on `trap_dispatch.zs` & `frame_allocator.zs` and verify
+        #    Lean 4 `Zensin.CompileC` provenance + `gcc -std=c11 -Wall -Wextra -Werror -pedantic -O2` execution!
+        td_zs = EXAMPLES_DIR / "trap_dispatch.zs"
+        fa_zs = EXAMPLES_DIR / "frame_allocator.zs"
+        bsum = build_project([td_zs, fa_zs], force=True)
+        self.assertTrue(bsum.all_verified, [r.error_message for r in bsum.results])
+        mf = load_manifest(BUILD_DIR / "manifest.json")
+        self.assertEqual(mf.get("tcb_engine"), "lean4-zensin")
+        self.assertEqual(mf["modules"]["TrapDispatch"].get("tcb_engine"), "lean4-zensin")
+
+        td_c_path = BUILD_DIR / "c" / "trap_dispatch.c"
+        td_c_text = td_c_path.read_text(encoding="utf-8")
+        self.assertIn("emitted directly by Lean 4 (Zensin.CompileC)", td_c_text)
+        self.assertIn("typedef uint64_t (*zs_fnptr_0_t)(uint64_t, uint64_t);", td_c_text)
+
+        py_td = load_python_module(analyze(parse(td_zs.read_text(encoding="utf-8"))))
+        py_td.reset_all_mem()
+        py_vals = [
+            py_td.dispatch_syscall(0, 40, 2),
+            py_td.dispatch_syscall(1, 0xFF00, 0x0FF0),
+            py_td.dispatch_syscall(2, 10, 25),
+            py_td.dispatch_syscall(99, 1, 2),
+            *list(py_td.syscall_stats),
+        ]
+
+        c_driver = (
+            td_c_text
+            + "\n#include <stdio.h>\n#include <inttypes.h>\n"
+            + "int main(void) {\n"
+            + "    uint64_t r0 = dispatch_syscall(0ULL, 40ULL, 2ULL);\n"
+            + "    uint64_t r1 = dispatch_syscall(1ULL, 0xFF00ULL, 0x0FF0ULL);\n"
+            + "    uint64_t r2 = dispatch_syscall(2ULL, 10ULL, 25ULL);\n"
+            + "    uint64_t r3 = dispatch_syscall(99ULL, 1ULL, 2ULL);\n"
+            + '    printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\\n",\n'
+            + "           r0, r1, r2, r3, syscall_stats[0], syscall_stats[1], syscall_stats[2], syscall_stats[3]);\n"
+            + "    return 0;\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cf = Path(tmpdir) / "td.c"
+            ce = Path(tmpdir) / "td.exe"
+            cf.write_text(c_driver, encoding="utf-8")
+            subprocess.run(
+                [GCC_BIN, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", str(cf), "-o", str(ce)],
+                check=True,
+                capture_output=True,
+            )
+            c_vals = [int(tok) for tok in subprocess.run([str(ce)], check=True, capture_output=True, text=True).stdout.strip().split()]
+        self.assertEqual(py_vals, c_vals)
 
 
 if __name__ == "__main__":

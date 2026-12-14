@@ -15,12 +15,6 @@ import Zensin.AST
 
 namespace Zensin
 
-/-- Bind formal parameter names to runtime argument values left-to-right. -/
-def bindParamList {α : Type} : List String → List α → String → Option α
-  | [], _, _ => none
-  | _, [], _ => none
-  | p :: ps, v :: vs, x => if x == p then some v else bindParamList ps vs x
-
 /-- Machine execution state across inter-procedural calls:
     - `curFrame` : current active stack-frame depth (`0` at module entry).
     - `frames`   : addressable stack-frame variable slots (`#x` creates `.frameLocal fid x`).
@@ -408,6 +402,7 @@ def execStmt (mod : ModuleIR) (ext : ExtOracle) (fuel : Nat) (s : State) (st : S
     ExecOutcome :=
   match st with
   | .skip => .next s
+  | .srcLine _ => .next s
   | .seq s1 s2 =>
       match execStmt mod ext fuel s s1 with
       | .next sMid      => execStmt mod ext fuel sMid s2

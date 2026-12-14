@@ -1347,6 +1347,8 @@ class ZensinLanguageServer:
         return None
 
     def _handle_preview_verified_c(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        from .builder import emit_c_via_lean
+
         uri = params.get("uri", "")
         state = self._get_or_load_doc(uri)
         if state is None or state.checked is None:
@@ -1354,11 +1356,28 @@ class ZensinLanguageServer:
                 "verified": False,
                 "cSource": "/* Cannot emit C11 preview: fix syntax or semantic errors in .zs first. */\n",
             }
-        c_body = emit_c(state.checked)
         la = state.lean_audit
         # Strict Truth Rule: NEVER label C11 output as Lean 4 Kernel Verified unless
         # the real Lean 4 kernel actually ran and verified the module (even when 0 obligations)!
         is_kernel_verified = bool(la is not None and la.passed and la.kernel_verified)
+
+        c_body: Optional[str] = None
+        zs_disk = uri_to_path(uri)
+        if is_kernel_verified and zs_disk is not None and zs_disk.is_file():
+            _, layout, _, _, _ = self._resolve_project_and_paths(uri)
+            built_c = layout.build_dir / "c" / f"{zs_disk.stem}.c"
+            if built_c.is_file() and sha256_file(zs_disk) == sha256_text(state.text):
+                c_body = built_c.read_text(encoding="utf-8")
+        if c_body is None:
+            zs_text = (
+                grow_source(state.text)
+                if (zs_disk is not None and zs_disk.suffix.lower() == ".zsg")
+                else state.text
+            )
+            c_body = emit_c_via_lean(zs_text, workspace_hint=self.workspace_root)
+        if c_body is None:
+            is_kernel_verified = False
+            c_body = emit_c(state.checked)
         if is_kernel_verified:
             banner = (
                 "/* =========================================================================\n"

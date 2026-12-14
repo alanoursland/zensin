@@ -1,6 +1,10 @@
 import Zensin.AST
+import Zensin.CLowering
 import Zensin.CoreSemantics
 import Zensin.VCGen
 import Zensin.CompileC
+import Zensin.Parser
+import Zensin.Sema
+import Zensin.EmitLean
 import Zensin.Tactics
 import Zensin.AxiomAudit
