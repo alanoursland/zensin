@@ -449,6 +449,119 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertFalse(r_restored.cache_hit)
             self.assertTrue(c_out.is_file())
 
+    def test_public_import_transitive_tracking_and_standalone_audit_consistency(self) -> None:
+        """Regression test (Review Round 4 Findings #1 & #2):
+        1. `public import` chains (`PubConsumer -> public import MidPub -> public import DeepPub`)
+           must be included in `proof_sha256` so modifying `DeepPub.lean` invalidates cache and
+           quarantines `pub_consumer.c`.
+        2. Standalone `generate_audit_report(..., proof_file=proofs/PubConsumer.lean)` must audit
+           every transitive helper module (`DeepPub`), catching metaprogram-injected axioms even
+           when unused by `PubConsumer`.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "pub_import_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            zs_file = proj / "src" / "pub_consumer.zs"
+            zs_file.write_text(
+                "fn mask_three(x: u64) -> (r: u64)\nwhere (r <= 3) {\n    return x & 3\n}\n",
+                encoding="utf-8",
+            )
+            deep_lean = proj / "proofs" / "DeepPub.lean"
+            clean_deep = (
+                "module\n"
+                "public import Std.Tactic.BVDecide\n\n"
+                "@[expose] public section\n"
+                "namespace DeepPub\n"
+                "theorem mask3_le (x : BitVec 64) : ((x &&& 3#64) <= 3#64) = true := by\n"
+                "  bv_decide\n"
+                "end DeepPub\n"
+                "end\n"
+            )
+            deep_lean.write_text(clean_deep, encoding="utf-8")
+
+            mid_lean = proj / "proofs" / "MidPub.lean"
+            mid_lean.write_text(
+                "module\n"
+                "public import DeepPub\n\n"
+                "@[expose] public section\n"
+                "namespace MidPub\n"
+                "theorem mid_forward (x : BitVec 64) : ((x &&& 3#64) <= 3#64) = true :=\n"
+                "  DeepPub.mask3_le x\n"
+                "end MidPub\n"
+                "end\n",
+                encoding="utf-8",
+            )
+
+            consumer_proof = proj / "proofs" / "PubConsumer.lean"
+            consumer_proof.write_text(
+                "import Std.Tactic.BVDecide\n"
+                "import MidPub\n"
+                "import Gen.PubConsumer\n\n"
+                "namespace Proofs.PubConsumer\n"
+                "open Gen.PubConsumer\n\n"
+                "theorem mask_three_ob_0_proof : Gen.PubConsumer.mask_three_ob_0_Prop := by\n"
+                "  intro x\n"
+                "  exact MidPub.mid_forward x\n\n"
+                "end Proofs.PubConsumer\n",
+                encoding="utf-8",
+            )
+
+            # 1. Clean build passes and second run hits cache
+            r1 = build_single_module(zs_file)
+            self.assertTrue(r1.verified, r1.error_message)
+            c_out = proj / "build" / "c" / "pub_consumer.c"
+            self.assertTrue(c_out.is_file())
+
+            r2 = build_single_module(zs_file)
+            self.assertTrue(r2.verified)
+            self.assertTrue(r2.cache_hit)
+
+            # 2. Inject an UNUSED spoofed axiom into 2-hop `DeepPub.lean` (reached via `public import`)!
+            spoofed_deep = (
+                "module\n"
+                "public import Lean\n"
+                "public import Std.Tactic.BVDecide\n\n"
+                "@[expose] public section\n"
+                "namespace DeepPub\n"
+                "run_cmd Lean.Elab.Command.liftCoreM do\n"
+                "  let d := Lean.Declaration.axiomDecl {\n"
+                "    name := `DeepPub.sneaky_spoof._native.bv_decide.ax_1_5\n"
+                "    levelParams := []\n"
+                "    type := Lean.mkConst ``True\n"
+                "    isUnsafe := false\n"
+                "  }\n"
+                "  Lean.addDecl d\n\n"
+                "def unused_witness : True := DeepPub.sneaky_spoof._native.bv_decide.ax_1_5\n\n"
+                "theorem mask3_le (x : BitVec 64) : ((x &&& 3#64) <= 3#64) = true := by\n"
+                "  bv_decide\n"
+                "end DeepPub\n"
+                "end\n"
+            )
+            deep_lean.write_text(spoofed_deep, encoding="utf-8")
+
+            # 3. `zsc build` MUST miss cache (`public import` hash changed!), reject `DeepPub`, and quarantine C!
+            r_spoof = build_single_module(zs_file)
+            self.assertFalse(r_spoof.cache_hit, "`public import` modification falsely hit manifest cache!")
+            self.assertFalse(r_spoof.verified)
+            self.assertIn("DeepPub.sneaky_spoof._native.bv_decide.ax_1_5", r_spoof.unauthorized_axioms)
+            self.assertFalse(c_out.exists())
+
+            # 4. Standalone `generate_audit_report(..., proof_file=consumer_proof)` MUST ALSO reject `DeepPub`!
+            checked = analyze(parse(zs_file.read_text(encoding="utf-8")))
+            standalone_rep = generate_audit_report(checked, str(zs_file), proof_file=consumer_proof)
+            self.assertIsNotNone(standalone_rep.lean_audit)
+            assert standalone_rep.lean_audit is not None
+            self.assertFalse(
+                standalone_rep.lean_audit.passed,
+                "Standalone proof audit failed to inspect transitive `public import` dependency `DeepPub`!",
+            )
+            self.assertIn(
+                "DeepPub.sneaky_spoof._native.bv_decide.ax_1_5",
+                standalone_rep.lean_audit.unauthorized_axioms,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

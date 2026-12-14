@@ -1767,6 +1767,9 @@ def emit_lean_gate(
             f"import {spec_mod}",
         ]
     )
+    for dep_mod in extra_proof_modules:
+        if dep_mod and dep_mod != authored_proof_import and dep_mod != spec_mod:
+            lines.append(f"import {dep_mod}")
     if authored_proof_import:
         lines.append(f"import {authored_proof_import}")
     lines.extend(

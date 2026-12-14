@@ -1089,9 +1089,10 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
             self.assertTrue(ver["kernelVerified"])
 
     def test_extension_lean_toolchain_probe_executes_lake_version(self) -> None:
-        """Regression test (Review Round 3 Finding #3): `hasUsableLeanToolchain` in `extension.ts`
-        must execute `lake --version` asynchronously rather than returning `true` merely because
-        `~/.elan/bin/lake(.exe)` exists on disk without an active or installed toolchain.
+        """Regression test (Review Round 3 Finding #3 & Round 4 Finding #3):
+        `hasUsableLeanToolchain` in `extension.ts` must execute `lake --version` asynchronously
+        AND verify the reported Lean version matches the workspace's pinned `lean-toolchain`
+        (rejecting both empty `elan` shims and mismatched Lean versions).
         """
         node_bin = shutil.which("node")
         if node_bin is None:
@@ -1106,22 +1107,38 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
             "const Module = require('module');\n"
             "const origLoad = Module._load;\n"
             "let mockShouldSucceed = false;\n"
+            "let mockStdout = '';\n"
             "Module._load = function(req, parent, isMain) {\n"
             "  if (req === 'vscode') return {};\n"
             "  if (req === 'vscode-languageclient/node') return { LanguageClient: class {} };\n"
             "  if (req === './auditTreeView' || req === './proofBridge') return {};\n"
-            "  if (req === 'fs') return { existsSync: () => true, promises: { readdir: async () => [] } };\n"
+            "  if (req === 'fs') return {\n"
+            "    existsSync: () => true,\n"
+            "    promises: {\n"
+            "      readdir: async () => [],\n"
+            "      readFile: async () => 'leanprover/lean4:v4.36.0\\n'\n"
+            "    }\n"
+            "  };\n"
             "  if (req === 'child_process') return {\n"
-            "    execFile: (_cmd, _args, _opts, cb) => cb(mockShouldSucceed ? null : new Error('no toolchain'))\n"
+            "    execFile: (_cmd, _args, _opts, cb) => cb(mockShouldSucceed ? null : new Error('no toolchain'), mockStdout, '')\n"
             "  };\n"
             "  return origLoad.apply(this, arguments);\n"
             "};\n"
             f"const ext = require({json.dumps(str(ext_js_path))});\n"
             "(async () => {\n"
-            "  const rFail = await ext.hasUsableLeanToolchain();\n"
+            "  // 1. Empty elan proxy (exit error) -> false\n"
+            "  const rNoToolchain = await ext.hasUsableLeanToolchain('/fake/ws');\n"
+            "  // 2. Installed Lake, but WRONG Lean version (4.12.0 vs pinned 4.36.0) -> false!\n"
             "  mockShouldSucceed = true;\n"
-            "  const rPass = await ext.hasUsableLeanToolchain();\n"
-            "  if (rFail !== false || rPass !== true) { process.exit(1); }\n"
+            "  mockStdout = 'Lake version 5.0.0 (Lean version 4.12.0)\\n';\n"
+            "  const rWrongVersion = await ext.hasUsableLeanToolchain('/fake/ws');\n"
+            "  // 3. Installed Lake matching pinned Lean version 4.36.0 -> true!\n"
+            "  mockStdout = 'Lake version 5.0.0 (Lean version 4.36.0)\\n';\n"
+            "  const rMatchingVersion = await ext.hasUsableLeanToolchain('/fake/ws');\n"
+            "  if (rNoToolchain !== false || rWrongVersion !== false || rMatchingVersion !== true) {\n"
+            "    console.error({ rNoToolchain, rWrongVersion, rMatchingVersion });\n"
+            "    process.exit(1);\n"
+            "  }\n"
             "})().catch((e) => { console.error(e); process.exit(1); });\n"
         )
         proc = subprocess.run([node_bin, "-e", probe_script], capture_output=True, text=True)

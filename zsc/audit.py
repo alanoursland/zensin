@@ -146,25 +146,94 @@ def strip_lean_comments(text: str) -> str:
     return "".join(chars)
 
 
+LEAN_IMPORT_RE = re.compile(
+    r"(?m)(?:^|(?<=;))[ \t]*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.]+))"
+)
+
+
 def _normalize_newlines(s: str) -> str:
     return s.replace("\r\n", "\n").strip()
 
 
 def strip_lean_import_decls(raw: str) -> Tuple[List[str], str]:
-    """Extracts all non-comment top-level `import <Module>` names from `raw` and blanks out ONLY
-    the `import <Module>` tokens themselves (preserving leading `/- ... -/`, trailing `-- ...`,
-    multi-line `/- ... -/` comments, and exact line numbers).
+    """Extracts all non-comment top-level Lean `import` module names from `raw` (including
+    `public import`, `meta import`, `public meta import`, `import all`, and `;`-separated imports)
+    and blanks out ONLY the import statement tokens themselves (preserving comments & line numbers).
     """
     clean = strip_lean_comments(raw)
     chars = list(raw)
     imports: List[str] = []
-    for m in re.finditer(r"(?m)^[ \t]*(?P<stmt>import\s+(?P<mod>[A-Za-z0-9_.]+))", clean):
+    for m in LEAN_IMPORT_RE.finditer(clean):
         imp_name = m.group("mod")
         imports.append(imp_name)
         for idx in range(m.start("stmt"), m.end("stmt")):
             if chars[idx] != "\n":
                 chars[idx] = " "
     return imports, "".join(chars)
+
+
+def collect_workspace_proof_deps(
+    primary_file: Path,
+    lean_root: Path,
+    *,
+    skip_modules: FrozenSet[str] = frozenset(),
+) -> Tuple[Tuple[str, ...], List[Tuple[int, str]]]:
+    """Transitively discovers all local workspace `.lean` helper modules imported by `primary_file`
+    (supporting `import`, `public import`, `meta import`, `import all`) and collects any forbidden
+    surface tokens (`sorry`, `sorryAx`, `admit`, `axiom`) inside those helper files.
+    """
+    resolved_primary = primary_file.resolve()
+    resolved_root = lean_root.resolve()
+    search_bases = (
+        resolved_root / "proofs",
+        resolved_root.parent.parent / "proofs"
+        if resolved_root.name == "lean"
+        else resolved_root / "proofs",
+        resolved_root,
+        resolved_root / "build" / "lean",
+        resolved_root / "lean",
+        resolved_primary.parent,
+    )
+    skip_pkgs = {"Std", "Init", "Lean", "Zensin", "Gen", "Gate"}
+
+    visited: set[Path] = set()
+    dep_modules: List[str] = []
+    dep_forbidden: List[Tuple[int, str]] = []
+    queue: List[Path] = [resolved_primary]
+
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited or not cur.is_file():
+            continue
+        visited.add(cur)
+        cur_raw = cur.read_text(encoding="utf-8")
+        cur_clean = strip_lean_comments(cur_raw)
+        if cur != resolved_primary:
+            for line_no, line in enumerate(cur_clean.splitlines(), start=1):
+                for bad in ("sorry", "sorryAx", "admit", "axiom"):
+                    if re.search(rf"\b{bad}\b", line):
+                        dep_forbidden.append((line_no, bad))
+
+        cur_imps, _ = strip_lean_import_decls(cur_raw)
+        for imp in cur_imps:
+            if imp in skip_modules or imp.split(".", 1)[0] in skip_pkgs:
+                continue
+            imp_rel = Path(*imp.split(".")).with_suffix(".lean")
+            resolved_dep = next(
+                (
+                    (base / imp_rel).resolve()
+                    for base in search_bases
+                    if (base / imp_rel).is_file()
+                ),
+                None,
+            )
+            if resolved_dep is not None:
+                if imp not in dep_modules:
+                    dep_modules.append(imp)
+                if resolved_dep not in visited:
+                    queue.append(resolved_dep)
+
+    return tuple(dep_modules), dep_forbidden
 
 
 def _resolve_imported_spec_file(
@@ -273,7 +342,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 forbidden.append((line_no, bad))
 
     all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
-    imports = re.findall(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean)
+    imports, _ = strip_lean_import_decls(raw)
 
     ns_match = re.search(r"(?m)^\s*namespace\s+([A-Za-z0-9_.]+)", clean)
     suite_match = re.search(
@@ -300,6 +369,12 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
             )
         resolved_proof = proof_file.resolve()
         resolved_root = lean_root.resolve()
+        dep_mods, dep_forbidden = collect_workspace_proof_deps(
+            resolved_proof,
+            resolved_root,
+            skip_modules=frozenset({gen_imp_match}),
+        )
+        forbidden.extend(dep_forbidden)
         spec_file = _resolve_imported_spec_file(
             imports, gen_imp_match, resolved_proof.parent, resolved_root
         )
@@ -349,9 +424,21 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
         from .codegen_lean import emit_lean_gate
 
         proof_in_proofs_dir = resolved_proof.parent.name == "proofs" and resolved_proof.stem == mod_short
+        ws_dep_mods = [d for d in dep_mods if _is_workspace_import_resolvable(d, resolved_root)]
+        reconf_flags = ["-R"] if ws_dep_mods else []
         if proof_in_proofs_dir:
             b_proc = subprocess.run(
-                [str(lake_bin), "--dir", str(resolved_root), "build", "+Zensin.Tactics", "+Zensin.AxiomAudit", f"+{gen_imp_match}", f"+{mod_short}"],
+                [
+                    str(lake_bin),
+                    "build",
+                    *reconf_flags,
+                    "+Zensin.Tactics",
+                    "+Zensin.AxiomAudit",
+                    f"+{gen_imp_match}",
+                    f"+{mod_short}",
+                    *[f"+{d}" for d in ws_dep_mods if d != mod_short],
+                ],
+                cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -374,26 +461,20 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 gate_module=f"__AuditGate_{mod_short}",
                 authored_proof_import=mod_short,
                 authored_proof_namespaces=authored_ns_list,
+                extra_proof_modules=tuple(ws_dep_mods),
             )
         else:
-            extra_ws_imps = [
-                imp
-                for imp in imports
-                if imp != gen_imp_match
-                and imp not in ("Zensin.Tactics", "Zensin.AxiomAudit")
-                and _is_workspace_import_resolvable(imp, resolved_root)
-            ]
             b_proc = subprocess.run(
                 [
                     str(lake_bin),
-                    "--dir",
-                    str(resolved_root),
                     "build",
+                    *reconf_flags,
                     "+Zensin.Tactics",
                     "+Zensin.AxiomAudit",
                     f"+{gen_imp_match}",
-                    *[f"+{imp}" for imp in extra_ws_imps],
+                    *[f"+{imp}" for imp in ws_dep_mods],
                 ],
+                cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -414,6 +495,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 gate_module=f"__AuditGate_{mod_short}",
                 authored_proof_import="__InlineProof",
                 authored_proof_namespaces=authored_ns_list,
+                extra_proof_modules=tuple(ws_dep_mods),
             ).replace("import __InlineProof\n", "").replace("(some `__InlineProof)", "none")
             merged_imps: List[str] = [
                 "Std.Tactic.BVDecide",
@@ -421,7 +503,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 "Zensin.AxiomAudit",
                 gen_imp_match,
             ]
-            for imp in imports:
+            for imp in [*imports, *ws_dep_mods]:
                 if imp not in merged_imps:
                     merged_imps.append(imp)
             imp_header = "\n".join(f"import {imp}" for imp in merged_imps)
@@ -429,7 +511,8 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
             _, gate_body_no_imps = strip_lean_import_decls(inline_gate)
             gate_harness = imp_header + "\n\n" + raw_body + "\n\n" + gate_body_no_imps
         axiom_proc = subprocess.run(
-            [str(lake_bin), "--dir", str(resolved_root), "env", str(lean_bin), "--stdin"],
+            [str(lake_bin), "env", str(lean_bin), "--stdin"],
+            cwd=str(resolved_root),
             input=gate_harness,
             capture_output=True,
             text=True,
@@ -499,6 +582,13 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
 
     resolved_proof = proof_file.resolve()
     resolved_root = lean_root.resolve()
+    dep_mods_full, dep_forbidden_full = collect_workspace_proof_deps(
+        resolved_proof,
+        resolved_root,
+        skip_modules=frozenset({spec_ns}),
+    )
+    forbidden.extend(dep_forbidden_full)
+    ws_dep_mods_full = [d for d in dep_mods_full if _is_workspace_import_resolvable(d, resolved_root)]
 
     # 1. Anti-Stale-Proof Gate: verify the imported `<SpecNs>.lean` file matches the live `.zs` AST!
     spec_file = _resolve_imported_spec_file(imports, spec_ns, resolved_proof.parent, resolved_root)
@@ -569,10 +659,11 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
         check_lines.append(
             f"theorem __zsc_gate_ob_{idx} : {spec_ns}.{ob.id}_Prop := {proof_ns}.{ob.id}{ob_suffix}"
         )
-    check_lines.append(
-        f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditTarget ``{verified_sym} true"
-    )
-    trailer = "\n".join(check_lines) + "\n"
+    for dmod in ws_dep_mods_full:
+        check_lines.append(
+            "#eval show Lean.Meta.MetaM Unit from do "
+            f"let _ ← Zensin.AxiomAudit.verifyModuleAxioms `{dmod} true; pure ()"
+        )
 
     lake_mod_name: Optional[str] = None
     try:
@@ -581,11 +672,24 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
     except ValueError:
         lake_mod_name = None
 
+    mod_arg_full = f"(some `{lake_mod_name})" if lake_mod_name else "none"
+    check_lines.append(
+        f"#eval show Lean.Meta.MetaM Unit from Zensin.AxiomAudit.cliAuditGate ``{verified_sym} {mod_arg_full} true"
+    )
+    trailer = "\n".join(check_lines) + "\n"
+
     try:
         if lake_mod_name is not None:
             mod_name = lake_mod_name
             build_proc = subprocess.run(
-                [str(lake_bin), "--dir", str(resolved_root), "build", "+Zensin.AxiomAudit", f"+{mod_name}"],
+                [
+                    str(lake_bin),
+                    "build",
+                    "+Zensin.AxiomAudit",
+                    f"+{mod_name}",
+                    *[f"+{d}" for d in ws_dep_mods_full if d != mod_name],
+                ],
+                cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -601,9 +705,13 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                     kernel_error=f"`lake build {mod_name}` failed (exit {build_proc.returncode}):\n{err_out}",
                 )
 
-            harness_src = f"import Zensin.AxiomAudit\nimport {mod_name}\n\n{trailer}"
+            dep_imp_lines = "".join(
+                f"import {d}\n" for d in ws_dep_mods_full if d != mod_name
+            )
+            harness_src = f"import Zensin.AxiomAudit\nimport {mod_name}\n{dep_imp_lines}\n{trailer}"
             axiom_proc = subprocess.run(
-                [str(lake_bin), "--dir", str(resolved_root), "env", str(lean_bin), "--stdin"],
+                [str(lake_bin), "env", str(lean_bin), "--stdin"],
+                cwd=str(resolved_root),
                 input=harness_src,
                 capture_output=True,
                 text=True,
@@ -612,16 +720,21 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
         else:
             # Always run `lake build` on `Zensin.AxiomAudit` and all workspace imports
             # so `.olean` artifacts are guaranteed fresh against `.lean` sources on disk.
-            ws_imports = [
-                imp
-                for imp in imports
-                if _is_workspace_import_resolvable(imp, resolved_root)
-            ]
+            ws_imports = list(
+                dict.fromkeys(
+                    [
+                        imp
+                        for imp in [*imports, *ws_dep_mods_full]
+                        if _is_workspace_import_resolvable(imp, resolved_root)
+                    ]
+                )
+            )
             targets_to_build = ["+Zensin.AxiomAudit"] + [
                 f"+{imp}" for imp in ws_imports if imp != "Zensin.AxiomAudit"
             ]
             b_proc = subprocess.run(
-                [str(lake_bin), "--dir", str(resolved_root), "build", *targets_to_build],
+                [str(lake_bin), "build", *targets_to_build],
+                cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -652,14 +765,13 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                     sib_proc = subprocess.run(
                         [
                             str(lake_bin),
-                            "--dir",
-                            str(resolved_root),
                             "env",
                             str(lean_bin),
                             str(sib_src),
                             "-o",
                             str(sib_out),
                         ],
+                        cwd=str(resolved_root),
                         capture_output=True,
                         text=True,
                         check=False,
@@ -678,7 +790,8 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 env_map = os.environ.copy()
                 if local_sibs:
                     lp_proc = subprocess.run(
-                        [str(lake_bin), "--dir", str(resolved_root), "env"],
+                        [str(lake_bin), "env"],
+                        cwd=str(resolved_root),
                         capture_output=True,
                         text=True,
                         check=False,
@@ -693,21 +806,32 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 else:
                     cmd = [
                         str(lake_bin),
-                        "--dir",
-                        str(resolved_root),
                         "env",
                         str(lean_bin),
                         "--stdin",
                     ]
 
-                # Insert `import Zensin.AxiomAudit` among top-level imports of `raw`
-                if not re.search(r"(?m)^\s*import\s+Zensin\.AxiomAudit\b", clean):
-                    harness_head = f"import Zensin.AxiomAudit\n{raw}"
+                # Insert `import Zensin.AxiomAudit` and any transitive dep imports among top-level imports of `raw`
+                extra_top_imps: List[str] = []
+                if "Zensin.AxiomAudit" not in imports:
+                    extra_top_imps.append("import Zensin.AxiomAudit")
+                for dmod in ws_dep_mods_full:
+                    if dmod not in imports:
+                        extra_top_imps.append(f"import {dmod}")
+                if extra_top_imps:
+                    first_imp = LEAN_IMPORT_RE.search(clean)
+                    ins_block = "\n".join(extra_top_imps) + "\n"
+                    if first_imp is not None:
+                        pos = first_imp.start("stmt")
+                        harness_head = raw[:pos] + ins_block + raw[pos:]
+                    else:
+                        harness_head = ins_block + raw
                 else:
                     harness_head = raw
                 harness_src = f"{harness_head}\n\n{trailer}"
                 axiom_proc = subprocess.run(
                     cmd,
+                    cwd=str(resolved_root),
                     input=harness_src,
                     capture_output=True,
                     text=True,

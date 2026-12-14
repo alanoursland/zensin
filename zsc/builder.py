@@ -479,7 +479,8 @@ def compute_transitive_proof_closure(
                     if re.search(rf"\b{bad}\b", line):
                         dep_forbidden.append((line_no, bad))
 
-        for imp in re.findall(r"(?m)^[ \t]*import\s+([A-Za-z0-9_.]+)", clean):
+        cur_imps, _ = strip_lean_import_decls(raw)
+        for imp in cur_imps:
             top_pkg = imp.split(".", 1)[0]
             if top_pkg in skip_pkgs:
                 continue
@@ -602,7 +603,7 @@ def _inspect_authored_proof_file(
     custom_overrides: List[str] = []
     authored_theorems: List[str] = []
     for m in re.finditer(
-        r"(?m)^\s*(?P<priv>private\s+)?(?:theorem|lemma)\s+(?P<name>[A-Za-z0-9_']+)\b",
+        r"(?m)^\s*(?:@\[[^\]]+\]\s*)*(?P<priv>private\s+)?(?:(?:public|protected|noncomputable)\s+)*(?:theorem|lemma)\s+(?P<name>[A-Za-z0-9_']+)\b",
         clean,
     ):
         tname = m.group("name")
@@ -1361,7 +1362,7 @@ def verify_in_memory_module(
     if has_proof:
         raw_proof = proof_cand.read_text(encoding="utf-8")
         extracted_imps, stripped_proof = strip_lean_import_decls(raw_proof)
-        for imp in extracted_imps:
+        for imp in [*extracted_imps, *local_ws_imports]:
             if imp == f"Gen.{mod_name}":
                 continue
             if imp not in merged_imports:
