@@ -20,6 +20,14 @@ from .sema import SemanticError, analyze
 from .verify_lite import verify_lite
 
 
+def _safe_write(stream, text: str) -> None:
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "utf-8"
+        stream.write(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def _to_lean_module_name(stem: str) -> str:
     parts = re.split(r"[^a-zA-Z0-9]+", stem)
     camel = "".join(p[:1].upper() + p[1:] for p in parts if p)
@@ -161,9 +169,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             else:
                 failed += 1
-                print(
-                    f"[QUARANTINED] {rel_s} -> {r.gate_module} FAILED:\n{r.error_message}",
-                    file=sys.stderr,
+                _safe_write(
+                    sys.stderr,
+                    f"[QUARANTINED] {rel_s} -> {r.gate_module} FAILED:\n{r.error_message}\n",
                 )
         return 1 if failed > 0 else 0
 
@@ -199,7 +207,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "audit":
             rep = generate_audit_report(checked, str(args.source), proof_file=args.proofs)
-            sys.stdout.write(rep.summary_text)
+            _safe_write(sys.stdout, rep.summary_text)
             if rep.lean_audit is not None and not rep.lean_audit.passed:
                 return 1
             return 0
@@ -272,7 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         ffi_c_rust=getattr(args, "ffi_c", False),
                     )
                     if not bres.verified:
-                        print(bres.error_message or "Lean 4 Gate failed.", file=sys.stderr)
+                        _safe_write(sys.stderr, (bres.error_message or "Lean 4 Gate failed.") + "\n")
                         return 2
                 elif total_obs > 0 or args.proofs is not None:
                     if args.proofs is None:
@@ -285,7 +293,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         return 2
                     rep = generate_audit_report(checked, str(args.source), proof_file=args.proofs)
                     if rep.lean_audit is not None and not rep.lean_audit.passed:
-                        sys.stderr.write(rep.summary_text)
+                        _safe_write(sys.stderr, rep.summary_text)
                         return 2
             code = (
                 emit_c(
@@ -332,7 +340,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         )
                         print(f"Wrote {proof_path}")
             else:
-                sys.stdout.write(spec_code)
+                _safe_write(sys.stdout, spec_code)
             return 0
 
     except (LexError, ParseError, SemanticError, GrowError) as err:

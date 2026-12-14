@@ -123,15 +123,20 @@ async function resolvePinnedLeanToolchain(
   return "";
 }
 
-function matchesLeanVersion(stdout: string, expectedVer: string): boolean {
+export function matchesLeanVersion(stdout: string, expectedVer: string): boolean {
   if (!expectedVer) {
     return true;
   }
-  const m = stdout.match(/Lean version\s+([^\s)]+)/i);
-  if (m) {
-    return m[1] === expectedVer || m[1].startsWith(`${expectedVer}-`);
+  const m = stdout.match(/Lean\s+\(?version\s+([^\s,)]+)/i);
+  if (!m) {
+    return false;
   }
-  return stdout.includes(expectedVer);
+  const reportedCore = m[1].split("+")[0];
+  const expectedCore = expectedVer.split("+")[0];
+  if (expectedCore.startsWith("nightly-")) {
+    return reportedCore === expectedCore || reportedCore.endsWith(`-${expectedCore}`);
+  }
+  return reportedCore === expectedCore;
 }
 
 export async function hasUsableLeanToolchain(

@@ -1033,6 +1033,23 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
         self.assertIn("/- header -/", stripped)
         self.assertIn("still inside comment -/", stripped)
 
+        mod_semi_sample = (
+            "/- doc -/\n"
+            "module\n"
+            "public import Lean; meta import Std.Tactic.BVDecide\n"
+            "import all Gen.Demo\n"
+            "@[expose] public section\n"
+            "public theorem t : True := trivial\n"
+            "end\n"
+        )
+        ms_imps, ms_stripped = strip_lean_import_decls(mod_semi_sample)
+        self.assertEqual(ms_imps, ["Lean", "Std.Tactic.BVDecide", "Gen.Demo"])
+        self.assertNotIn("module", ms_stripped)
+        self.assertNotIn(";", ms_stripped)
+        self.assertIn("/- doc -/", ms_stripped)
+        self.assertIn("@[expose] public section", ms_stripped)
+        self.assertEqual(len(ms_stripped.splitlines()), len(mod_semi_sample.splitlines()))
+
         with tempfile.TemporaryDirectory() as tmpdir:
             proj = Path(tmpdir) / "commented_imports_proj"
             (proj / "src").mkdir(parents=True)
@@ -1051,11 +1068,9 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
                 encoding="utf-8",
             )
             (proj / "proofs" / "CommentImp.lean").write_text(
-                "/- lead -/ import Lean -- metaprogramming API\n"
-                "import Std.Tactic.BVDecide /- bitvector SAT\n"
+                "/- lead -/ import Lean; import Std.Tactic.BVDecide /- bitvector SAT\n"
                 "   multi-line note -/\n"
-                "import BitOneHelper -- shared helper module\n"
-                "import Gen.CommentImp -- generated model\n\n"
+                "import BitOneHelper; import Gen.CommentImp -- generated model\n\n"
                 "namespace Proofs.CommentImp\n"
                 "open Gen.CommentImp\n\n"
                 "theorem low_bit_ob_0_proof : Gen.CommentImp.low_bit_ob_0_Prop := by\n"
@@ -1132,11 +1147,24 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
             "  mockShouldSucceed = true;\n"
             "  mockStdout = 'Lake version 5.0.0 (Lean version 4.12.0)\\n';\n"
             "  const rWrongVersion = await ext.hasUsableLeanToolchain('/fake/ws');\n"
-            "  // 3. Installed Lake matching pinned Lean version 4.36.0 -> true!\n"
+            "  // 3. Prerelease Lean version (4.36.0-rc1 vs stable pin 4.36.0) -> false!\n"
+            "  mockStdout = 'Lake version 5.0.0 (Lean version 4.36.0-rc1)\\n';\n"
+            "  const rPrereleaseMismatch = await ext.hasUsableLeanToolchain('/fake/ws');\n"
+            "  // 4. Installed Lake matching pinned Lean version 4.36.0 -> true!\n"
             "  mockStdout = 'Lake version 5.0.0 (Lean version 4.36.0)\\n';\n"
             "  const rMatchingVersion = await ext.hasUsableLeanToolchain('/fake/ws');\n"
-            "  if (rNoToolchain !== false || rWrongVersion !== false || rMatchingVersion !== true) {\n"
-            "    console.error({ rNoToolchain, rWrongVersion, rMatchingVersion });\n"
+            "  // 5. Explicit RC pin matches exact RC only\n"
+            "  const rExactRc = ext.matchesLeanVersion('Lake version 5.0.0 (Lean version 4.36.0-rc1)', '4.36.0-rc1');\n"
+            "  const rOtherRc = ext.matchesLeanVersion('Lake version 5.0.0 (Lean version 4.36.0-rc2)', '4.36.0-rc1');\n"
+            "  if (\n"
+            "    rNoToolchain !== false ||\n"
+            "    rWrongVersion !== false ||\n"
+            "    rPrereleaseMismatch !== false ||\n"
+            "    rMatchingVersion !== true ||\n"
+            "    rExactRc !== true ||\n"
+            "    rOtherRc !== false\n"
+            "  ) {\n"
+            "    console.error({ rNoToolchain, rWrongVersion, rPrereleaseMismatch, rMatchingVersion, rExactRc, rOtherRc });\n"
             "    process.exit(1);\n"
             "  }\n"
             "})().catch((e) => { console.error(e); process.exit(1); });\n"

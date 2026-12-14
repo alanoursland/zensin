@@ -3,7 +3,10 @@ fault-injection coverage, Audit Surface spec-gaming detection, Lean proof gates,
 and `zsc build` Hard Quarantine + `zs_discharge_or` custom overrides.
 """
 
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -561,6 +564,120 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
                 "DeepPub.sneaky_spoof._native.bv_decide.ax_1_5",
                 standalone_rep.lean_audit.unauthorized_axioms,
             )
+
+    def test_windows_cp1252_standalone_audit_and_module_semicolon_inline_harness(self) -> None:
+        """Regression test (Review Round 5 Findings #1 & #2):
+        1. Standalone proof auditing (`zsc audit --proofs <CustomProof.lean>`) must succeed under
+           Windows non-UTF-8 (`PYTHONUTF8=0`, `PYTHONIOENCODING=cp1252`) when generated Lean gates
+           and proof files contain Unicode operators (`←`, `→`, `∀`).
+        2. Inline verification harness construction (`strip_lean_import_decls`) must strip leading
+           `module` headers and `;` import separators so Lean 4 accepts the resulting inline harness.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "cp1252_mod_semi_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            zs_file = proj / "src" / "semi_mod.zs"
+            zs_file.write_text(
+                "fn mask_seven(x: u64) -> (r: u64)\nwhere (r <= 7) {\n    return x & 7\n}\n",
+                encoding="utf-8",
+            )
+            helper_lean = proj / "proofs" / "SemiHelper.lean"
+            clean_helper = (
+                "module\n"
+                "public import Std.Tactic.BVDecide\n\n"
+                "@[expose] public section\n"
+                "namespace SemiHelper\n"
+                "theorem mask7_le (x : BitVec 64) : ((x &&& 7#64) <= 7#64) = true := by\n"
+                "  bv_decide\n"
+                "end SemiHelper\n"
+                "end\n"
+            )
+            helper_lean.write_text(clean_helper, encoding="utf-8")
+
+            # Initial build materializes `build/lean/Gen/SemiMod.lean` and compiles `SemiHelper`
+            r1 = build_single_module(zs_file)
+            self.assertTrue(r1.verified, r1.error_message)
+
+            # Place standalone authored proof OUTSIDE `proofs/` so `audit_lean_proof_file`
+            # constructs an inline verification harness via `strip_lean_import_decls` and pipes
+            # Unicode Lean (`←`) into `lean --stdin` (`audit.py:513`).
+            standalone_proof = proj / "ExternalSemiProof.lean"
+            standalone_proof.write_text(
+                "/- Header comment before module -/\n"
+                "module\n"
+                "public import SemiHelper; import Std.Tactic.BVDecide\n"
+                "import Gen.SemiMod\n\n"
+                "@[expose] public section\n"
+                "namespace Proofs.SemiMod\n"
+                "open Gen.SemiMod\n\n"
+                "-- Unicode check in non-UTF-8 locale: SemiHelper.mask7_le ← ∀ x → r <= 7\n"
+                "public theorem mask_seven_ob_0_proof : Gen.SemiMod.mask_seven_ob_0_Prop := by\n"
+                "  intro x\n"
+                "  exact SemiHelper.mask7_le x\n\n"
+                "end Proofs.SemiMod\n"
+                "end\n",
+                encoding="utf-8",
+            )
+
+            cp1252_env = os.environ.copy()
+            cp1252_env["PYTHONUTF8"] = "0"
+            cp1252_env["PYTHONIOENCODING"] = "cp1252"
+
+            clean_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zsc",
+                    "audit",
+                    str(zs_file),
+                    "--proofs",
+                    str(standalone_proof),
+                ],
+                cwd=str(ROOT_DIR),
+                env=cp1252_env,
+                capture_output=True,
+                text=True,
+                encoding="cp1252",
+                errors="replace",
+                check=False,
+            )
+            self.assertNotIn("UnicodeEncodeError", clean_proc.stderr)
+            self.assertEqual(
+                clean_proc.returncode,
+                0,
+                f"CP1252 standalone audit with `module;` + `;`-imports failed:\n"
+                f"STDOUT:\n{clean_proc.stdout}\nSTDERR:\n{clean_proc.stderr}",
+            )
+            self.assertIn("VERIFIED BY LEAN 4 KERNEL", clean_proc.stdout)
+
+            # Also verify failure reporting under CP1252 does not crash on Unicode Lean diagnostics
+            helper_lean.write_text(
+                clean_helper.replace("bv_decide", "sorry", 1),
+                encoding="utf-8",
+            )
+            fail_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "zsc",
+                    "audit",
+                    str(zs_file),
+                    "--proofs",
+                    str(standalone_proof),
+                ],
+                cwd=str(ROOT_DIR),
+                env=cp1252_env,
+                capture_output=True,
+                text=True,
+                encoding="cp1252",
+                errors="replace",
+                check=False,
+            )
+            self.assertNotIn("UnicodeEncodeError", fail_proc.stderr)
+            self.assertEqual(fail_proc.returncode, 1)
+            self.assertIn("FAILED LEAN 4 KERNEL PROOF GATE", fail_proc.stdout)
 
 
 if __name__ == "__main__":

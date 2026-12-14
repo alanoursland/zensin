@@ -146,8 +146,16 @@ def strip_lean_comments(text: str) -> str:
     return "".join(chars)
 
 
+LEAN_MODULE_HEADER_RE = re.compile(
+    r"\s*(?P<hdr>(?:module\b(?:\s+prelude\b)?|prelude\b)(?:\s*;)*)"
+)
+
+LEAN_HEADER_IMPORT_RE = re.compile(
+    r"\s*(?:;\s*)*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.]+)(?:\s*;)*)"
+)
+
 LEAN_IMPORT_RE = re.compile(
-    r"(?m)(?:^|(?<=;))[ \t]*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.]+))"
+    r"(?m)(?:^|(?<=;))[ \t]*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.]+)(?:[ \t]*;)*)"
 )
 
 
@@ -156,19 +164,33 @@ def _normalize_newlines(s: str) -> str:
 
 
 def strip_lean_import_decls(raw: str) -> Tuple[List[str], str]:
-    """Extracts all non-comment top-level Lean `import` module names from `raw` (including
-    `public import`, `meta import`, `public meta import`, `import all`, and `;`-separated imports)
-    and blanks out ONLY the import statement tokens themselves (preserving comments & line numbers).
+    """Parses the top-level Lean 4 module header (`[module] [prelude]` and all `import` /
+    `public import` / `meta import` / `import all` / `import runtime` declarations, including
+    `;`-separated headers) and blanks out ONLY the header/import/semicolon syntax tokens while
+    preserving all comments and exact line numbers.
     """
     clean = strip_lean_comments(raw)
     chars = list(raw)
     imports: List[str] = []
-    for m in LEAN_IMPORT_RE.finditer(clean):
-        imp_name = m.group("mod")
-        imports.append(imp_name)
-        for idx in range(m.start("stmt"), m.end("stmt")):
-            if chars[idx] != "\n":
+    pos = 0
+
+    mod_m = LEAN_MODULE_HEADER_RE.match(clean, pos)
+    if mod_m is not None:
+        for idx in range(mod_m.start("hdr"), mod_m.end("hdr")):
+            if clean[idx] not in (" ", "\t", "\r", "\n"):
                 chars[idx] = " "
+        pos = mod_m.end()
+
+    while True:
+        imp_m = LEAN_HEADER_IMPORT_RE.match(clean, pos)
+        if imp_m is None:
+            break
+        imports.append(imp_m.group("mod"))
+        for idx in range(imp_m.start(), imp_m.end()):
+            if clean[idx] not in (" ", "\t", "\r", "\n"):
+                chars[idx] = " "
+        pos = imp_m.end()
+
     return imports, "".join(chars)
 
 
@@ -426,98 +448,113 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
         proof_in_proofs_dir = resolved_proof.parent.name == "proofs" and resolved_proof.stem == mod_short
         ws_dep_mods = [d for d in dep_mods if _is_workspace_import_resolvable(d, resolved_root)]
         reconf_flags = ["-R"] if ws_dep_mods else []
-        if proof_in_proofs_dir:
-            b_proc = subprocess.run(
-                [
-                    str(lake_bin),
-                    "build",
-                    *reconf_flags,
-                    "+Zensin.Tactics",
-                    "+Zensin.AxiomAudit",
-                    f"+{gen_imp_match}",
-                    f"+{mod_short}",
-                    *[f"+{d}" for d in ws_dep_mods if d != mod_short],
-                ],
+        try:
+            if proof_in_proofs_dir:
+                b_proc = subprocess.run(
+                    [
+                        str(lake_bin),
+                        "build",
+                        *reconf_flags,
+                        "+Zensin.Tactics",
+                        "+Zensin.AxiomAudit",
+                        f"+{gen_imp_match}",
+                        f"+{mod_short}",
+                        *[f"+{d}" for d in ws_dep_mods if d != mod_short],
+                    ],
+                    cwd=str(resolved_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if b_proc.returncode != 0:
+                    err_out = ((b_proc.stdout or "") + "\n" + (b_proc.stderr or "")).strip()
+                    unauth = _extract_unauthorized_from_error(err_out)
+                    return LeanProofAudit(
+                        proof_path=str(proof_file),
+                        passed=False,
+                        forbidden_tokens=forbidden,
+                        unauthorized_axioms=unauth,
+                        kernel_verified=False,
+                        kernel_error=f"`lake build {mod_short}` failed:\n{err_out}",
+                    )
+                gate_harness = emit_lean_gate(
+                    checked,
+                    mod_short,
+                    spec_module=gen_imp_match,
+                    gate_module=f"__AuditGate_{mod_short}",
+                    authored_proof_import=mod_short,
+                    authored_proof_namespaces=authored_ns_list,
+                    extra_proof_modules=tuple(ws_dep_mods),
+                )
+            else:
+                b_proc = subprocess.run(
+                    [
+                        str(lake_bin),
+                        "build",
+                        *reconf_flags,
+                        "+Zensin.Tactics",
+                        "+Zensin.AxiomAudit",
+                        f"+{gen_imp_match}",
+                        *[f"+{imp}" for imp in ws_dep_mods],
+                    ],
+                    cwd=str(resolved_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if b_proc.returncode != 0:
+                    err_out = ((b_proc.stdout or "") + "\n" + (b_proc.stderr or "")).strip()
+                    return LeanProofAudit(
+                        proof_path=str(proof_file),
+                        passed=False,
+                        forbidden_tokens=forbidden,
+                        kernel_verified=False,
+                        kernel_error=f"`lake build` failed:\n{err_out}",
+                    )
+                inline_gate = emit_lean_gate(
+                    checked,
+                    mod_short,
+                    spec_module=gen_imp_match,
+                    gate_module=f"__AuditGate_{mod_short}",
+                    authored_proof_import="__InlineProof",
+                    authored_proof_namespaces=authored_ns_list,
+                    extra_proof_modules=tuple(ws_dep_mods),
+                ).replace("import __InlineProof\n", "").replace("(some `__InlineProof)", "none")
+                merged_imps: List[str] = [
+                    "Std.Tactic.BVDecide",
+                    "Zensin.Tactics",
+                    "Zensin.AxiomAudit",
+                    gen_imp_match,
+                ]
+                for imp in [*imports, *ws_dep_mods]:
+                    if imp not in merged_imps:
+                        merged_imps.append(imp)
+                imp_header = "\n".join(f"import {imp}" for imp in merged_imps)
+                _, raw_body = strip_lean_import_decls(raw)
+                _, gate_body_no_imps = strip_lean_import_decls(inline_gate)
+                gate_harness = imp_header + "\n\n" + raw_body + "\n\n" + gate_body_no_imps
+            axiom_proc = subprocess.run(
+                [str(lake_bin), "env", str(lean_bin), "--stdin"],
                 cwd=str(resolved_root),
+                input=gate_harness,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
-            if b_proc.returncode != 0:
-                err_out = (b_proc.stdout + "\n" + b_proc.stderr).strip()
-                unauth = _extract_unauthorized_from_error(err_out)
-                return LeanProofAudit(
-                    proof_path=str(proof_file),
-                    passed=False,
-                    forbidden_tokens=forbidden,
-                    unauthorized_axioms=unauth,
-                    kernel_verified=False,
-                    kernel_error=f"`lake build {mod_short}` failed:\n{err_out}",
-                )
-            gate_harness = emit_lean_gate(
-                checked,
-                mod_short,
-                spec_module=gen_imp_match,
-                gate_module=f"__AuditGate_{mod_short}",
-                authored_proof_import=mod_short,
-                authored_proof_namespaces=authored_ns_list,
-                extra_proof_modules=tuple(ws_dep_mods),
+        except OSError as exc:
+            return LeanProofAudit(
+                proof_path=str(proof_file),
+                passed=False,
+                forbidden_tokens=forbidden,
+                kernel_verified=False,
+                kernel_error=f"Failed to execute Lean 4 kernel: {exc}",
             )
-        else:
-            b_proc = subprocess.run(
-                [
-                    str(lake_bin),
-                    "build",
-                    *reconf_flags,
-                    "+Zensin.Tactics",
-                    "+Zensin.AxiomAudit",
-                    f"+{gen_imp_match}",
-                    *[f"+{imp}" for imp in ws_dep_mods],
-                ],
-                cwd=str(resolved_root),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if b_proc.returncode != 0:
-                err_out = (b_proc.stdout + "\n" + b_proc.stderr).strip()
-                return LeanProofAudit(
-                    proof_path=str(proof_file),
-                    passed=False,
-                    forbidden_tokens=forbidden,
-                    kernel_verified=False,
-                    kernel_error=f"`lake build` failed:\n{err_out}",
-                )
-            inline_gate = emit_lean_gate(
-                checked,
-                mod_short,
-                spec_module=gen_imp_match,
-                gate_module=f"__AuditGate_{mod_short}",
-                authored_proof_import="__InlineProof",
-                authored_proof_namespaces=authored_ns_list,
-                extra_proof_modules=tuple(ws_dep_mods),
-            ).replace("import __InlineProof\n", "").replace("(some `__InlineProof)", "none")
-            merged_imps: List[str] = [
-                "Std.Tactic.BVDecide",
-                "Zensin.Tactics",
-                "Zensin.AxiomAudit",
-                gen_imp_match,
-            ]
-            for imp in [*imports, *ws_dep_mods]:
-                if imp not in merged_imps:
-                    merged_imps.append(imp)
-            imp_header = "\n".join(f"import {imp}" for imp in merged_imps)
-            _, raw_body = strip_lean_import_decls(raw)
-            _, gate_body_no_imps = strip_lean_import_decls(inline_gate)
-            gate_harness = imp_header + "\n\n" + raw_body + "\n\n" + gate_body_no_imps
-        axiom_proc = subprocess.run(
-            [str(lake_bin), "env", str(lean_bin), "--stdin"],
-            cwd=str(resolved_root),
-            input=gate_harness,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
         ax_out = ((axiom_proc.stdout or "") + "\n" + (axiom_proc.stderr or "")).strip()
         target_sym = f"__AuditGate_{mod_short}.verified_module"
         parsed_axs = _parse_semantic_axiom_ok(ax_out, target_sym)
@@ -692,10 +729,12 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             if build_proc.returncode != 0:
-                err_out = (build_proc.stdout + "\n" + build_proc.stderr).strip()
+                err_out = ((build_proc.stdout or "") + "\n" + (build_proc.stderr or "")).strip()
                 return LeanProofAudit(
                     proof_path=str(proof_file),
                     passed=False,
@@ -715,6 +754,8 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 input=harness_src,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
         else:
@@ -737,10 +778,12 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                 cwd=str(resolved_root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             if b_proc.returncode != 0:
-                err_out = (b_proc.stdout + "\n" + b_proc.stderr).strip()
+                err_out = ((b_proc.stdout or "") + "\n" + (b_proc.stderr or "")).strip()
                 return LeanProofAudit(
                     proof_path=str(proof_file),
                     passed=False,
@@ -774,10 +817,12 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                         cwd=str(resolved_root),
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         check=False,
                     )
                     if sib_proc.returncode != 0:
-                        err_out = (sib_proc.stdout + "\n" + sib_proc.stderr).strip()
+                        err_out = ((sib_proc.stdout or "") + "\n" + (sib_proc.stderr or "")).strip()
                         return LeanProofAudit(
                             proof_path=str(proof_file),
                             passed=False,
@@ -794,10 +839,12 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                         cwd=str(resolved_root),
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         check=False,
                     )
                     base_lp = str(resolved_root / ".lake" / "build" / "lib" / "lean")
-                    for ln in lp_proc.stdout.splitlines():
+                    for ln in (lp_proc.stdout or "").splitlines():
                         if ln.startswith("LEAN_PATH="):
                             base_lp = ln.split("=", 1)[1].strip().strip('"')
                     sep = ";" if os.name == "nt" else ":"
@@ -811,23 +858,15 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                         "--stdin",
                     ]
 
-                # Insert `import Zensin.AxiomAudit` and any transitive dep imports among top-level imports of `raw`
-                extra_top_imps: List[str] = []
-                if "Zensin.AxiomAudit" not in imports:
-                    extra_top_imps.append("import Zensin.AxiomAudit")
-                for dmod in ws_dep_mods_full:
-                    if dmod not in imports:
-                        extra_top_imps.append(f"import {dmod}")
-                if extra_top_imps:
-                    first_imp = LEAN_IMPORT_RE.search(clean)
-                    ins_block = "\n".join(extra_top_imps) + "\n"
-                    if first_imp is not None:
-                        pos = first_imp.start("stmt")
-                        harness_head = raw[:pos] + ins_block + raw[pos:]
-                    else:
-                        harness_head = ins_block + raw
-                else:
-                    harness_head = raw
+                # Normalize header imports (`module`, `public import`, `;`-separated imports)
+                # and include `Zensin.AxiomAudit` + transitive workspace dependencies.
+                merged_top_imps: List[str] = ["Zensin.AxiomAudit"]
+                for imp in [*imports, *ws_dep_mods_full]:
+                    if imp not in merged_top_imps:
+                        merged_top_imps.append(imp)
+                _, stripped_raw_body = strip_lean_import_decls(raw)
+                imp_hdr = "\n".join(f"import {imp}" for imp in merged_top_imps)
+                harness_head = f"{imp_hdr}\n\n{stripped_raw_body}"
                 harness_src = f"{harness_head}\n\n{trailer}"
                 axiom_proc = subprocess.run(
                     cmd,
@@ -835,6 +874,8 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                     input=harness_src,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     env=env_map,
                     check=False,
                 )
@@ -848,7 +889,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
             kernel_error=f"Failed to execute Lean 4 kernel: {exc}",
         )
 
-    combined_out = (axiom_proc.stdout + "\n" + axiom_proc.stderr).strip()
+    combined_out = ((axiom_proc.stdout or "") + "\n" + (axiom_proc.stderr or "")).strip()
     if axiom_proc.returncode != 0:
         unauth = _extract_unauthorized_from_error(combined_out)
         return LeanProofAudit(
