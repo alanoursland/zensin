@@ -127,10 +127,3 @@ A microkernel is the ideal forcing function for Zensin:
 - Lower Zensin Core IR directly to verified machine code (starting with `RV64I`/`RV64GC`), removing external C compilers (`gcc`/`clang`) from the TCB.
 - Formalize hardware fault-injection semantics inside Lean 4 to verify automated compiler passes for mid-execution corruption detection.
 
----
-
-## Name & Ethos
-
-**Zensin** was chosen for cross-cultural phonetic clarity while evoking timeless roots of **truth, verified trust, and grounded authority**. In a software world built on implicit assumptions, unverified layers, and fragile abstractions, Zensin stands on a simple rule:
-
-> *Do not assume trust. Compile it, prove it, and enforce it down to the metal.*
