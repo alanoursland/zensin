@@ -1,4 +1,49 @@
-__pycache__
-.lake
+# Lean 4 / Lake build artifacts (keep lakefile.lean, lean-toolchain, and lake-manifest.json tracked)
+.lake/
+*.olean
+*.ilean
+*.trace
+
+# Python bytecode, caches, and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+ENV/
 *.egg-info/
+dist/
+
+# C / RISC-V bare-metal / Rust build outputs & native binaries
+build/
+out/
+target/
+*.o
+*.obj
+*.a
+*.lib
+*.rlib
+*.rmeta
+*.elf
+*.bin
+*.img
+*.map
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.dSYM/
+
+# Editor / OS temporary files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
