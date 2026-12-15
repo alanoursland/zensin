@@ -309,9 +309,25 @@ class SemanticAnalyzer:
     # -----------------------------------------------------------------------
 
     def _check_consts(self) -> None:
+        def _reads_mem(e: Expr) -> bool:
+            if isinstance(e, IndexExpr):
+                return True
+            if isinstance(e, UnaryExpr):
+                return _reads_mem(e.operand)
+            if isinstance(e, BinaryExpr):
+                return _reads_mem(e.left) or _reads_mem(e.right)
+            if isinstance(e, CallExpr):
+                return _reads_mem(e.callee) or any(_reads_mem(a) for a in e.args)
+            return False
+
         env: Dict[str, TypeExpr] = {}
         for d in self.program.decls:
             if isinstance(d, ConstDecl):
+                if _reads_mem(d.value):
+                    raise SemanticError(
+                        f"Constant '{d.name}' initializer cannot read runtime 'mem' arrays",
+                        d.span,
+                    )
                 val_t = self._infer_expr_type(d.value, env, assigned=set(), contract=None)
                 if d.type_ann is not None:
                     expected = self._resolve_phys_type(d.type_ann, d.span)
@@ -324,6 +340,21 @@ class SemanticAnalyzer:
                 env[d.name] = val_t
 
     def _check_preds(self) -> None:
+        def _called_idents(e: Expr) -> List[str]:
+            if isinstance(e, UnaryExpr):
+                return _called_idents(e.operand)
+            if isinstance(e, BinaryExpr):
+                return _called_idents(e.left) + _called_idents(e.right)
+            if isinstance(e, IndexExpr):
+                return _called_idents(e.base) + _called_idents(e.index)
+            if isinstance(e, CallExpr):
+                head = [e.callee.name] if isinstance(e.callee, Ident) else _called_idents(e.callee)
+                for a in e.args:
+                    head.extend(_called_idents(a))
+                return head
+            return []
+
+        checked_preds: Set[str] = set()
         for d in self.program.decls:
             if isinstance(d, PredDecl):
                 env = {k: v[0] for k, v in self.consts.items()}
@@ -339,6 +370,13 @@ class SemanticAnalyzer:
                         f"Predicate '{d.name}' body must evaluate to 'bool', got '{format_type(body_t)}'",
                         d.span,
                     )
+                for cal in _called_idents(d.body):
+                    if cal in self.preds and cal not in checked_preds:
+                        raise SemanticError(
+                            f"Cyclic or forward predicate dependency: pred '{d.name}' calls '{cal}' (predicates must form a strict top-down DAG)",
+                            d.span,
+                        )
+                checked_preds.add(d.name)
 
     def _build_fn_headers(self) -> None:
         for d in self.program.decls:

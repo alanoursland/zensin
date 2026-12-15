@@ -42,6 +42,8 @@ from .builder import (
     _rel_posix,
     _write_if_changed,
     build_single_module,
+    compute_compiler_hash,
+    compute_transitive_proof_closure,
     ensure_lake_workspace,
     load_manifest,
     quarantine_if_dirty,
@@ -204,6 +206,9 @@ class DocumentState:
     lean_audit: Optional[LeanProofAudit] = None
     audit_report: Optional[AuditReport] = None
     verify_generation: int = 0
+    verified_source_sha256: Optional[str] = None
+    verified_proof_sha256: Optional[str] = None
+    verified_in_memory: bool = False
 
 
 class ZensinLanguageServer:
@@ -427,6 +432,9 @@ class ZensinLanguageServer:
                 state.verification_diagnostics = prev.verification_diagnostics
                 state.verify_lite_summary = prev.verify_lite_summary
                 state.audit_report = prev.audit_report
+                state.verified_source_sha256 = prev.verified_source_sha256
+                state.verified_proof_sha256 = prev.verified_proof_sha256
+                state.verified_in_memory = prev.verified_in_memory
             self._docs[uri] = state
 
         # Quarantine stale `build/c/<stem>.c` immediately if buffer diverges from verified manifest!
@@ -655,6 +663,14 @@ class ZensinLanguageServer:
             cur.lean_audit = la
             cur.audit_report = rep
             cur.verification_diagnostics = new_diags
+            if la.passed and la.kernel_verified:
+                cur.verified_source_sha256 = bres.source_sha256
+                cur.verified_proof_sha256 = bres.proof_sha256
+                cur.verified_in_memory = not on_disk_matches_buffer
+            else:
+                cur.verified_source_sha256 = None
+                cur.verified_proof_sha256 = None
+                cur.verified_in_memory = False
             self._publish_diagnostics(cur)
         self._send_notification("zensin/verificationUpdated", {"uri": uri})
         return la
@@ -989,12 +1005,79 @@ class ZensinLanguageServer:
     # Milestone 3: CodeLens, Quick-Fix Proof Sync, Alt+P Bridge & C11 Preview
     # -----------------------------------------------------------------------
 
+    def _validate_live_verification_state(
+        self, state: DocumentState, uri: str
+    ) -> Tuple[bool, Optional[str]]:
+        """Validates that `state.lean_audit` still matches the live buffer, transitive proof
+        closure on disk, `build/manifest.json` metadata, and the SHA-256 of `build/c/<stem>.c`.
+        If any artifact on disk was tampered with or drifted, immediately quarantines `build/c/`
+        and invalidates `state.lean_audit`.
+        """
+        la = state.lean_audit
+        if la is None or not la.passed or not la.kernel_verified:
+            return False, None
+
+        buf_sha = sha256_text(state.text)
+        zs_disk = uri_to_path(uri)
+        mod_name, layout, _spec_p, _gate_p, proofs_path = self._resolve_project_and_paths(uri)
+        cur_proof_sha = (
+            compute_transitive_proof_closure(proofs_path, layout)[0]
+            if proofs_path.is_file()
+            else None
+        )
+
+        def _invalidate_and_quarantine() -> Tuple[bool, Optional[str]]:
+            if zs_disk is not None and zs_disk.is_file():
+                quarantine_if_dirty(
+                    zs_disk,
+                    force_quarantine=True,
+                    workspace_hint=self.workspace_root,
+                )
+            with self._lock:
+                state.lean_audit = None
+                if state.audit_report is not None:
+                    state.audit_report.lean_audit = None
+                state.verified_source_sha256 = None
+                state.verified_proof_sha256 = None
+                state.verified_in_memory = False
+            return False, None
+
+        if state.verified_source_sha256 != buf_sha or state.verified_proof_sha256 != cur_proof_sha:
+            return _invalidate_and_quarantine()
+
+        if state.verified_in_memory:
+            return True, None
+
+        if zs_disk is None or not zs_disk.is_file() or sha256_file(zs_disk) != buf_sha:
+            return _invalidate_and_quarantine()
+
+        manifest = load_manifest(layout.manifest_path)
+        entry = manifest.get("modules", {}).get(mod_name)
+        if not isinstance(entry, dict):
+            return _invalidate_and_quarantine()
+        c_info = (entry.get("emitted_targets") or {}).get("c")
+        built_c = layout.build_dir / "c" / f"{zs_disk.stem}.c"
+        if (
+            entry.get("verified") is not True
+            or entry.get("tcb_engine") != "lean4-zensin"
+            or entry.get("compiler_hash") != compute_compiler_hash()
+            or entry.get("source_sha256") != buf_sha
+            or entry.get("proof_sha256") != cur_proof_sha
+            or not isinstance(c_info, dict)
+            or not built_c.is_file()
+            or sha256_file(built_c) != c_info.get("sha256")
+        ):
+            return _invalidate_and_quarantine()
+
+        return True, built_c.read_text(encoding="utf-8")
+
     def _handle_codelens(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
         uri = (params.get("textDocument") or {}).get("uri", "")
         state = self._get_or_load_doc(uri)
         if state is None or state.program is None or state.checked is None:
             return []
 
+        self._validate_live_verification_state(state, uri)
         mod_name, _layout, _spec_p, gate_p, proofs_p = self._resolve_project_and_paths(uri)
         has_proofs = proofs_p.is_file()
         la = state.lean_audit
@@ -1356,18 +1439,12 @@ class ZensinLanguageServer:
                 "verified": False,
                 "cSource": "/* Cannot emit C11 preview: fix syntax or semantic errors in .zs first. */\n",
             }
-        la = state.lean_audit
-        # Strict Truth Rule: NEVER label C11 output as Lean 4 Kernel Verified unless
-        # the real Lean 4 kernel actually ran and verified the module (even when 0 obligations)!
-        is_kernel_verified = bool(la is not None and la.passed and la.kernel_verified)
+        # Strict Truth & Manifest Integrity Rule: NEVER label C11 output as Lean 4 Kernel Verified
+        # unless the real Lean 4 kernel verified the module AND on-disk `build/c/<stem>.c` +
+        # `proofs/<Mod>.lean` match the cryptographic hashes recorded in `build/manifest.json`!
+        is_kernel_verified, c_body = self._validate_live_verification_state(state, uri)
 
-        c_body: Optional[str] = None
         zs_disk = uri_to_path(uri)
-        if is_kernel_verified and zs_disk is not None and zs_disk.is_file():
-            _, layout, _, _, _ = self._resolve_project_and_paths(uri)
-            built_c = layout.build_dir / "c" / f"{zs_disk.stem}.c"
-            if built_c.is_file() and sha256_file(zs_disk) == sha256_text(state.text):
-                c_body = built_c.read_text(encoding="utf-8")
         if c_body is None:
             zs_text = (
                 grow_source(state.text)
@@ -1405,6 +1482,8 @@ class ZensinLanguageServer:
         state = self._get_or_load_doc(uri)
         if state is None or state.checked is None or state.program is None:
             return {"status": "unavailable"}
+
+        self._validate_live_verification_state(state, uri)
 
         checked = state.checked
         rep = state.audit_report or generate_audit_report(checked, uri, proof_file=None)

@@ -479,7 +479,15 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         lake_bin, lean_bin = toolchain
 
         gate_mods = [f"Gate.{mod}Gate" for _, mod in GENERATED_MAPPING]
-        proof_mods = ["FrameAllocator", "CapabilityVault", "SecdedEcc", "CfiGlitchGuard"]
+        proof_mods = [
+            "PageAlign",
+            "FrameAllocator",
+            "CapabilityVault",
+            "TrapDispatch",
+            "MicrokernelIpc",
+            "SecdedEcc",
+            "CfiGlitchGuard",
+        ]
         build_targets = ["Zensin", *[f"+{m}" for m in proof_mods], *[f"+{g}" for g in gate_mods]]
 
         build_res = subprocess.run(
@@ -500,6 +508,9 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         core_pure_theorems = (
             "Zensin.State.readRef_writeRef_same",
             "Zensin.State.readRef_writeRef_other",
+            "Zensin.State.popCallFrame_traps_dangling_callee_ref",
+            "Zensin.State.callee_setVar_preserves_caller_frames",
+            "Zensin.State.popCallFrame_preserves_caller_frames_and_mem",
             "Zensin.vc_soundness",
             "Zensin.compileExpr_correct",
             "Zensin.compileExprList_correct",
@@ -510,8 +521,20 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Zensin.anfCallee_sound",
             "Zensin.anfExprList_sound",
             "Zensin.anf_c_left_to_right_sound",
+            "Zensin.compileExpr_never_invalid_on_eval",
+            "Zensin.compileMust_erases_when_not_false",
+            "Zensin.lowerPureSurfaceExpr_sound",
+            "Zensin.lowerPureSurfaceExprList_sound",
+            "Zensin.lowerPureSurfaceCallee_sound",
+            "Zensin.anfExprOpt_sound",
+            "Zensin.anfExprOpt_c_left_to_right_sound",
         )
         authored_theorems = (
+            "Proofs.PageAlign.align_down_4k_idempotent",
+            "Proofs.PageAlign.align_up_4k_idempotent",
+            "Proofs.PageAlign.align_down_le_align_up",
+            "Proofs.PageAlign.encode_sv39_pte_enforces_wx",
+            "Proofs.PageAlign.sv39_pte_encode_decode_roundtrip",
             "Proofs.FrameAllocator.alloc_specific_frame_oom_when_taken",
             "Proofs.FrameAllocator.alloc_specific_frame_correct",
             "Proofs.FrameAllocator.alloc_specific_frame_non_interference",
@@ -525,6 +548,20 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Proofs.CapabilityVault.mint_then_check_access_ok",
             "Proofs.CapabilityVault.revoke_then_check_access_denied",
             "Proofs.CapabilityVault.mint_then_single_bit_corrupt_traps",
+            "Proofs.TrapDispatch.dispatch_sys_add_correct_and_isolated",
+            "Proofs.TrapDispatch.dispatch_sys_xor_correct_and_isolated",
+            "Proofs.TrapDispatch.dispatch_sys_clamp_sub_no_underflow_and_isolated",
+            "Proofs.TrapDispatch.dispatch_unknown_syscall_traps_cleanly",
+            "Proofs.TrapDispatch.apply_twice_sys_add_updates_target_ref",
+            "Proofs.MicrokernelIpc.ipc_tag_detects_1bit_flip_w0",
+            "Proofs.MicrokernelIpc.ipc_tag_detects_1bit_flip_w1",
+            "Proofs.MicrokernelIpc.ipc_tag_detects_1bit_flip_w2",
+            "Proofs.MicrokernelIpc.spawn_thread_tcb_non_interference",
+            "Proofs.MicrokernelIpc.init_endpoint_non_interference",
+            "Proofs.MicrokernelIpc.derive_ep_cap_corrupt_traps_unchanged",
+            "Proofs.MicrokernelIpc.derive_ep_cap_preserves_parent_badge_and_isolates_slots",
+            "Proofs.MicrokernelIpc.ipc_send_sync_wrong_owner_denied_unchanged",
+            "Proofs.MicrokernelIpc.ipc_synchronous_rendezvous_delivers_payload_and_badge",
             "Proofs.SecdedEcc.secded_roundtrip_exact",
             "Proofs.SecdedEcc.secded_heals_any_1bit_flip",
             "Proofs.SecdedEcc.secded_detects_any_2bit_flip",

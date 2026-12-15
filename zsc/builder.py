@@ -485,27 +485,28 @@ def ensure_zensin_exe(lake_bin: Path, layout: ProjectLayout) -> Tuple[Optional[P
     return None, f"`lake build zensin` exited 0 in {layout.lake_workspace_dir} but `zensin` binary was not found.\n{out}"
 
 
-def emit_c_via_lean(
+def emit_c_via_lean_checked(
     source_text: str,
     *,
     line_directives: bool = False,
     source_label: Optional[str] = None,
     workspace_hint: Optional[Path] = None,
-) -> Optional[str]:
+) -> Tuple[Optional[str], Optional[str]]:
     """Emits Freestanding C11 directly from Lean 4 (`lake exe zensin emit-c-preview`),
     using `Zensin.Parser` -> `Zensin.Sema` -> `Zensin.CompileC.emitVerifiedC11`.
-    Returns `None` only if the Lean toolchain is unavailable or source fails Lean checking.
+    Returns `(c_source, None)` on success or `(None, error_message)` if the Lean toolchain
+    is unavailable or source fails Lean checking.
     """
     toolchain = find_lean_toolchain()
     if toolchain is None:
-        return None
+        return None, "Lean 4 kernel (lake/lean) not found on PATH or ~/.elan/bin."
     lake_bin, _ = toolchain
     anchor = workspace_hint if (workspace_hint is not None and workspace_hint.exists()) else ZSC_PKG_DIR.parent
     layout = resolve_project_layout(anchor, workspace_hint=workspace_hint)
     ensure_lake_workspace(layout)
     zensin_exe, err = ensure_zensin_exe(lake_bin, layout)
     if zensin_exe is None or err is not None:
-        return None
+        return None, err or "Failed to build Lean 4 `zensin` compiler binary."
 
     tmp_dir = layout.build_dir / "lean"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -527,16 +528,34 @@ def emit_c_via_lean(
             timeout=60,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout
-        return None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+            return proc.stdout, None
+        err_out = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        return None, err_out or f"`zensin emit-c-preview` exited with status {proc.returncode}."
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"Failed to execute Lean 4 `zensin emit-c-preview`: {exc}"
     finally:
         try:
             if tmp_in.is_file():
                 tmp_in.unlink()
         except OSError:
             pass
+
+
+def emit_c_via_lean(
+    source_text: str,
+    *,
+    line_directives: bool = False,
+    source_label: Optional[str] = None,
+    workspace_hint: Optional[Path] = None,
+) -> Optional[str]:
+    """Emits Freestanding C11 directly from Lean 4 (`lake exe zensin emit-c-preview`)."""
+    c_out, _ = emit_c_via_lean_checked(
+        source_text,
+        line_directives=line_directives,
+        source_label=source_label,
+        workspace_hint=workspace_hint,
+    )
+    return c_out
 
 
 def load_manifest(manifest_path: Path) -> Dict[str, Any]:
@@ -639,10 +658,11 @@ def compute_transitive_proof_closure(
 
         cur_imps, _ = strip_lean_import_decls(raw)
         for imp in cur_imps:
-            top_pkg = imp.split(".", 1)[0]
+            imp_clean = imp.replace("«", "").replace("»", "")
+            top_pkg = imp_clean.split(".", 1)[0]
             if top_pkg in skip_pkgs:
                 continue
-            imp_rel = Path(*imp.split(".")).with_suffix(".lean")
+            imp_rel = Path(*imp_clean.split(".")).with_suffix(".lean")
             resolved_dep = next(
                 (
                     (base / imp_rel).resolve()
@@ -983,15 +1003,26 @@ def _build_single_layout_group(
     if stale_compiler_invalidated:
         save_manifest(layout.manifest_path, manifest)
 
-    # Detect duplicate module names within the same project build
+    # Detect duplicate module names or case-insensitive stem collisions within the same project build
     seen_mods: Dict[str, Path] = {}
+    seen_stems: Dict[str, Path] = {}
     for sp in resolved_sources:
         mname = to_lean_module_name(sp.stem)
         if mname in seen_mods and seen_mods[mname] != sp:
+            _unlink_verified_outputs(layout, seen_mods[mname].stem)
+            _unlink_verified_outputs(layout, sp.stem)
             raise ValueError(
                 f"Module name collision '{mname}' between '{seen_mods[mname]}' and '{sp}'."
             )
+        low_stem = sp.stem.lower()
+        if low_stem in seen_stems and seen_stems[low_stem] != sp:
+            _unlink_verified_outputs(layout, seen_stems[low_stem].stem)
+            _unlink_verified_outputs(layout, sp.stem)
+            raise ValueError(
+                f"Case-insensitive output stem collision '{sp.stem}' between '{seen_stems[low_stem]}' and '{sp}'."
+            )
         seen_mods[mname] = sp
+        seen_stems[low_stem] = sp
 
     results_by_mod: Dict[str, ModuleBuildResult] = {}
     dirty_queue: List[Tuple[ModuleBuildResult, str, str]] = []  # (res, staged_zs_path, rel_src)

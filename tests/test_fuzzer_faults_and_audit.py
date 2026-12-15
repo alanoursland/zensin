@@ -679,6 +679,242 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("FAILED LEAN 4 KERNEL PROOF GATE", fail_proc.stdout)
 
+    def test_lean_zensin_cli_rejects_module_name_collisions_and_quarantines_outputs(self) -> None:
+        """Regression test (Review Round 6 Finding #1):
+        Passing multiple `.zs` sources that normalize to the same Lean module name
+        (e.g. `a/foo_bar.zs` and `b/foo-bar.zs` -> `FooBar`) must be rejected upfront by BOTH
+        the Lean `zensin build` executable and `zsc.builder.build_project` without overwriting
+        `Gen/`/`Gate/` specs or leaving stale `build/c/` artifacts behind, while identical
+        physical paths passed twice are deduplicated cleanly.
+        """
+        from zsc.audit import find_lean_toolchain
+        from zsc.builder import build_project, build_single_module, ensure_lake_workspace, ensure_zensin_exe, resolve_project_layout
+
+        toolchain = find_lean_toolchain()
+        if toolchain is None:
+            self.skipTest("Lean 4 toolchain unavailable")
+        lake_bin, _ = toolchain
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "mod_collision_proj"
+            (proj / "a").mkdir(parents=True)
+            (proj / "b").mkdir(parents=True)
+
+            zs_good = proj / "a" / "foo_bar.zs"
+            zs_bad = proj / "b" / "foo-bar.zs"
+            zs_good.write_text("fn ok_fn(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            zs_bad.write_text(
+                "fn bad_fn(x: u64) -> u64 {\n    must(false)\n    return x\n}\n",
+                encoding="utf-8",
+            )
+
+            # 1. Pre-build `a/foo_bar.zs` so `build/c/foo_bar.c` exists on disk first
+            r_pre = build_single_module(zs_good)
+            self.assertTrue(r_pre.verified, r_pre.error_message)
+            pre_c = proj / "build" / "c" / "foo_bar.c"
+            self.assertTrue(pre_c.is_file())
+
+            # 2. Direct invocation of the Lean `zensin build` binary with colliding `FooBar` modules
+            layout = resolve_project_layout(zs_good)
+            ensure_lake_workspace(layout)
+            zensin_exe, err = ensure_zensin_exe(lake_bin, layout)
+            self.assertIsNotNone(zensin_exe, err)
+            assert zensin_exe is not None
+
+            json_out = proj / "build" / "lean" / "collision_out.json"
+            proc = subprocess.run(
+                [
+                    str(zensin_exe),
+                    "build",
+                    str(zs_good),
+                    str(zs_bad),
+                    "--project-root",
+                    str(layout.project_root),
+                    "--workspace",
+                    str(layout.lake_workspace_dir),
+                    "--build-dir",
+                    str(layout.build_dir),
+                    "--proofs-dir",
+                    str(layout.proofs_dir),
+                    "--lake",
+                    str(lake_bin),
+                    "--json-out",
+                    str(json_out),
+                ],
+                cwd=str(layout.lake_workspace_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(proc.returncode, 0, "Lean `zensin build` allowed colliding module names!")
+            self.assertIn("Module name collision", proc.stderr)
+            self.assertFalse(pre_c.exists(), "Colliding build failed to quarantine pre-existing C output!")
+            self.assertFalse((proj / "build" / "c" / "foo-bar.c").exists())
+
+            # 3. `build_project` in Python also rejects colliding module names and unlinks outputs
+            r_re = build_single_module(zs_good)
+            self.assertTrue(r_re.verified)
+            self.assertTrue(pre_c.is_file())
+            with self.assertRaises(ValueError) as ctx:
+                build_project([zs_good, zs_bad])
+            self.assertIn("Module name collision", str(ctx.exception))
+            self.assertFalse(pre_c.exists())
+
+            # 4. Passing the SAME physical file twice via non-normalized relative segments succeeds
+            dup_alias = proj / "a" / ".." / "a" / "foo_bar.zs"
+            dup_proc = subprocess.run(
+                [
+                    str(zensin_exe),
+                    "build",
+                    str(zs_good),
+                    str(dup_alias),
+                    "--project-root",
+                    str(layout.project_root),
+                    "--workspace",
+                    str(layout.lake_workspace_dir),
+                    "--build-dir",
+                    str(layout.build_dir),
+                    "--proofs-dir",
+                    str(layout.proofs_dir),
+                    "--lake",
+                    str(lake_bin),
+                ],
+                cwd=str(layout.lake_workspace_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(dup_proc.returncode, 0, dup_proc.stderr)
+
+    def test_verified_emit_c_never_falls_back_to_python_and_gates_zero_ob_proofs(self) -> None:
+        """Regression test (Review Round 6 Finding #2 + Proactive 0-Obligation Gate):
+        1. On verified `zsc emit-c --proofs ...` paths, if Lean C11 emission fails, `zsc` must
+           fail closed with exit code 2 and NEVER fall back to Python `zsc.codegen_c.emit_c`.
+        2. On 0-obligation modules without `--unverified`, `zsc emit-c` must still run the real
+           Lean 4 Gate + `Zensin.AxiomAudit` (rejecting authored `proofs/*.lean` containing `sorry`).
+        """
+        import io
+        from unittest import mock
+        from zsc.audit import LeanProofAudit
+        from zsc.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "no_py_fallback_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            zs_file = proj / "src" / "guarded.zs"
+            zs_file.write_text(
+                "fn mask1(x: u64) -> (r: u64)\nwhere (r <= 1) {\n    return x & 1\n}\n",
+                encoding="utf-8",
+            )
+            dummy_proof = proj / "proofs" / "Guarded.lean"
+            dummy_proof.write_text("-- placeholder\n", encoding="utf-8")
+            out_c = proj / "guarded_out.c"
+
+            fake_passed_audit = mock.MagicMock()
+            fake_passed_audit.lean_audit = LeanProofAudit(
+                proof_path=str(dummy_proof),
+                passed=True,
+                missing_theorems=[],
+                forbidden_tokens=[],
+                stale_spec=False,
+                kernel_verified=True,
+                axioms_used=[],
+                unauthorized_axioms=[],
+                kernel_error=None,
+            )
+            fake_passed_audit.summary_text = "PASSED"
+
+            err_buf = io.StringIO()
+            with mock.patch("zsc.cli.generate_audit_report", return_value=fake_passed_audit), mock.patch(
+                "zsc.builder.emit_c_via_lean_checked",
+                return_value=(None, "simulated Lean emitter failure"),
+            ), mock.patch(
+                "zsc.cli.emit_c",
+                side_effect=AssertionError("SECURITY VIOLATION: Python emit_c called on verified path!"),
+            ), mock.patch("sys.stderr", err_buf):
+                rc = cli_main(
+                    ["emit-c", str(zs_file), "--proofs", str(dummy_proof), "-o", str(out_c)]
+                )
+
+            self.assertEqual(rc, 2)
+            self.assertIn("VERIFIED C11 EMISSION BLOCKED", err_buf.getvalue())
+            self.assertFalse(out_c.exists())
+
+            # Proactive check: 0-obligation module with poisoned `proofs/ZeroOb.lean` MUST be blocked
+            zero_zs = proj / "src" / "zero_ob.zs"
+            zero_zs.write_text("fn id64(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            zero_proof = proj / "proofs" / "ZeroOb.lean"
+            zero_proof.write_text(
+                "import Gen.ZeroOb\n"
+                "namespace Proofs.ZeroOb\n"
+                "theorem poisoned : False := by sorry\n"
+                "end Proofs.ZeroOb\n",
+                encoding="utf-8",
+            )
+            zero_out = proj / "zero_out.c"
+            err_zero = io.StringIO()
+            with mock.patch("sys.stderr", err_zero):
+                rc_bad = cli_main(["emit-c", str(zero_zs), "-o", str(zero_out)])
+            self.assertEqual(rc_bad, 2, "0-obligation verified `emit-c` bypassed Lean 4 Gate!")
+            self.assertFalse(zero_out.exists())
+
+            # Fixing `proofs/ZeroOb.lean` unlocks Lean-emitted C11
+            zero_proof.write_text(
+                "import Gen.ZeroOb\n"
+                "namespace Proofs.ZeroOb\n"
+                "theorem sound_truth : True := trivial\n"
+                "end Proofs.ZeroOb\n",
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(["emit-c", str(zero_zs), "-o", str(zero_out)])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(zero_out.is_file())
+            self.assertIn("@generated by lean4-zensin", zero_out.read_text(encoding="utf-8"))
+
+    def test_lean_and_python_sema_reject_cyclic_preds_and_const_mem_reads(self) -> None:
+        """Proactive TCB frontend parity test:
+        Both Python `sema.analyze` and Lean `zensin check` must reject cyclic/forward `pred`
+        definitions (which would exhaust predicate fuel) and runtime `mem[i]` loads inside
+        module-level `const` initializers.
+        """
+        from zsc.audit import find_lean_toolchain
+        from zsc.builder import ensure_zensin_exe, resolve_project_layout
+        from zsc.sema import SemanticError
+
+        bad_cases = (
+            "pred A(x: u64) { B(x) }\npred B(x: u64) { A(x) }\nfn f(x: u64) -> u64 { return x }\n",
+            "pred Loop(x: u64) { Loop(x) }\nfn f(x: u64) -> u64 { return x }\n",
+            "mem arr: u64[4]\nconst BAD: u64 = arr[0]\nfn f(x: u64) -> u64 { return x }\n",
+        )
+        for src in bad_cases:
+            with self.assertRaises(SemanticError):
+                analyze(parse(src))
+
+        toolchain = find_lean_toolchain()
+        if toolchain is not None:
+            lake_bin, _ = toolchain
+            layout = resolve_project_layout(ROOT_DIR)
+            zensin_exe, err = ensure_zensin_exe(lake_bin, layout)
+            self.assertIsNotNone(zensin_exe, err)
+            assert zensin_exe is not None
+            with tempfile.TemporaryDirectory() as tmpdir:
+                for idx, src in enumerate(bad_cases):
+                    p = Path(tmpdir) / f"bad_{idx}.zs"
+                    p.write_text(src, encoding="utf-8")
+                    res = subprocess.run(
+                        [str(zensin_exe), "check", str(p)],
+                        cwd=str(ROOT_DIR),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"Lean `zensin check` accepted:\n{src}")
+
 
 if __name__ == "__main__":
     unittest.main()

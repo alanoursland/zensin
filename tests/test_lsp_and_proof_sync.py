@@ -1184,6 +1184,100 @@ class TestVsCodeExtensionAndLsp(unittest.TestCase):
             f"hasUsableLeanToolchain Node probe failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_preview_verified_c_rejects_and_quarantines_tampered_c_or_drifted_proofs(self) -> None:
+        """Regression test (Review Round 6 Finding #3 + Proactive Proof-Drift Invalidation):
+        `zensin/previewVerifiedC` must validate `build/c/<stem>.c` and `proofs/<Mod>.lean`
+        against `build/manifest.json` SHA-256 hashes before labeling C11 output as verified.
+        Tampering with `build/c/<stem>.c` or modifying `proofs/<Mod>.lean` on disk after
+        verification must immediately quarantine `build/c/<stem>.c` and downgrade the preview
+        to `[UNVERIFIED PREVIEW — COMPILATION GATE LOCKED]`.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj = Path(tmpdir) / "preview_integrity_proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / "proofs").mkdir(parents=True)
+
+            zs_file = proj / "src" / "guard_preview.zs"
+            zs_src = "fn clamp_low(x: u64) -> (r: u64)\nwhere (r <= 3) {\n    return x & 3\n}\n"
+            zs_file.write_text(zs_src, encoding="utf-8")
+
+            proof_file = proj / "proofs" / "GuardPreview.lean"
+            clean_proof = (
+                "import Gen.GuardPreview\n\n"
+                "namespace Proofs.GuardPreview\n"
+                "theorem extra_truth : True := trivial\n"
+                "end Proofs.GuardPreview\n"
+            )
+            proof_file.write_text(clean_proof, encoding="utf-8")
+
+            uri = path_to_uri(zs_file)
+            srv = ZensinLanguageServer(background_lean=False)
+            srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": path_to_uri(proj)}}
+            )
+            srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": uri, "version": 1, "text": zs_src}},
+                }
+            )
+
+            # 1. Initial kernel verification succeeds and emits `build/c/guard_preview.c`
+            ver1 = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(ver1["status"], "verified", ver1.get("kernelError"))
+
+            built_c = proj / "build" / "c" / "guard_preview.c"
+            self.assertTrue(built_c.is_file())
+
+            prev_ok = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 3, "method": "zensin/previewVerifiedC", "params": {"uri": uri}}
+            )["result"]
+            self.assertTrue(prev_ok["verified"])
+            self.assertIn("[LEAN 4 KERNEL VERIFIED FREESTANDING C11]", prev_ok["cSource"])
+
+            # 2. Tamper with `build/c/guard_preview.c` on disk without touching `.zs`!
+            built_c.write_text(
+                built_c.read_text(encoding="utf-8") + "\n/* INJECTED TAMPERED BACKDOOR */\n",
+                encoding="utf-8",
+            )
+            prev_tampered = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 4, "method": "zensin/previewVerifiedC", "params": {"uri": uri}}
+            )["result"]
+            self.assertFalse(
+                prev_tampered["verified"],
+                "C11 preview trusted tampered `build/c/` artifact whose SHA-256 mismatched manifest!",
+            )
+            self.assertIn("[UNVERIFIED PREVIEW — COMPILATION GATE LOCKED]", prev_tampered["cSource"])
+            self.assertNotIn("INJECTED TAMPERED BACKDOOR", prev_tampered["cSource"])
+            self.assertFalse(built_c.exists(), "Tampered `build/c/` artifact was not quarantined!")
+
+            # 3. Re-verify cleanly, then drift `proofs/GuardPreview.lean` on disk without touching `.zs`!
+            ver2 = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 5, "method": "zensin/verifyNow", "params": {"uri": uri}}
+            )["result"]
+            self.assertEqual(ver2["status"], "verified", ver2.get("kernelError"))
+            self.assertTrue(built_c.is_file())
+
+            proof_file.write_text(
+                "import Gen.GuardPreview\n\n"
+                "namespace Proofs.GuardPreview\n"
+                "theorem broken_after_verify : False := by sorry\n"
+                "end Proofs.GuardPreview\n",
+                encoding="utf-8",
+            )
+            prev_drifted_proof = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 6, "method": "zensin/previewVerifiedC", "params": {"uri": uri}}
+            )["result"]
+            self.assertFalse(
+                prev_drifted_proof["verified"],
+                "C11 preview stayed marked verified after companion `proofs/*.lean` drifted on disk!",
+            )
+            self.assertIn("[UNVERIFIED PREVIEW — COMPILATION GATE LOCKED]", prev_drifted_proof["cSource"])
+            self.assertFalse(built_c.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

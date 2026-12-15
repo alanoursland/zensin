@@ -108,7 +108,8 @@ def _find_lake_workspace(proof_file: Path) -> Optional[Path]:
 
 def strip_lean_comments(text: str) -> str:
     """Removes Lean 4 block comments `/- ... -/` (nested) and line comments `-- ...`
-    while preserving line numbers so `sorry` / `axiom` line reporting stays exact.
+    while preserving string/char literals and exact line numbers so `sorry` / `axiom`
+    line reporting stays exact.
     """
     chars = list(text)
     n = len(chars)
@@ -116,6 +117,24 @@ def strip_lean_comments(text: str) -> str:
     depth = 0
     while i < n:
         if depth == 0:
+            if chars[i] == "'":
+                if i + 3 < n and chars[i + 1] == "\\" and chars[i + 3] == "'":
+                    i += 4
+                    continue
+                if i + 2 < n and chars[i + 1] != "\\" and chars[i + 2] == "'":
+                    i += 3
+                    continue
+            if chars[i] == '"':
+                i += 1
+                while i < n:
+                    if chars[i] == "\\" and i + 1 < n:
+                        i += 2
+                    elif chars[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                continue
             if i + 1 < n and chars[i] == "/" and chars[i + 1] == "-":
                 depth = 1
                 chars[i] = " "
@@ -151,11 +170,11 @@ LEAN_MODULE_HEADER_RE = re.compile(
 )
 
 LEAN_HEADER_IMPORT_RE = re.compile(
-    r"\s*(?:;\s*)*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.]+)(?:\s*;)*)"
+    r"\s*(?:;\s*)*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.«»']+)(?:\s*;)*)"
 )
 
 LEAN_IMPORT_RE = re.compile(
-    r"(?m)(?:^|(?<=;))[ \t]*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.]+)(?:[ \t]*;)*)"
+    r"(?m)(?:^|(?<=;))[ \t]*(?P<stmt>(?:(?:public|meta)\s+)*import(?:\s+(?:all|runtime))?\s+(?P<mod>[A-Za-z0-9_.«»']+)(?:[ \t]*;)*)"
 )
 
 
@@ -238,9 +257,14 @@ def collect_workspace_proof_deps(
 
         cur_imps, _ = strip_lean_import_decls(cur_raw)
         for imp in cur_imps:
-            if imp in skip_modules or imp.split(".", 1)[0] in skip_pkgs:
+            imp_clean = imp.replace("«", "").replace("»", "")
+            if (
+                imp in skip_modules
+                or imp_clean in skip_modules
+                or imp_clean.split(".", 1)[0] in skip_pkgs
+            ):
                 continue
-            imp_rel = Path(*imp.split(".")).with_suffix(".lean")
+            imp_rel = Path(*imp_clean.split(".")).with_suffix(".lean")
             resolved_dep = next(
                 (
                     (base / imp_rel).resolve()

@@ -271,7 +271,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             total_obs = sum(len(c.obligations) for c in checked.fn_contracts.values())
             lean_verified_c_text: Optional[str] = None
             if not args.unverified:
-                if getattr(args, "auto_gate", False):
+                if getattr(args, "auto_gate", False) or (total_obs == 0 and args.proofs is None):
                     from .builder import build_single_module
 
                     bres = build_single_module(
@@ -283,9 +283,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if not bres.verified:
                         _safe_write(sys.stderr, (bres.error_message or "Lean 4 Gate failed.") + "\n")
                         return 2
-                    if args.cmd == "emit-c" and "c" in bres.emitted_targets:
-                        lean_verified_c_text = bres.emitted_targets["c"].read_text(encoding="utf-8")
-                elif total_obs > 0 or args.proofs is not None:
+                    if args.cmd == "emit-c":
+                        c_target = bres.emitted_targets.get("c")
+                        if c_target is None or not c_target.is_file():
+                            _safe_write(
+                                sys.stderr,
+                                "VERIFIED C11 EMISSION BLOCKED: Lean 4 `zensin` compiler did not produce verified C11 artifact.\n",
+                            )
+                            return 2
+                        lean_verified_c_text = c_target.read_text(encoding="utf-8")
+                else:
                     if args.proofs is None:
                         print(
                             f"COMPILATION GATE LOCKED: {args.source} has {total_obs} proof obligation(s). "
@@ -295,37 +302,36 @@ def main(argv: Optional[List[str]] = None) -> int:
                         )
                         return 2
                     rep = generate_audit_report(checked, str(args.source), proof_file=args.proofs)
-                    if rep.lean_audit is not None and not rep.lean_audit.passed:
+                    if rep.lean_audit is None or not rep.lean_audit.passed or not rep.lean_audit.kernel_verified:
                         _safe_write(sys.stderr, rep.summary_text)
                         return 2
                     if args.cmd == "emit-c":
-                        from .builder import emit_c_via_lean
+                        from .builder import emit_c_via_lean_checked
 
-                        lean_verified_c_text = emit_c_via_lean(
+                        lean_verified_c_text, lean_c_err = emit_c_via_lean_checked(
                             src_text,
                             line_directives=getattr(args, "line_directives", False),
                             source_label=args.source.as_posix(),
                             workspace_hint=args.source.resolve().parent,
                         )
-                elif args.cmd == "emit-c":
-                    from .builder import emit_c_via_lean
-
-                    lean_verified_c_text = emit_c_via_lean(
-                        src_text,
-                        line_directives=getattr(args, "line_directives", False),
-                        source_label=args.source.as_posix(),
-                        workspace_hint=args.source.resolve().parent,
-                    )
+                        if lean_verified_c_text is None:
+                            _safe_write(
+                                sys.stderr,
+                                "VERIFIED C11 EMISSION BLOCKED: Lean 4 `zensin` compiler failed to emit verified C11 "
+                                "(refusing unverified Python emitter fallback).\n"
+                                + (f"{lean_c_err}\n" if lean_c_err else ""),
+                            )
+                            return 2
             if args.cmd == "emit-c":
-                code = (
-                    lean_verified_c_text
-                    if lean_verified_c_text is not None
-                    else emit_c(
+                if not args.unverified:
+                    assert lean_verified_c_text is not None
+                    code = lean_verified_c_text
+                else:
+                    code = emit_c(
                         checked,
                         line_directives=getattr(args, "line_directives", False),
                         source_label=args.source.as_posix(),
                     )
-                )
             else:
                 code = emit_rust(checked, extern_c_abi=getattr(args, "ffi_c", False))
             if args.output:
