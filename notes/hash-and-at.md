@@ -1,6 +1,6 @@
 # Hash (`#`) and At (`@`) — References & Indirection
 
-> **Status:** Working notes capturing the `#` / `@` ("hash-at") concept and open tuple-interaction problems. Nothing is written in stone; tuple interactions are intentionally punted for later.
+> **Milestone D.** [Option 3](tuple-hash-at-options.md) resolves records through `mem` views. `#rows[i].field` selects a word lens, `@p` dereferences it and `(@fp)(args)` calls a function reference. The earlier tuple proposals below remain historical.
 
 ---
 

@@ -170,6 +170,59 @@ theorem State.readRef_writeRef_other (s s' : State) (r1 r2 : MemRef) (v : Val)
             simp [State.readRef, State.setMem, hI]
           · simp [State.readRef, State.setMem, hR]
 
+/-- The physical address computed by a checked field projection is exact.
+    A bound on the modular product alone would allow very large rows to alias row zero. -/
+theorem record_slot_exact {rows stride row off : Word}
+    (hSize : rows.toNat * stride.toNat < 2^64)
+    (hRow : row < rows) (hOff : off < stride) :
+    (row * stride + off).toNat = row.toNat * stride.toNat + off.toNat ∧
+    (row * stride + off).toNat < rows.toNat * stride.toNat := by
+  have h := Nat.mul_le_mul_right stride.toNat (BitVec.lt_def.mp hRow)
+  rw [Nat.succ_mul] at h
+  have hBound := Nat.lt_of_lt_of_le
+    (Nat.add_lt_add_left (BitVec.lt_def.mp hOff) (row.toNat * stride.toNat)) h
+  rw [BitVec.toNat_add, BitVec.toNat_mul, Nat.mod_eq_of_lt (by omega),
+    Nat.mod_eq_of_lt (by omega)]
+  exact ⟨rfl, hBound⟩
+
+/-- Two different row/field pairs give independent memory lenses, including
+    adjacent fields of the same row. -/
+theorem State.record_field_isolation (s s' : State) (region : String) (v : Word)
+    {rows stride r₁ r₂ f₁ f₂ : Word}
+    (hSize : rows.toNat * stride.toNat < 2^64)
+    (hr₁ : r₁ < rows) (hf₁ : f₁ < stride) (hr₂ : r₂ < rows) (hf₂ : f₂ < stride)
+    (distinct : r₁ ≠ r₂ ∨ f₁ ≠ f₂)
+    (hWrite : s.writeRef (.memCell region (r₁ * stride + f₁)) (.word v) = some s') :
+    s'.readRef (.memCell region (r₂ * stride + f₂)) =
+      s.readRef (.memCell region (r₂ * stride + f₂)) := by
+  apply State.readRef_writeRef_other _ _ _ _ _ hWrite
+  intro heq
+  injection heq with _ h
+  have hn := congrArg BitVec.toNat h
+  rw [(record_slot_exact hSize hr₂ hf₂).1, (record_slot_exact hSize hr₁ hf₁).1] at hn
+  have hmod := congrArg (· % stride.toNat) hn
+  simp only [Nat.mul_comm _ stride.toNat, Nat.mul_add_mod,
+    Nat.mod_eq_of_lt (BitVec.lt_def.mp hf₁), Nat.mod_eq_of_lt (BitVec.lt_def.mp hf₂)] at hmod
+  have he : f₂ = f₁ := BitVec.eq_of_toNat_eq hmod
+  subst f₂
+  have hpos : 0 < stride.toNat := Nat.zero_lt_of_lt (BitVec.lt_def.mp hf₁)
+  have he' : r₂ = r₁ := BitVec.eq_of_toNat_eq
+    (Nat.mul_right_cancel hpos (Nat.add_right_cancel hn))
+  subst r₂
+  simp at distinct
+
+/-- The two caller checks for byte buffers imply a non-wrapping, in-bounds
+    address for every byte the external implementation may access. -/
+theorem byte_slice_in_bounds {cap off len i : Word}
+    (hOff : off < cap) (hLen : len ≤ cap - off) (hi : i < len) :
+    (off + i).toNat = off.toNat + i.toNat ∧ off + i < cap := by
+  rw [BitVec.le_def, BitVec.toNat_sub_of_le (BitVec.le_def.mpr
+    (Nat.le_of_lt (BitVec.lt_def.mp hOff)))] at hLen
+  rw [BitVec.lt_def] at hOff hi
+  have hCap := cap.isLt
+  rw [BitVec.lt_def, BitVec.toNat_add, Nat.mod_eq_of_lt (by omega)]
+  exact ⟨rfl, by omega⟩
+
 /-- Stack-Frame Lifetime Safety Law: popping a callee stack frame (`sCaller.curFrame + 1`)
     guarantees that any escaping reference `.frameLocal (sCaller.curFrame + 1) x` to a dead
     callee local variable deterministically traps on both load and store (`readRef = none`
@@ -381,9 +434,30 @@ def mergeExtState (sPre sRawPost : State) : State :=
     consts   := sPre.consts
     predVars := sPre.predVars }
 
-/-- Evaluates an `ext fn`'s optional precondition in an ephemeral parameter frame. -/
+/-- The argument must designate a live memory cell, even for a zero count.
+    Checking the remaining capacity avoids modular addition overflow. -/
+def ByteBufferContract.valid (b : ByteBufferContract) (args : List Val)
+    (capacity : String → Word) : Bool :=
+  match args[b.pointer]?, args[b.count]? with
+  | some (.ref (.memCell r off)), some (.word len) =>
+      off < capacity r && len ≤ capacity r - off
+  | _, _ => false
+
+/-- Byte I/O may change only the union of writable windows. The external
+    implementation must also preserve active stack slots and byte widths. -/
+def ByteEffects (decl : ExtFnDecl) (args : List Val) (before after : State) : Prop :=
+  decl.buffers ≠ [] →
+    (∀ f, f ≤ before.curFrame → after.frames f = before.frames f) ∧
+    ∀ r i, after.mem r i ≠ before.mem r i →
+      after.mem r i < 256 ∧
+      ∃ b ∈ decl.buffers, b.writable = true ∧ ∃ off len : Word,
+        args[b.pointer]? = some (.ref (.memCell r off)) ∧
+        args[b.count]? = some (.word len) ∧ off ≤ i ∧ i - off < len
+
+/-- Evaluates the byte windows and optional precondition in an ephemeral parameter frame. -/
 def evalExtPre (mod : ModuleIR) (extDecl : ExtFnDecl) (argVals : List Val) (s : State) :
     Option Bool :=
+  if !extDecl.buffers.all (fun b => b.valid argVals s.memCap) then some false else
   match extDecl.preCond with
   | none => some true
   | some preE =>

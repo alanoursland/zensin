@@ -30,7 +30,7 @@ inductive ZsExpr where
   | ident   (name : String) (span : ZsSpan)
   | unary   (op : String) (operand : ZsExpr) (span : ZsSpan)
   | binary  (op : String) (left right : ZsExpr) (span : ZsSpan)
-  | index   (base idx : ZsExpr) (span : ZsSpan)
+  | index   (base idx : ZsExpr) (span : ZsSpan) (field : Option String := none)
   | call    (callee : ZsExpr) (args : List ZsExpr) (span : ZsSpan)
 end
 
@@ -48,7 +48,7 @@ def ZsExpr.span : ZsExpr → ZsSpan
   | .ident _ sp => sp
   | .unary _ _ sp => sp
   | .binary _ _ _ sp => sp
-  | .index _ _ sp => sp
+  | .index _ _ sp _ => sp
   | .call _ _ sp => sp
 
 mutual
@@ -77,7 +77,7 @@ partial def ZsExpr.structEq : ZsExpr → ZsExpr → Bool
   | .unary op1 e1 _, .unary op2 e2 _ => op1 == op2 && ZsExpr.structEq e1 e2
   | .binary op1 l1 r1 _, .binary op2 l2 r2 _ =>
       op1 == op2 && ZsExpr.structEq l1 l2 && ZsExpr.structEq r1 r2
-  | .index b1 i1 _, .index b2 i2 _ => ZsExpr.structEq b1 b2 && ZsExpr.structEq i1 i2
+  | .index b1 i1 _ f1, .index b2 i2 _ f2 => f1 == f2 && ZsExpr.structEq b1 b2 && ZsExpr.structEq i1 i2
   | .call c1 a1 _, .call c2 a2 _ => ZsExpr.structEq c1 c2 && ZsExpr.listStructEq a1 a2
   | _, _ => false
 
@@ -126,6 +126,7 @@ structure ZsReturnSpec where
   deriving Inhabited
 
 inductive ZsTopDecl where
+  | structDecl (name : String) (fields : List ZsParam) (span : ZsSpan)
   | constDecl (name : String) (typeAnn : Option ZsTypeExpr) (value : ZsExpr) (span : ZsSpan)
   | memDecl   (name : String) (size : Nat) (elemType : ZsTypeExpr) (span : ZsSpan)
   | predDecl  (name : String) (params : List ZsParam) (body : ZsExpr) (span : ZsSpan)
@@ -137,6 +138,7 @@ inductive ZsTopDecl where
 
 def ZsTopDecl.name : ZsTopDecl → String
   | .constDecl n _ _ _ => n
+  | .structDecl n _ _ => n
   | .memDecl n _ _ _ => n
   | .predDecl n _ _ _ => n
   | .extFnDecl n _ _ _ _ => n
@@ -144,6 +146,7 @@ def ZsTopDecl.name : ZsTopDecl → String
 
 def ZsTopDecl.span : ZsTopDecl → ZsSpan
   | .constDecl _ _ _ sp => sp
+  | .structDecl _ _ sp => sp
   | .memDecl _ _ _ sp => sp
   | .predDecl _ _ _ sp => sp
   | .extFnDecl _ _ _ _ sp => sp
@@ -212,17 +215,17 @@ partial def formatZsExpr (expr : ZsExpr) (parentPrec : Nat := 0) (isRightChild :
         | .binary _ _ _ _ => s!"({formatZsExpr operand 0 false})"
         | _ => formatZsExpr operand 100 false
       s!"{op}{inner}"
-  | .index base idx _ =>
+  | .index base idx _ field =>
       let baseS :=
         match base with
         | .unary _ _ _ | .binary _ _ _ _ => s!"({formatZsExpr base 0 false})"
         | _ => formatZsExpr base 200 false
-      s!"{baseS}[{formatZsExpr idx 0 false}]"
+      s!"{baseS}[{formatZsExpr idx 0 false}]" ++ (field.map ("." ++ ·)).getD ""
   | .call callee args _ =>
       let rawCallee := formatZsExpr callee 0 false
       let calleeS :=
         match callee with
-        | .ident _ _ | .index _ _ _ | .call _ _ _ => rawCallee
+        | .ident _ _ | .index _ _ _ _ | .call _ _ _ => rawCallee
         | _ => s!"({rawCallee})"
       let argsS := String.intercalate ", " (args.map (fun a => formatZsExpr a 0 false))
       s!"{calleeS}({argsS})"
@@ -246,7 +249,7 @@ structure ZsToken where
   deriving Repr, Inhabited
 
 def isKeyword (w : String) : Bool :=
-  w == "import" || w == "let" || w == "fn" || w == "pred" || w == "const" || w == "mem" ||
+  w == "struct" || w == "import" || w == "let" || w == "fn" || w == "pred" || w == "const" || w == "mem" ||
   w == "ext" || w == "must" || w == "where" || w == "invariant" ||
   w == "if" || w == "else" || w == "while" || w == "return" ||
   w == "true" || w == "false"
@@ -257,7 +260,7 @@ def isTwoCharToken (s : String) : Bool :=
 
 def isOneCharToken (c : Char) : Bool :=
   c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
-  c == ':' || c == ',' || c == ';' || c == '=' || c == '+' || c == '-' ||
+  c == '.' || c == ':' || c == ',' || c == ';' || c == '=' || c == '+' || c == '-' ||
   c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^' ||
   c == '~' || c == '!' || c == '<' || c == '>' || c == '#' || c == '@'
 
@@ -483,7 +486,7 @@ private def maxU64Nat : Nat := 0xFFFFFFFFFFFFFFFF
 
 private def isAssignablePlace : ZsExpr → Bool
   | .ident _ _ => true
-  | .index _ _ _ => true
+  | .index _ _ _ _ => true
   | .unary "@" _ _ => true
   | _ => false
 
@@ -546,7 +549,11 @@ private partial def parsePostfix : ParseM ZsExpr := do
       let idxTok ← advanceTok
       let idxExpr ← parseExpr 1
       let _ ← expectTok "]"
-      expr := .index expr idxExpr idxTok.span
+      let field ←
+        if (← matchTok ["."]).isSome then
+          pure (some (← expectTok "IDENT" (some "Expected field name after '.'")).value)
+        else pure none
+      expr := .index expr idxExpr idxTok.span field
     else
       break
   return expr
@@ -853,6 +860,21 @@ private partial def parseConstDecl : ParseM ZsTopDecl := do
   expectStmtEnd
   return .constDecl nameTok.value tAnn val kw.span
 
+private def parseStructDecl : ParseM ZsTopDecl := do
+  let kw ← expectTok "struct"
+  let name ← expectTok "IDENT"
+  skipNewlines
+  let _ ← expectTok "{"
+  skipNewlines
+  let mut fields : Array ZsParam := #[]
+  while (← peekTok).kind != "}" do
+    let f ← expectTok "IDENT" (some "Expected struct field name")
+    let ty ← if (← matchTok [":"]).isSome then parseType else pure (.named "u64" [] f.span)
+    fields := fields.push { name := f.value, typeAnn := some ty, span := f.span }
+    if (← matchTok [","]).isSome then skipNewlines else expectStmtEnd
+  let _ ← expectTok "}"
+  return .structDecl name.value fields.toList kw.span
+
 private partial def parseMemDecl : ParseM ZsTopDecl := do
   let kw ← expectTok "mem"
   let nameTok ← expectTok "IDENT" (some "Expected memory array name after 'mem'")
@@ -918,13 +940,14 @@ private partial def parseTopDecl : ParseM ZsTopDecl := do
   if tok.kind == "import" then
     parseFail tok.span "'import' declarations must appear at the top of the module before other declarations"
   else if tok.kind == "const" then parseConstDecl
+  else if tok.kind == "struct" then parseStructDecl
   else if tok.kind == "mem" then parseMemDecl
   else if tok.kind == "pred" then parsePredDecl
   else if tok.kind == "ext" then parseExtDecl
   else if tok.kind == "fn" then parseFnDecl
   else
     let shown := if tok.value.isEmpty then tok.kind else tok.value
-    parseFail tok.span s!"Expected top-level declaration ('import', 'fn', 'pred', 'const', 'mem', 'ext'), got '{shown}'"
+    parseFail tok.span s!"Expected top-level declaration ('import', 'fn', 'pred', 'const', 'struct', 'mem', 'ext'), got '{shown}'"
 
 private partial def parseProgramM : ParseM ZsProgram := do
   let mut imports : List ZsImportDecl := []

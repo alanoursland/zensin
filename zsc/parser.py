@@ -34,6 +34,7 @@ from .ast_nodes import (
     ReturnStmt,
     Span,
     Stmt,
+    StructDecl,
     TopDecl,
     TypeExpr,
     UnaryExpr,
@@ -155,6 +156,8 @@ class Parser:
             )
         if tok.kind == "const":
             return self.parse_const_decl()
+        if tok.kind == "struct":
+            return self.parse_struct_decl()
         if tok.kind == "mem":
             return self.parse_mem_decl()
         if tok.kind == "pred":
@@ -164,7 +167,7 @@ class Parser:
         if tok.kind == "fn":
             return self.parse_fn_decl()
         raise ParseError(
-            f"Expected top-level declaration ('import', 'fn', 'pred', 'const', 'mem', 'ext'), got '{tok.value or tok.kind}'",
+            f"Expected top-level declaration ('import', 'fn', 'pred', 'const', 'struct', 'mem', 'ext'), got '{tok.value or tok.kind}'",
             tok.span,
         )
 
@@ -178,6 +181,24 @@ class Parser:
         val = self.parse_expr()
         self.expect_stmt_end()
         return ConstDecl(name=name_tok.value, type_ann=type_ann, value=val, span=kw.span)
+
+    def parse_struct_decl(self) -> StructDecl:
+        kw = self.expect("struct")
+        name = self.expect("IDENT")
+        self.skip_newlines()
+        self.expect("{")
+        self.skip_newlines()
+        fields = []
+        while self.peek().kind != "}":
+            f = self.expect("IDENT", "Expected struct field name")
+            ty = self.parse_type() if self.match(":") else NamedType("u64", span=f.span)
+            fields.append(Param(f.value, ty, f.span))
+            if self.match(","):
+                self.skip_newlines()
+            else:
+                self.expect_stmt_end()
+        self.expect("}")
+        return StructDecl(name.value, tuple(fields), kw.span)
 
     def parse_mem_decl(self) -> MemDecl:
         kw = self.expect("mem")
@@ -586,7 +607,8 @@ class Parser:
                 idx_tok = self.advance()
                 idx_expr = self.parse_expr()
                 self.expect("]")
-                expr = IndexExpr(base=expr, index=idx_expr, span=idx_tok.span)
+                field_name = self.expect("IDENT", "Expected field name after '.'").value if self.match(".") else None
+                expr = IndexExpr(expr, idx_expr, idx_tok.span, field_name)
             else:
                 break
         return expr

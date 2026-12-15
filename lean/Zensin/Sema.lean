@@ -76,9 +76,19 @@ structure ZsMemInfo where
   name       : String
   size       : Nat
   elemType   : ZsTypeExpr
+  fields     : List ZsParam := []  -- nonempty for a fixed record view; size counts rows
   span       : ZsSpan
   sourceFile : Option String := none
   deriving Inhabited
+
+def ZsMemInfo.capacity (m : ZsMemInfo) : Nat :=
+  m.size * max 1 m.fields.length
+
+def ZsMemInfo.isByte (m : ZsMemInfo) : Bool :=
+  m.elemType == .named "u8" [] {}
+
+def ZsMemInfo.field? (m : ZsMemInfo) (name : Option String) : Option ZsParam :=
+  m.fields.find? (fun f => some f.name == name)
 
 structure ZsConstInfo where
   name       : String
@@ -124,6 +134,7 @@ structure CheckedZsProgram where
   localProgram    : ZsProgram := {}
   consts          : AssocList ZsConstInfo
   mems            : AssocList ZsMemInfo
+  layouts         : AssocList (List ZsParam) := []
   preds           : AssocList ZsPredInfo
   fnContracts     : AssocList ZsFnContract
   importedModules : List ImportedZsModule := []
@@ -134,13 +145,24 @@ structure CheckedZsProgram where
    Free Identifiers, Substitution & Mutation Analysis
    ========================================================================= -/
 
+/-- Shared physical projection for IR, executable Lean and proof obligations.
+    The checker verifies the logical row before any modular multiplication. -/
+def slotIndex (checked : CheckedZsProgram) (region : String) (row : ZsExpr)
+    (field : Option String) : ZsExpr :=
+  match assocFind? checked.mems region, field with
+  | some m, some f =>
+      let offset := m.fields.findIdx (·.name == f)
+      let base := ZsExpr.binary "*" row (.intLit m.fields.length "" {}) row.span
+      if offset == 0 then base else .binary "+" base (.intLit offset "" {}) row.span
+  | _, _ => row
+
 partial def freeIdents (expr : ZsExpr) : List String :=
   match expr with
   | .intLit _ _ _ | .boolLit _ _ => []
   | .ident name _ => [name]
   | .unary _ op _ => freeIdents op
   | .binary _ l r _ => strSetUnion (freeIdents l) (freeIdents r)
-  | .index b i _ => strSetUnion (freeIdents b) (freeIdents i)
+  | .index b i _ _ => strSetUnion (freeIdents b) (freeIdents i)
   | .call callee args _ =>
       let cIds :=
         match callee with
@@ -154,7 +176,7 @@ partial def substZsExpr (expr : ZsExpr) (mapping : AssocList ZsExpr) : ZsExpr :=
   | .ident name _ => (assocFind? mapping name).getD expr
   | .unary op operand sp => .unary op (substZsExpr operand mapping) sp
   | .binary op l r sp => .binary op (substZsExpr l mapping) (substZsExpr r mapping) sp
-  | .index b i sp => .index (substZsExpr b mapping) (substZsExpr i mapping) sp
+  | .index b i sp f => .index (substZsExpr b mapping) (substZsExpr i mapping) sp f
   | .call callee args sp =>
       let newCallee :=
         match callee with
@@ -198,6 +220,7 @@ partial def mutatedVarsInStmts (stmts : List ZsStmt) (isImpure : ZsExpr → Bool
 private structure SemaState where
   consts     : AssocList ZsConstInfo := []
   mems       : AssocList ZsMemInfo := []
+  layouts    : AssocList (List ZsParam) := []
   preds      : AssocList ZsPredInfo := []
   fns        : AssocList ZsTopDecl := []
   contracts  : AssocList ZsFnContract := []
@@ -256,6 +279,13 @@ private def annotationPredicateExpr (st : SemaState) (subject : ZsExpr)
         none
   | _ => none
 
+/-- Checked buffer types carry the zero-based position of their length parameter.
+    This also makes imported signatures independent of parameter spelling. -/
+def byteView? : ZsTypeExpr → Option (Bool × Nat)
+  | .named "bytes" [.intLit i _ _] _ => some (false, i)
+  | .named "mut_bytes" [.intLit i _ _] _ => some (true, i)
+  | _ => none
+
 private partial def isPureValueExpr (st : SemaState) : ZsExpr → Bool
   | .intLit _ _ _ | .boolLit _ _ | .ident _ _ => true
   | .unary op operand _ =>
@@ -264,7 +294,7 @@ private partial def isPureValueExpr (st : SemaState) : ZsExpr → Bool
       else
         false
   | .binary _ l r _ => isPureValueExpr st l && isPureValueExpr st r
-  | .index base idx _ =>
+  | .index base idx _ _ =>
       match base with
       | .ident _ _ => isPureValueExpr st idx
       | _ => false
@@ -276,6 +306,24 @@ private partial def isPureValueExpr (st : SemaState) : ZsExpr → Bool
       else
         false
   | .call _ _ _ => false
+
+-- Re-evaluating a load after writable I/O can change the meaning of a postcondition.
+-- A scalar let binding captures the old value when the caller needs that fact.
+private partial def independentOfMemory : ZsExpr → Bool
+  | .intLit .. | .boolLit .. | .ident .. => true
+  | .unary op x _ => op != "@" && op != "#" && independentOfMemory x
+  | .binary _ x y _ => independentOfMemory x && independentOfMemory y
+  | _ => false
+
+private def stableCallArgs (st : SemaState) (fc : ZsFnContract) (args : List ZsExpr)
+    (post : Option ZsExpr := none) : Bool :=
+  -- A loaded flag, for example, cannot invalidate an unrelated result bound.
+  let reused := if fc.paramPhysTypes.any (fun pt => (byteView? pt).any (·.1))
+    then (post.map freeIdents).getD [] else []
+  (List.zip fc.params (List.zip fc.paramPhysTypes args)).all fun (p, pt, arg) =>
+    match byteView? pt, arg with
+    | some _, .unary "#" (.index _ idx _ _) _ => isPureValueExpr st idx
+    | _, _ => isPureValueExpr st arg && (!reused.contains p.name || independentOfMemory arg)
 
 private def refVarsInEnv (env : AssocList ZsTypeExpr) : List String :=
   env.foldl (fun acc (vn, vt) =>
@@ -420,7 +468,7 @@ private partial def inferExprType
             cOut := some cNext
       return (u64ZsType, cOut)
 
-  | .index base idx sp =>
+  | .index base idx sp field =>
       let memDecl ←
         match base with
         | .ident mName _ =>
@@ -428,6 +476,11 @@ private partial def inferExprType
             | some m => pure m
             | none => semaFail sp s!"Indexing '[...]' requires a declared 'mem' array, got '{formatZsExpr base}'"
         | _ => semaFail sp s!"Indexing '[...]' requires a declared 'mem' array, got '{formatZsExpr base}'"
+      if !memDecl.fields.isEmpty && field.isNone then
+        semaFail sp s!"Record '{memDecl.name}[...]' requires a field projection"
+      if let some f := field then
+        if (memDecl.field? field).isNone then
+          semaFail sp s!"Unknown field '{f}' on '{memDecl.name}'"
       let c0 := optContract.map (fun c => { c with readsMem := strSetAdd c.readsMem memDecl.name })
       let (idxT, c1) ← inferExprType idx env assigned c0 pathAssumptions emitObs false
       if idxT != u64ZsType then
@@ -439,7 +492,7 @@ private partial def inferExprType
           let cNext ← addObligation cVal.name "UB_BOUNDS" cond
             s!"Index in bounds '{formatZsExpr idx} < {memDecl.size}' for '{memDecl.name}'" sp pathAssumptions cVal
           cOut := some cNext
-      return (memDecl.elemType, cOut)
+      return (if memDecl.isByte then u64ZsType else memDecl.elemType, cOut)
 
   | .call _ _ _ =>
       checkCall expr env assigned optContract pathAssumptions emitObs allowVoid
@@ -457,6 +510,8 @@ private partial def checkHashOf
   | .ident name _ =>
       if assocContains st.fns name then
         if let some fnC := assocFind? st.contracts name then
+          if fnC.paramPhysTypes.any (fun t => (byteView? t).isSome) then
+            semaFail sp "External byte buffers require a direct call"
           return (.refTy (.fnTy fnC.paramPhysTypes fnC.retPhysType {}) {}, optContract)
         if let some fnD := assocFind? st.fns name then
           let (ps, retOpt) :=
@@ -489,7 +544,14 @@ private partial def checkHashOf
           let cOut := optContract.map (fun c => { c with referencedLocals := strSetAdd c.referencedLocals name })
           return (.refTy vt {}, cOut)
 
-  | .index base _ _ =>
+  | .index base _ _ field =>
+      if let .ident region _ := base then
+        if let some m := assocFind? st.mems region then
+          if m.isByte then
+            semaFail sp "Byte references are only valid as direct external buffer arguments"
+          if let some f := m.field? field then
+            if (annotationPredicateExpr st operand f.typeAnn).isSome then
+              semaFail sp s!"Cannot take a mutable reference to refined field '{f.name}'"
       let (elemT, c1) ← inferExprType operand env assigned optContract pathAssumptions emitObs false
       let cOut :=
         match c1, base with
@@ -516,7 +578,33 @@ private partial def checkCall
       let mut argTypes : List ZsTypeExpr := []
       let mut runningAssumptions := pathAssumptions
       let mut curC := optContract
+      let initial ← get
+      let target := match callee with
+        | .ident n _ => assocFind? initial.contracts n
+        | _ => none
+      if let some fc := target then
+        if fc.paramPhysTypes.any (fun t => (byteView? t).isSome) then
+          if args.length != fc.params.length then
+            semaFail sp s!"Function '{fc.name}' expects {fc.params.length} argument(s), got {args.length}"
+          if !emitObs || !stableCallArgs initial fc args then
+            semaFail sp "Call external byte I/O in the body with #buffer[offset] and side-effect-free arguments"
       for a in args do
+        let expected := target.bind (fun fc => fc.paramPhysTypes[argTypes.length]?)
+        if let some (pt, writable, lenIdx) := expected.bind (fun pt => (byteView? pt).map (pt, ·)) then
+          let .unary "#" (cell@(.index (.ident region _) offset _ none)) _ := a
+            | semaFail a.span "Expected #buffer[offset] for external byte slice"
+          let some m := assocFind? initial.mems region
+            | semaFail a.span s!"Unknown byte buffer '{region}'"
+          if !m.isByte then semaFail a.span s!"Expected a u8 buffer, got '{region}'"
+          let (_, cNext) ← inferExprType cell env assigned curC runningAssumptions emitObs false
+          let some c := cNext | semaFail sp "Byte I/O requires a function body"
+          let remaining := ZsExpr.binary "-" (.intLit m.size "" {}) offset a.span
+          let fits := ZsExpr.binary "<=" args[lenIdx]! remaining a.span
+          let c ← addObligation c.name "SLICE_BOUNDS" fits
+            s!"Byte count must fit the remaining capacity of '{region}'" a.span runningAssumptions c
+          curC := some (if writable then { c with writesMem := strSetAdd c.writesMem region } else c)
+          argTypes := argTypes ++ [pt]
+          continue
         let (atTy, cNext) ← inferExprType a env assigned curC runningAssumptions emitObs false
         argTypes := argTypes ++ [atTy]
         curC := cNext
@@ -637,13 +725,14 @@ private partial def checkStmtSeq
             match initE with
             | .call (.ident calleeName _) callArgs _ =>
                 if let some calleeC := assocFind? stNow.contracts calleeName then
-                  if !calleeC.postconditions.isEmpty && callArgs.all (isPureValueExpr stNow) then
+                  if !calleeC.postconditions.isEmpty then
                     let retKey := calleeC.retName.getD "__ret"
                     let mut subMap : AssocList ZsExpr := [(retKey, .ident name sp)]
                     for (pObj, aExpr) in List.zip calleeC.params callArgs do
                       subMap := assocSet subMap pObj.name aExpr
                     for post in calleeC.postconditions do
-                      currAssumptions := currAssumptions ++ [substZsExpr post subMap]
+                      if stableCallArgs stNow calleeC callArgs (some post) then
+                        currAssumptions := currAssumptions ++ [substZsExpr post subMap]
             | _ => pure ()
             if let some predE := annotationPredicateExpr stNow (.ident name sp) typeAnn then
               let tAnnS := match typeAnn with | some t => formatZsType t | none => "u64"
@@ -686,7 +775,7 @@ private partial def checkStmtSeq
             if rhsIsPure && (rhsT == u64ZsType || rhsT == boolZsType) && !(freeIdents value).contains name then
               currAssumptions := currAssumptions ++ [.binary "==" (.ident name sp) value sp]
 
-        | .index base idx _ =>
+        | .index base idx _ field =>
             let (lhsT, c1Opt) ← inferExprType target currEnv currAssigned (some currC) currAssumptions true false
             currC := c1Opt.getD currC
             let stNow1 ← get
@@ -699,7 +788,14 @@ private partial def checkStmtSeq
               currAssumptions := invalidateMutableAssumptions stNow2 currAssumptions currEnv currC
             match base with
             | .ident memName _ =>
-                if assocContains stNow2.mems memName then
+                if let some m := assocFind? stNow2.mems memName then
+                  if m.isByte then
+                    currC ← addObligation currC.name "BYTE_RANGE" (.binary "<" value (.intLit 256 "" {}) sp)
+                      s!"Byte store to '{memName}' must fit in u8" sp currAssumptions currC
+                  if let some f := m.field? field then
+                    if let some pred := annotationPredicateExpr stNow2 value f.typeAnn then
+                      currC ← addObligation currC.name "FIELD_PRED" pred
+                        s!"Store to refined field '{memName}[...].{f.name}'" sp currAssumptions currC
                   currC := { currC with writesMem := strSetAdd currC.writesMem memName }
                   let invMem := strSetAdd (refVarsInEnv currEnv) memName
                   currAssumptions := currAssumptions.filter (fun a => strSetDisjoint (freeIdents a) invMem)
@@ -875,28 +971,58 @@ private partial def checkStmtSeq
 private def collectTopDecls (prog : ZsProgram)
     (importedOrigins : AssocList String := [])
     (localSourceFile : Option String := none) : SemaM Unit := do
+  -- Collect names first so the order of layout and memory declarations is immaterial.
+  for d in prog.decls do
+    if let .structDecl name fields sp := d then
+      if ["u64", "Word", "u8", "bool", "Type", "bytes", "mut_bytes"].contains name then
+        semaFail sp s!"Reserved layout name '{name}'"
+      if fields.isEmpty then semaFail sp s!"Empty struct '{name}'"
+      let mut names : List String := []
+      for f in fields do
+        if names.contains f.name then semaFail f.span s!"Duplicate field '{name}.{f.name}'"
+        names := f.name :: names
+      modify fun s => { s with layouts := assocSet s.layouts name fields }
   let mut seen : AssocList ZsSpan := []
   for d in prog.decls do
     if let some originMod := assocFind? importedOrigins d.name then
       semaFail d.span s!"Declaration '{d.name}' conflicts with imported declaration from '{originMod}'"
     if let some firstSp := assocFind? seen d.name then
       semaFail d.span s!"Duplicate top-level declaration '{d.name}' (first defined at {firstSp})"
+    if ["bytes", "mut_bytes", "u8"].contains d.name && (match d with | .predDecl .. => true | _ => false) then
+      semaFail d.span s!"Reserved storage type '{d.name}'"
     seen := assocSet seen d.name d.span
     match d with
     | .constDecl name _ val sp =>
         let ci : ZsConstInfo := { name, ty := u64ZsType, value := val, span := sp, sourceFile := localSourceFile }
         modify fun s => { s with consts := assocSet s.consts name ci }
+    | .structDecl .. => pure ()
     | .memDecl name size elemT sp =>
-        let phys ← resolvePhysType (some elemT) sp false
-        let mi : ZsMemInfo := { name, size, elemType := phys, span := sp, sourceFile := localSourceFile }
+        let st ← get
+        let fields := match elemT with
+          | .named ty [] _ => (assocFind? st.layouts ty).getD []
+          | _ => []
+        let phys ←
+          if !fields.isEmpty then pure u64ZsType
+          else if elemT == .named "u8" [] {} then pure elemT
+          else resolvePhysType (some elemT) sp false
+        let mi : ZsMemInfo := { name, size, fields, elemType := phys, span := sp, sourceFile := localSourceFile }
+        if mi.capacity >= 2^64 then semaFail sp s!"Layout capacity overflow for '{name}'"
         modify fun s => { s with mems := assocSet s.mems name mi }
     | .predDecl name params body sp =>
         modify fun s => { s with preds := assocSet s.preds name { name, params, body, span := sp } }
     | .extFnDecl name _ _ _ _ | .fnDecl name _ _ _ _ _ =>
         modify fun s => { s with fns := assocSet s.fns name d }
 
+  for d in prog.decls do
+    if let .structDecl name fields _ := d then
+      for f in fields do
+        let some (.named _ [] _) := f.typeAnn
+          | semaFail f.span s!"Field '{name}.{f.name}' requires u64 or a unary word predicate"
+        if (← resolvePhysType f.typeAnn f.span) != u64ZsType then
+          semaFail f.span s!"Field '{name}.{f.name}' requires u64 or a unary word predicate"
+
 private partial def exprReadsMem : ZsExpr → Bool
-  | .index _ _ _ => true
+  | .index _ _ _ _ => true
   | .unary _ op _ => exprReadsMem op
   | .binary _ l r _ => exprReadsMem l || exprReadsMem r
   | .call callee args _ => exprReadsMem callee || args.any exprReadsMem
@@ -906,7 +1032,7 @@ private partial def exprCalledIdents : ZsExpr → List String
   | .intLit _ _ _ | .boolLit _ _ | .ident _ _ => []
   | .unary _ op _ => exprCalledIdents op
   | .binary _ l r _ => strSetUnion (exprCalledIdents l) (exprCalledIdents r)
-  | .index b i _ => strSetUnion (exprCalledIdents b) (exprCalledIdents i)
+  | .index b i _ _ => strSetUnion (exprCalledIdents b) (exprCalledIdents i)
   | .call (.ident cname _) args _ =>
       args.foldl (fun acc a => strSetUnion acc (exprCalledIdents a)) [cname]
   | .call callee args _ =>
@@ -975,6 +1101,17 @@ private def buildFnHeaders (prog : ZsProgram) (localSourceFile : Option String :
             semaFail p.span s!"Parameter '{p.name}' cannot have bare unsized function type '{ftS}'; pass a function reference '({ftS})#' instead"
         | _ => pure ()
         seenP := strSetAdd seenP p.name
+        if let some (.named kind args _) := p.typeAnn then
+          if kind == "bytes" || kind == "mut_bytes" then
+            let [.ident lengthName _] := args
+              | semaFail p.span s!"Expected '{kind}(length_parameter)'"
+            if !isExt then semaFail p.span "Byte buffers are only allowed on 'ext fn' parameters"
+            let i := params.findIdx (·.name == lengthName)
+            let some len := params[i]? | semaFail p.span s!"Unknown byte count '{lengthName}'"
+            if (← resolvePhysType len.typeAnn len.span) != u64ZsType then
+              semaFail len.span "Byte count must be u64"
+            pPhys := pPhys ++ [.named kind [.intLit i "" {}] p.span]
+            continue
         let pt ← resolvePhysType p.typeAnn p.span true
         pPhys := pPhys ++ [pt]
         let stNow ← get
@@ -996,6 +1133,10 @@ private def buildFnHeaders (prog : ZsProgram) (localSourceFile : Option String :
           if let some predE := annotationPredicateExpr stNow targetIdent retSpec.typeAnn then
             postconditions := postconditions ++ [predE]
 
+      if pPhys.any (fun pt => (byteView? pt).isSome) then
+        if (pPhys ++ retPhys.toList).any (fun pt => match pt with | .named .. => false | _ => true) then
+          semaFail sp "Byte I/O accepts scalar values and bounded buffers only"
+
       let stNow ← get
       let mut headerEnv : AssocList ZsTypeExpr := stNow.consts.map (fun (k, ci) => (k, ci.ty))
       for (p, pt) in List.zip params pPhys do
@@ -1004,6 +1145,9 @@ private def buildFnHeaders (prog : ZsProgram) (localSourceFile : Option String :
         headerEnv := assocSet headerEnv (retName.getD "__ret") rP
 
       for wc in whereClauses do
+        for (p, pt) in List.zip params pPhys do
+          if (byteView? pt).isSome && (freeIdents wc).contains p.name then
+            semaFail wc.span "Use the byte count, not the buffer pointer, in 'where'"
         let (wcT, _) ← inferExprType wc headerEnv (assocKeys headerEnv) none [] false false
         if wcT != boolZsType then
           semaFail wc.span s!"'where' clause '{formatZsExpr wc}' must evaluate to 'bool', got '{formatZsType wcT}'"
@@ -1041,7 +1185,7 @@ private partial def scanExprImpurity (st : SemaState) (eOpt : Option ZsExpr)
   | some (.unary op operand _) =>
       if op == "#" then
         match operand with
-        | .index _ _ _ =>
+        | .index _ _ _ _ =>
             let (_, cs) := scanExprImpurity st (some operand) callees
             (true, cs)
         | .ident name _ =>
@@ -1056,7 +1200,7 @@ private partial def scanExprImpurity (st : SemaState) (eOpt : Option ZsExpr)
       let (w1, c1) := scanExprImpurity st (some l) callees
       let (w2, c2) := scanExprImpurity st (some r) c1
       (w1 || w2, c2)
-  | some (.index b i _) =>
+  | some (.index b i _ _) =>
       let (w1, c1) := scanExprImpurity st (some b) callees
       let (w2, c2) := scanExprImpurity st (some i) c1
       (w1 || w2, c2)
@@ -1331,6 +1475,13 @@ def analyzeProgramWithImports
               initState := { initState with consts := assocSet initState.consts cname ciTagged }
               linkedImportedDecls := linkedImportedDecls ++ [d]
 
+      | .structDecl name fields _ =>
+          if let some prev := assocFind? origins name then
+            throw s!"Semantic error: Cross-module struct collision on '{name}' between '{prev}' and '{depModName}'"
+          origins := assocSet origins name depModName
+          initState := { initState with layouts := assocSet initState.layouts name fields }
+          linkedImportedDecls := linkedImportedDecls ++ [d]
+
       | .memDecl mname _ _ _ =>
           if let some prevMod := assocFind? origins mname then
             throw s!"Semantic error: Cross-module memory collision on 'mem {mname}' between '{prevMod}' and '{depModName}'"
@@ -1416,6 +1567,7 @@ def analyzeProgramWithImports
       localProgram := prog
       consts := st.consts
       mems := st.mems
+      layouts := st.layouts
       preds := st.preds
       fnContracts := st.contracts
       importedModules := importedSummaries
@@ -1444,6 +1596,9 @@ instance : Inhabited Zensin.SurfaceExpr := ⟨.wordLit 0#64⟩
 instance : Inhabited Zensin.SurfaceStmt := ⟨.skip⟩
 
 partial def lowerPhysType : ZsTypeExpr → Zensin.PhysType
+  | .named "u8" _ _ => .u8
+  | .named "bytes" _ _ => .ptr .constU8
+  | .named "mut_bytes" _ _ => .ptr .u8
   | .named "bool" _ _ => .bool
   | .named _ _ _ => .u64
   | .refTy (.named "Type" _ _) _ => .u64
@@ -1495,8 +1650,8 @@ partial def lowerPureCoreExpr (checked : CheckedZsProgram) (typeIds : AssocList 
             .fnRef name
           else
             .refVar name
-      | .index (.ident r _) idx _ =>
-          .refMem r (lowerPureCoreExpr checked typeIds constNames idx)
+      | .index (.ident r _) idx _ field =>
+          .refMem r (lowerPureCoreExpr checked typeIds constNames (slotIndex checked r idx field))
       | _ => .wordLit 0#64
   | .unary "@" operand _ => .deref (lowerPureCoreExpr checked typeIds constNames operand)
   | .unary "-" operand _ => .unary .neg (lowerPureCoreExpr checked typeIds constNames operand)
@@ -1513,9 +1668,10 @@ partial def lowerPureCoreExpr (checked : CheckedZsProgram) (typeIds : AssocList 
       let bop := (mapBinOp? op).getD .add
       .binary bop (lowerPureCoreExpr checked typeIds constNames l)
                   (lowerPureCoreExpr checked typeIds constNames r)
-  | .index (.ident r _) idx _ =>
-      .memLoad r (lowerPureCoreExpr checked typeIds constNames idx)
-  | .index _ _ _ => .wordLit 0#64
+  | .index (.ident r _) idx _ field =>
+      let load := Zensin.Expr.memLoad r (lowerPureCoreExpr checked typeIds constNames (slotIndex checked r idx field))
+      if (assocFind? checked.mems r).any (·.isByte) then .binary .bitAnd load (.wordLit 255#64) else load
+  | .index _ _ _ _ => .wordLit 0#64
   | .call (.ident cname _) args _ =>
       .predCall cname (args.map (lowerPureCoreExpr checked typeIds constNames))
   | .call _ _ _ => .wordLit 0#64
@@ -1540,7 +1696,7 @@ partial def exprPhysType (checked : CheckedZsProgram) (typeIds : AssocList Nat)
             .fnPtr (targetFc.paramPhysTypes.map lowerPhysType) (targetFc.retPhysType.map lowerPhysType)
           else
             .ptr (exprPhysType checked typeIds fc operand)
-      | .index (.ident r _) _ _ =>
+      | .index (.ident r _) _ _ _ =>
           let elemTy := match assocFind? checked.mems r with
             | some m => lowerPhysType m.elemType
             | none => .u64
@@ -1553,11 +1709,11 @@ partial def exprPhysType (checked : CheckedZsProgram) (typeIds : AssocList Nat)
   | .unary _ _ _ => .u64
   | .binary op _ _ _ =>
       if isComparisonOp op || op == "&&" || op == "||" then .bool else .u64
-  | .index (.ident r _) _ _ =>
+  | .index (.ident r _) _ _ _ =>
       match assocFind? checked.mems r with
-      | some m => lowerPhysType m.elemType
+      | some m => if m.isByte then .u64 else lowerPhysType m.elemType
       | none => .u64
-  | .index _ _ _ => .u64
+  | .index _ _ _ _ => .u64
   | .call (.ident cname _) _ _ =>
       if assocContains checked.preds cname then .bool
       else match assocFind? checked.fnContracts cname with
@@ -1593,11 +1749,11 @@ partial def lowerFnSurfaceExpr (checked : CheckedZsProgram) (typeIds : AssocList
                         (targetFc.retPhysType.map lowerPhysType)
           else
             .refVar name (exprPhysType checked typeIds fc operand)
-      | .index (.ident r _) idx _ =>
+      | .index (.ident r _) idx _ field =>
           let elemTy := match assocFind? checked.mems r with
             | some m => lowerPhysType m.elemType
             | none => .u64
-          .refMem r (lowerFnSurfaceExpr checked typeIds fc idx) elemTy
+          .refMem r (lowerFnSurfaceExpr checked typeIds fc (slotIndex checked r idx field)) elemTy
       | _ => .wordLit 0#64
   | .unary "@" operand _ =>
       let valTy := exprPhysType checked typeIds fc e
@@ -1624,12 +1780,13 @@ partial def lowerFnSurfaceExpr (checked : CheckedZsProgram) (typeIds : AssocList
       let bop := (mapBinOp? op).getD .add
       .binary bop (lowerFnSurfaceExpr checked typeIds fc l)
                   (lowerFnSurfaceExpr checked typeIds fc r)
-  | .index (.ident r _) idx _ =>
+  | .index (.ident r _) idx _ field =>
       let elemTy := match assocFind? checked.mems r with
         | some m => lowerPhysType m.elemType
         | none => .u64
-      .memLoad r (lowerFnSurfaceExpr checked typeIds fc idx) elemTy
-  | .index _ _ _ => .wordLit 0#64
+      let load := Zensin.SurfaceExpr.memLoad r (lowerFnSurfaceExpr checked typeIds fc (slotIndex checked r idx field)) elemTy
+      if elemTy == .u8 then .binary .bitAnd load (.wordLit 255#64) else load
+  | .index _ _ _ _ => .wordLit 0#64
   | .call (.ident cname _) args _ =>
       let sArgs := args.map (lowerFnSurfaceExpr checked typeIds fc)
       if assocContains checked.preds cname then
@@ -1687,8 +1844,8 @@ partial def lowerFnStmts (checked : CheckedZsProgram) (typeIds : AssocList Nat)
             match target with
             | .ident name _ =>
                 acc ++ withLineMarker sp.line (.assignVar name sVal)
-            | .index (.ident r _) idx _ =>
-                let sIdx := lowerFnSurfaceExpr checked typeIds fc idx
+            | .index (.ident r _) idx _ field =>
+                let sIdx := lowerFnSurfaceExpr checked typeIds fc (slotIndex checked r idx field)
                 acc ++ withLineMarker sp.line (.storeMem r sIdx sVal)
             | .unary "@" ptrOp _ =>
                 let sPtr := lowerFnSurfaceExpr checked typeIds fc ptrOp
@@ -1736,7 +1893,7 @@ def lowerToModuleIR (checked : CheckedZsProgram) : Zensin.ModuleIR :=
   let memDecls : List Zensin.MemDecl :=
     checked.mems.map fun (_, mi) =>
       { name := mi.name
-        size := BitVec.ofNat 64 mi.size
+        size := BitVec.ofNat 64 mi.capacity
         elemType := lowerPhysType mi.elemType
         line := mi.span.line
         sourceFile := mi.sourceFile }
@@ -1774,6 +1931,8 @@ def lowerToModuleIR (checked : CheckedZsProgram) : Zensin.ModuleIR :=
                 retType := fc.retPhysType.map lowerPhysType
                 preCond := preOpt
                 postCond := postOpt
+                buffers := fc.paramPhysTypes.zipIdx.filterMap fun (pt, pointer) =>
+                  (byteView? pt).map fun (writable, count) => { pointer, count, writable }
               }
           | none => none
       | _ => none

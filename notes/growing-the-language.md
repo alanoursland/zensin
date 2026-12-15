@@ -13,7 +13,7 @@ On Page 2 of `origin.pdf`, a key motivation for Zensin's syntax was noted:
 In C or C++, transforming source code with regexes or lightweight pattern expanders fails catastrophically because declarations aren't keyword-anchored, `{ ... }` mixes data with code, and `< ... >` collides with comparisons.
 
 In `Zs-0`, because:
-1. Every top-level construct begins with a dedicated keyword (`fn`, `pred`, `const`, `mem`, `bitfield`, `table`),
+1. Every top-level construct begins with a dedicated keyword (`fn`, `pred`, `const`, `mem`, `struct`, `bitfield`, `table`),
 2. `{ ... }` exclusively wraps newline-delimited body entries, and
 3. Type/layout specifications always follow a postfix `:`,
 
@@ -62,17 +62,18 @@ bitfield Sv39Pte {
    - `fn Sv39Pte_get_ppn(word: u64) -> (val: Sv39Pte_ppn_Fits)`
    - `fn Sv39Pte_set_ppn(word: u64, val: Sv39Pte_ppn_Fits) -> (out: u64)`
 
-### B. Strided Kernel Object Tables (`table Name[Cap] { field: Type }`)
+### B. Native record layouts and legacy tables
 
-While tuple + `#`/`@` syntax remains intentionally punted, kernel subsystems frequently store fixed tables of multi-word records (process tables, ASID tables, page descriptors).
+Write new tables directly in `.zs` using [fixed word views](tuple-hash-at-options.md).
 
-Writing:
 ```zs
-table AsidTable[16] {
-    active: u64
-    root_pt_pa: PageAligned
-    asid_gen: u64
-    fault_count: u64
+struct Entry { active: u64, faults: u64 }
+mem entries[16]: Entry
+
+fn bump(row: u64) where (row < 16) {
+    let p = #entries[row].faults
+    @p = @p + 1
 }
 ```
-Grows directly into contiguous `mem AsidTable_mem[64]`, row-index predicate `pred AsidTable_Row(row: u64) { row < 16 }`, typed getters/setters that enforce field predicates like `PageAligned` on write, and `#` slot-reference accessors (`fn AsidTable_ref_fault_count(row: AsidTable_Row) -> (ptr: u64#)` returning `#AsidTable_mem[(row * 4) + 3]`)—where **100% of array bounds obligations `(row * 4 + col) < 64` are discharged automatically by `zsc verify-lite`**!
+
+For older `.zsg` input, `table T[16] { ... }` still generates helper functions. They now use a native `struct T_Entry` and `mem T_mem[16]: T_Entry`. The compiler owns offsets, bounds, refined stores and mutable addressability. Only the bitfield helpers in [the Sv39 example](../examples/sv39_mmu_grown.zsg) require expansion.

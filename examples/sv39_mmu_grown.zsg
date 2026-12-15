@@ -1,6 +1,5 @@
 // RISC-V Sv39 Address-Space (`satp` CSR + PTE Bitfields + ASID Process Table)
-// Written in `.zsg` using Guy Steele / IDL-capture `bitfield` and `table` declarations,
-// which expand via `py -m zsc grow` into 100% pure, readable, verified `Zs-0`!
+// Only bitfield helpers use the grower. ASID entries use native fixed word views.
 
 const SV39_MODE_VAL: u64 = 8
 
@@ -31,12 +30,36 @@ bitfield Sv39Leaf {
     ppn:      10..54
 }
 
-// 16-entry Hardware ASID Address-Space Table (grows to `mem AsidTable_mem[64]`)
-table AsidTable[16] {
+// Each ASID occupies four consecutive words in declaration order.
+struct AsidEntry {
     active:      u64
     root_pt_pa:  PageAligned4K
     satp_cached: u64
     tlb_flushes: u64
+}
+
+mem AsidTable_mem[16]: AsidEntry
+
+pred AsidTable_Row(row: u64) { row < 16 }
+
+fn AsidTable_get_active(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].active
+}
+
+fn AsidTable_get_root_pt_pa(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].root_pt_pa
+}
+
+fn AsidTable_get_satp_cached(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].satp_cached
+}
+
+fn AsidTable_get_tlb_flushes(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].tlb_flushes
+}
+
+fn AsidTable_ref_tlb_flushes(row: AsidTable_Row) -> u64# {
+    return #AsidTable_mem[row].tlb_flushes
 }
 
 fn register_address_space(slot: AsidTable_Row, root_pa: PageAligned4K) -> (satp_val: u64) {
@@ -48,9 +71,9 @@ fn register_address_space(slot: AsidTable_Row, root_pa: PageAligned4K) -> (satp_
     let satp1 = SatpCsr_set_asid(satp0, slot)
     let satp_final = SatpCsr_set_mode(satp1, SV39_MODE_VAL)
 
-    AsidTable_set_active(slot, 1)
-    AsidTable_set_root_pt_pa(slot, root_pa)
-    AsidTable_set_satp_cached(slot, satp_final)
+    AsidTable_mem[slot].active = 1
+    AsidTable_mem[slot].root_pt_pa = root_pa
+    AsidTable_mem[slot].satp_cached = satp_final
     return satp_final
 }
 

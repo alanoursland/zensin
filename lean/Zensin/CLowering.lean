@@ -202,7 +202,7 @@ structure C11EmitMeta where
 
 mutual
 def rawFnPtrsInType : PhysType → List PhysType
-  | .u64 | .bool => []
+  | .u64 | .u8 | .constU8 | .bool => []
   | .ptr target => rawFnPtrsInType target
   | .fnPtr ps ret =>
       let l1 := rawFnPtrsInTypeList ps
@@ -254,6 +254,8 @@ def buildFnTypedefTable (cMod : CModule) : FnTypedefTable :=
 
 def renderPhysTypeWith (tds : FnTypedefTable) : PhysType → String
   | .u64 => "uint64_t"
+  | .u8 => "uint8_t"
+  | .constU8 => "const uint8_t"
   | .bool => "bool"
   | .ptr target => s!"{renderPhysTypeWith tds target} *"
   | .fnPtr ps ret =>

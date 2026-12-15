@@ -27,7 +27,7 @@ from .ast_nodes import (
     WhileStmt,
 )
 from .printer import format_expr
-from .sema import CheckedProgram, FnContract, subst_expr
+from .sema import CheckedProgram, FnContract, byte_view, subst_expr
 
 
 RUNTIME_PRELUDE = '''"""Auto-generated Zs-0 Python simulation module."""
@@ -143,7 +143,24 @@ def _mem_get(arr: list, name: str, idx: int, loc: str):
 def _mem_set(arr: list, name: str, idx: int, val, loc: str) -> None:
     if idx < 0 or idx >= len(arr):
         raise ZsTrapError(f"Out-of-bounds write {name}[{idx}] (size {len(arr)}) at {loc}")
+    if isinstance(arr, bytearray) and not 0 <= val < 256:
+        raise ZsMustError(f"Byte value out of range at {loc}")
     arr[idx] = val
+
+
+def _field_value(pred, value, loc):
+    if not pred(value):
+        raise ZsMustError(f"Field predicate {pred.__name__} failed at {loc}")
+    return value
+
+
+def _byte_slice(ref, count, writable):
+    if not isinstance(ref, ZsMemRef) or not isinstance(ref.arr, bytearray):
+        raise ZsTrapError("Expected a byte buffer")
+    if not 0 <= count <= len(ref.arr) - ref.idx:
+        raise ZsTrapError(f"Out-of-bounds byte slice at {ref.name}[{ref.idx}]")
+    view = memoryview(ref.arr)[ref.idx:ref.idx + count]
+    return view if writable else view.toreadonly()
 
 
 _EXT_HOOKS = {}
@@ -169,8 +186,10 @@ class PythonEmitter:
             if isinstance(d, ConstDecl):
                 out.append(f"{d.name} = {self._emit_expr(d.value, set())}")
             elif isinstance(d, MemDecl):
-                out.append(f"{d.name} = [0] * {d.size}")
-                mem_inits.append(f"    {d.name}[:] = [0] * {d.size}")
+                m = self.checked.mems[d.name]
+                init = f"bytearray({m.size})" if m.is_byte else f"[0] * {m.capacity}"
+                out.append(f"{d.name} = {init}")
+                mem_inits.append(f"    {d.name}[:] = {init}")
             elif isinstance(d, PredDecl):
                 p_list = ", ".join(p.name for p in d.params)
                 body_s = self._emit_expr(d.body, set())
@@ -199,7 +218,16 @@ class PythonEmitter:
             f"    if {d.name!r} not in _EXT_HOOKS:\n"
             f"        raise ZsTrapError(\"Unbound ext fn '{d.name}' called in Python simulation\")"
         )
-        lines.append(f"    _res = _EXT_HOOKS[{d.name!r}]({p_list})")
+        borrows = []
+        for p, pt in zip(d.params, c.param_phys_types):
+            view = byte_view(pt)
+            if view:
+                writable, i = view
+                borrows.append(f"_byte_slice({p.name}, {d.params[i].name}, {writable}) as {p.name}")
+        if borrows:
+            lines.append(f"    with {', '.join(borrows)}:")
+        pad = "        " if borrows else "    "
+        lines.append(f"{pad}_res = _EXT_HOOKS[{d.name!r}]({p_list})")
         if c.ret_phys_type is not None and c.postconditions:
             ret_var = c.ret_name or "__ret"
             for post in c.postconditions:
@@ -255,7 +283,12 @@ class PythonEmitter:
                         lines.append(f"{pad}{st.target.name} = {val_s}")
                 elif isinstance(st.target, IndexExpr) and isinstance(st.target.base, Ident):
                     arr_name = st.target.base.name
-                    idx_s = self._emit_expr(st.target.index, boxed)
+                    idx_s = self._slot(st.target, boxed)
+                    if st.target.field_name:
+                        m = self.checked.mems[arr_name]
+                        f = next(f for f in m.fields if f.name == st.target.field_name)
+                        if f.type_ann.name in self.pred_names:
+                            val_s = f"_field_value({f.type_ann.name}, {val_s}, {str(st.span)!r})"
                     lines.append(f"{pad}_mem_set({arr_name}, {arr_name!r}, {idx_s}, {val_s}, {str(st.span)!r})")
                 elif isinstance(st.target, UnaryExpr) and st.target.op == "@":
                     ptr_s = self._emit_expr(st.target.operand, boxed)
@@ -330,9 +363,18 @@ class PythonEmitter:
             return f"({ptr_s}).call({args_s})"
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
             arr = expr.base.name
-            idx_s = self._emit_expr_with_override(expr.index, boxed, overrides)
+            idx_s = self._slot(expr, boxed, overrides)
             return f"_mem_get({arr}, {arr!r}, {idx_s}, {str(expr.span)!r})"
         return self._emit_expr(expr, boxed)
+
+    def _slot(self, access: IndexExpr, boxed: Set[str], overrides: Optional[Dict[str, str]] = None) -> str:
+        # Keep the product unbounded in simulation to trap even wrapping row indices.
+        i = self._emit_expr_with_override(access.index, boxed, overrides or {})
+        fields = self.checked.mems[access.base.name].fields
+        if not fields:
+            return i
+        offset = next(j for j, f in enumerate(fields) if f.name == access.field_name)
+        return f"(({i}) * {len(fields)} + {offset})"
 
     def _emit_expr(self, expr: Expr, boxed: Set[str]) -> str:
         if isinstance(expr, IntLit):
@@ -353,7 +395,7 @@ class PythonEmitter:
                         return f"ZsTypeRef({op.name!r})"
                     return f"ZsVarRef({op.name}, {op.name!r})"
                 if isinstance(op, IndexExpr) and isinstance(op.base, Ident):
-                    idx_s = self._emit_expr(op.index, boxed)
+                    idx_s = self._slot(op, boxed)
                     return f"ZsMemRef({op.base.name}, {idx_s}, {op.base.name!r})"
             inner = self._emit_expr(expr.operand, boxed)
             if expr.op == "@":
@@ -370,7 +412,7 @@ class PythonEmitter:
             return self._combine_binary(expr.op, l, r, str(expr.span))
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
             arr = expr.base.name
-            idx_s = self._emit_expr(expr.index, boxed)
+            idx_s = self._slot(expr, boxed)
             return f"_mem_get({arr}, {arr!r}, {idx_s}, {str(expr.span)!r})"
         if isinstance(expr, CallExpr):
             args_s = ", ".join(self._emit_expr(a, boxed) for a in expr.args)

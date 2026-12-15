@@ -11,14 +11,16 @@ Minimal Zs keeps its keyword table deliberately tiny. Every top-level or stateme
 | Keyword | Category | Role & Example | Status |
 | :--- | :--- | :--- | :--- |
 | `import` | Module | Explicit top-level module composition (`import frame_allocator`) | Core |
-| `let` | Binding | Introduces variables and tuple bindings (`let x`, `let x = 0`, `let (q, r) = ...`) | Core |
-| `fn` | Declaration | Defines a function (`fn div_mod(a, b) -> (q, r) { ... }`) | Core |
+| `let` | Binding | Introduces variables (`let x`, `let x = 0`) | Core |
+| `fn` | Declaration | Defines a function | Core |
+| `struct` | Layout | Declares a fixed word layout (`struct Pair { a: u64, b: u64 }`) | Core |
+| `mem` | Storage | Declares a fixed region (`mem rows[8]: Pair`, `mem packet[256]: u8`) | Core |
 | `must` | Proof Gate | Compile-time proof obligation (`must(b != 0)`, `must(x: ValidCap)`, `must(false)`) | Core |
 | `where` | Contract Sugar | Header precondition/postcondition clause (`fn f(x) -> (r) where (x > 0, r > x)`) | Core shorthand |
 | `if` | Control Flow | Conditional branch (`if cond { ... }`) | Core |
 | `else` | Control Flow | Alternate conditional branch (`else { ... }`) | Core |
 | `while` | Control Flow | Structured loop (`while cond { ... }`) | Core |
-| `return` | Control Flow | Exits function with value/tuple (`return res`, `return (q, r)`) | Core |
+| `return` | Control Flow | Exits the function with an optional result | Core |
 | `ext` | Hardware / FFI | Privileged hardware / external boundary hook (CSRs, MMIO, trap stubs, inline asm) | Core |
 | `true` / `false` | Literal | Boolean truth literals (e.g., `must(false)` for dead-branch proofs) | Core |
 
@@ -34,7 +36,6 @@ Minimal Zs keeps its keyword table deliberately tiny. Every top-level or stateme
 
 ### Considered & Set Aside (Context Notes)
 
-- `struct` — Superseded once named tuple definitions `(base: u64, size: u64, perms: u64)` unified tuples and records.
 - `assert` — Set aside due to dual baggage (runtime debug panic deleted by `-DNDEBUG` in C/Rust vs. unproven axiom in SMT solvers).
 - `require` / `prove` / `ensure` / `verify` / `check` — Evaluated for contracts; folded into `must` + variable-ownership rules.
 
@@ -48,7 +49,7 @@ Every bracket pair has a **single, non-overlapping structural job**:
 | :--- | :--- | :--- |
 | `( ... )` | Tuple Definitions (declarations), Tuple Instances (initializers), Call Parameter Frames, Value Grouping | `fn f(a: u64) -> (r: u64)`, `let t = (1, 2)`, `foo(a, b)`, `2 * (1 + 2)` |
 | `[ ... ]` | Contiguous homogeneous arrays, memory regions, and pointer/element indexing | `mem[addr]`, `ptr[0]`, `[1, 2, 3]` |
-| `{ ... }` | Executable statement blocks **only** (never struct or data literals) | `fn f() { ... }`, `if c { ... }` |
+| `{ ... }` | Statement, predicate or declaration body | `fn f() { ... }`, `struct S { x: u64 }` |
 
 ### Comments & Line Termination
 
@@ -68,10 +69,10 @@ Every bracket pair has a **single, non-overlapping structural job**:
 | `=` | Binding / assignment | `let x = 5`, `ptr[0].perms = 1` |
 | `:` | Predicate / shape assertion & named field label | `x: u64`, `must(c: ValidCap)`, `(base: 0x1000, size: 4096)` — always *postfix* after the identifier |
 | `,` | Element / clause separator | Separates tuple slots, call arguments, array elements, and `where (...)` predicates |
-| `.` | Field projection | `cap.base`, `ptr[0].base` (and potentially positional `t.0` / `t.1`) |
+| `.` | Field projection after a row index | `rows[i].hits`, `#rows[i].hits` |
 | `->` | Function return signature | `fn alloc(align: u64) -> (addr: u64)` — **never** used for C pointer member access |
 | `#` | "Hash" — reference-of (prefix) & reference-type (postfix) | `#x` (instance ref), `#foo` (function ref), `#Foo` (type ref), `p: Foo#` (ref type) — see [hash-and-at.md](hash-and-at.md) |
-| `@` | "At" — dereference / value-at-hash | `@p` (value/place at `p`), `@fn_ref(a, b)` (indirect call). *Note: earlier `@t` tuple-unwrap role collides here and is punted—see [hash-and-at.md](hash-and-at.md)* |
+| `@` | Dereference | `@p` for a scalar lens, `(@fn_ref)(a, b)` for an indirect call |
 
 ---
 

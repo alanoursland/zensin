@@ -140,7 +140,7 @@ def _expand_table(match: re.Match) -> str:
         raise GrowError(f"Table '{t_name}' must declare at least one field")
 
     stride = len(cols)
-    total_words = cap * stride
+    fields = "\n".join(f"    {name}: {ty}" for name, ty in cols)
     row_pred = f"{t_name}_Row"
     mem_name = f"{t_name}_mem"
 
@@ -148,24 +148,21 @@ def _expand_table(match: re.Match) -> str:
         f"// --- Grown from `table {t_name}[{cap}]` ---",
         f"const {t_name}_CAP: u64 = {cap}",
         f"const {t_name}_STRIDE: u64 = {stride}",
-        f"mem {mem_name}[{total_words}]",
+        f"struct {t_name}_Entry {{\n{fields}\n}}",
+        f"mem {mem_name}[{cap}]: {t_name}_Entry",
         f"pred {row_pred}(row: u64) {{\n    row < {cap}\n}}",
     ]
 
-    for col_idx, (cname, ctype) in enumerate(cols):
-        offset_expr = f"(row * {stride}) + {col_idx}" if col_idx > 0 else f"row * {stride}"
+    # Legacy table APIs delegate layout and verification to the native struct.
+    for cname, ctype in cols:
         chunks.append(
             f"fn {t_name}_get_{cname}(row: {row_pred}) -> (val: u64) {{\n"
-            f"    let slot = {offset_expr}\n"
-            f"    must(slot < {total_words})\n"
-            f"    return {mem_name}[slot]\n"
+            f"    return {mem_name}[row].{cname}\n"
             f"}}"
         )
         chunks.append(
             f"fn {t_name}_set_{cname}(row: {row_pred}, val: {ctype}) {{\n"
-            f"    let slot = {offset_expr}\n"
-            f"    must(slot < {total_words})\n"
-            f"    {mem_name}[slot] = val\n"
+            f"    {mem_name}[row].{cname} = val\n"
             f"}}"
         )
         # Only expose direct `#` mutable word references for unconstrained `u64` columns
@@ -173,9 +170,7 @@ def _expand_table(match: re.Match) -> str:
         if ctype in ("u64", "Word"):
             chunks.append(
                 f"fn {t_name}_ref_{cname}(row: {row_pred}) -> (ptr: u64#) {{\n"
-                f"    let slot = {offset_expr}\n"
-                f"    must(slot < {total_words})\n"
-                f"    return #{mem_name}[slot]\n"
+                f"    return #{mem_name}[row].{cname}\n"
                 f"}}"
             )
 

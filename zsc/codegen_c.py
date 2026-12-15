@@ -141,8 +141,9 @@ class CEmitter:
                 ld = self._line_dir(d.span.line, self.checked.decl_source_files.get(d.name))
                 if ld:
                     parts.append(ld)
-                et = self._c_type(d.elem_type)
-                parts.append(f"{et} {d.name}[{d.size}] = {{0}};")
+                m = self.checked.mems[d.name]
+                et = self._c_type(m.elem_type)
+                parts.append(f"{et} {d.name}[{m.capacity}] = {{0}};")
 
         # Forward declarations for all functions and `ext fn` hooks
         parts.append("\n/* Function declarations */")
@@ -186,6 +187,12 @@ class CEmitter:
         if isinstance(t, NamedType):
             if t.name in ("u64", "Word"):
                 return "uint64_t"
+            if t.name == "u8":
+                return "uint8_t"
+            if t.name == "bytes":
+                return "const uint8_t *"
+            if t.name == "mut_bytes":
+                return "uint8_t *"
             if t.name == "bool":
                 return "bool"
             if t.name == "Type":
@@ -281,7 +288,8 @@ class CEmitter:
                 return "bool"
             return "uint64_t"
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
-            return self._c_type(self.checked.mems[expr.base.name].elem_type)
+            m = self.checked.mems[expr.base.name]
+            return "uint64_t" if m.is_byte else self._c_type(m.elem_type)
         if isinstance(expr, CallExpr):
             if isinstance(expr.callee, Ident):
                 if expr.callee.name in self.checked.preds:
@@ -309,6 +317,10 @@ class CEmitter:
             return self._emit_expr(expr)
 
         if isinstance(expr, UnaryExpr):
+            if expr.op == "#" and isinstance(expr.operand, IndexExpr) and isinstance(expr.operand.base, Ident):
+                idx_s = self._emit_seq_expr(self.checked.slot_index(expr.operand), c, pre, pad)
+                res = f"(&{expr.operand.base.name}[{idx_s}])"
+                return self._bind_c_tmp(res, self._expr_c_type(expr, c), pre, pad)
             inner = self._emit_seq_expr(expr.operand, c, pre, pad)
             if expr.op == "@":
                 res = f"(*{inner})"
@@ -318,9 +330,6 @@ class CEmitter:
                 res = f"((uint64_t)(~{inner}))"
             elif expr.op == "!":
                 res = f"(!{inner})"
-            elif expr.op == "#" and isinstance(expr.operand, IndexExpr) and isinstance(expr.operand.base, Ident):
-                idx_s = self._emit_seq_expr(expr.operand.index, c, pre, pad)
-                res = f"(&{expr.operand.base.name}[{idx_s}])"
             else:
                 res = self._emit_expr(expr)
             return self._bind_c_tmp(res, self._expr_c_type(expr, c), pre, pad)
@@ -360,7 +369,7 @@ class CEmitter:
             return self._bind_c_tmp(comb, self._expr_c_type(expr, c), pre, pad)
 
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
-            idx_s = self._emit_seq_expr(expr.index, c, pre, pad)
+            idx_s = self._emit_seq_expr(self.checked.slot_index(expr), c, pre, pad)
             return self._bind_c_tmp(
                 f"{expr.base.name}[{idx_s}]", self._expr_c_type(expr, c), pre, pad
             )
@@ -410,7 +419,7 @@ class CEmitter:
                         rhs = self._emit_seq_expr(st.value, c, lines, pad)
                         lines.append(f"{pad}{st.target.name} = {rhs};")
                     elif isinstance(st.target, IndexExpr) and isinstance(st.target.base, Ident):
-                        idx_raw = self._emit_seq_expr(st.target.index, c, lines, pad)
+                        idx_raw = self._emit_seq_expr(self.checked.slot_index(st.target), c, lines, pad)
                         idx_t = self._bind_c_tmp(idx_raw, "uint64_t", lines, pad)
                         rhs = self._emit_seq_expr(st.value, c, lines, pad)
                         lines.append(f"{pad}{st.target.base.name}[{idx_t}] = {rhs};")
@@ -467,7 +476,7 @@ class CEmitter:
         if isinstance(expr, Ident):
             return expr.name
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
-            return f"{expr.base.name}[{self._emit_expr(expr.index)}]"
+            return f"{expr.base.name}[{self._emit_expr(self.checked.slot_index(expr))}]"
         if isinstance(expr, UnaryExpr) and expr.op == "@":
             return f"(*{self._emit_expr(expr.operand)})"
         raise TypeError(f"Invalid C lvalue: {expr!r}")
@@ -487,7 +496,7 @@ class CEmitter:
                         return f"((zs_type_id_t){self.type_ids[op.name]}ULL)"
                     return f"(&{op.name})"
                 if isinstance(op, IndexExpr) and isinstance(op.base, Ident):
-                    return f"(&{op.base.name}[{self._emit_expr(op.index)}])"
+                    return f"(&{op.base.name}[{self._emit_expr(self.checked.slot_index(op))}])"
             inner = self._emit_expr(expr.operand)
             if expr.op == "@":
                 return f"(*{inner})"
@@ -506,7 +515,8 @@ class CEmitter:
                 return f"zs_shr64({l}, {r})"
             return f"({l} {expr.op} {r})"
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
-            return f"{expr.base.name}[{self._emit_expr(expr.index)}]"
+            load = self._emit_lvalue(expr)
+            return f"((uint64_t){load})" if self.checked.mems[expr.base.name].is_byte else load
         if isinstance(expr, CallExpr):
             args_s = ", ".join(self._emit_expr(a) for a in expr.args)
             if isinstance(expr.callee, Ident):

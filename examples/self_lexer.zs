@@ -30,6 +30,7 @@ const TOK_KW_ELSE: u64 = 19
 const TOK_KW_WHILE: u64 = 20
 const TOK_KW_RETURN: u64 = 21
 const TOK_KW_IMPORT: u64 = 22
+const TOK_KW_STRUCT: u64 = 23
 
 const TOK_ARROW: u64 = 30
 const TOK_EQEQ: u64 = 31
@@ -57,6 +58,7 @@ const PACK_CONST: u64 = 0x636F6E7374
 const PACK_WHERE: u64 = 0x7768657265
 const PACK_WHILE: u64 = 0x7768696C65
 const PACK_RETURN: u64 = 0x72657475726E
+const PACK_STRUCT: u64 = 0x737472756374
 const PACK_IMPORT: u64 = 0x696D706F7274
 
 mem src_buf[256]
@@ -122,6 +124,8 @@ fn classify_packed_word(packed: u64) -> (kind: u64) {
         return TOK_KW_WHILE
     } else if packed == PACK_RETURN {
         return TOK_KW_RETURN
+    } else if packed == PACK_STRUCT {
+        return TOK_KW_STRUCT
     } else if packed == PACK_IMPORT {
         return TOK_KW_IMPORT
     } else {

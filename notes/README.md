@@ -31,13 +31,13 @@
    - How Zensin pairs human spec/code auditing with AI proof search in Lean 4, deletes the Model-to-Code drift gap, uses the Python target as a millisecond counterexample/fuzzing engine, and prevents AI specification gaming via an **Audit Surface** report.
 
 8. **[`Zs-0`: Scalar-First Minimal Seed Specification (Experimental)](zensin-0-seed-spec.md)**
-   - Concrete `LL(1)` grammar, precedence table, and static semantics for the experimental tuple-free `Zs-0` prototype (`u64`, `bool`, `mem` arrays, `#`/`@` references, `pred`, `must`, `where`).
+   - Concrete `LL(1)` grammar, precedence and static semantics for word views, byte storage, references and contracts.
 
 9. **[User-Grown Predicates & The Audit Surface](predicates-and-audit-surface.md)**
    - How `pred` definitions in `.zs` unify Python runtime fuzzing, Lean 4 `BitVec 64` proof obligations, and zero-cost C erasure, plus how `zsc audit` detects AI specification gaming and vacuous preconditions.
 
-10. **[Reintroducing Tuples Alongside `#` and `@`: Three Candidate Designs](tuple-hash-at-options.md)**
-    - Side-by-side comparison of candidate designs for bringing tuples back later (postfix `p@` + `..t`, prefix `@p` with auto-deref `.` + `..t`, or growing composite views over word arrays).
+10. **[Fixed records, references and byte I/O](tuple-hash-at-options.md)**
+    - The Option 3 decision, logical row bounds, field refinements, `MemRef` isolation and the external byte-slice ABI.
 
 11. **[Fault-Aware Operational Semantics & Corruption Detection](fault-aware-semantics.md)**
     - Expressing checksummed/redundant state in `Zs-0` to detect mid-execution $k$-bit memory faults via Python fault injection and Lean 4 bit-vector proofs.

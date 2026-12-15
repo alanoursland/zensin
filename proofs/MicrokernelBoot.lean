@@ -165,9 +165,6 @@ theorem register_address_space_lifts (m : MemState) (slot root_pa : Word) :
       (Gen.Sv39MmuGrown.register_address_space m.toSv39MmuGrown slot root_pa).map
         (fun (r, sub') => (r, m.withSv39MmuGrown sub')) := by
   dsimp only [register_address_space, Gen.Sv39MmuGrown.register_address_space,
-    AsidTable_set_active, Gen.Sv39MmuGrown.AsidTable_set_active,
-    AsidTable_set_root_pt_pa, Gen.Sv39MmuGrown.AsidTable_set_root_pt_pa,
-    AsidTable_set_satp_cached, Gen.Sv39MmuGrown.AsidTable_set_satp_cached,
     SatpCsr_ppn_Fits, Gen.Sv39MmuGrown.SatpCsr_ppn_Fits,
     SatpCsr_asid_Fits, Gen.Sv39MmuGrown.SatpCsr_asid_Fits,
     SatpCsr_set_ppn, Gen.Sv39MmuGrown.SatpCsr_set_ppn,
@@ -178,19 +175,7 @@ theorem register_address_space_lifts (m : MemState) (slot root_pa : Word) :
     MemState.set_AsidTable_mem, Gen.Sv39MmuGrown.MemState.set_AsidTable_mem]
   split; · rfl
   split; · rfl
-  by_cases hB0 : (slot * (4#64)) < (0x40#64)
-  · simp only [hB0, eq_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    by_cases hB1 : ((slot * (4#64)) + (1#64)) < (0x40#64)
-    · simp only [hB1, eq_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      by_cases hB2 : ((slot * (4#64)) + (2#64)) < (0x40#64)
-      · simp only [hB2, eq_self, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        rfl
-      · simp only [hB2, eq_iff_iff, false_iff, not_true_eq_false, decide_false, Bool.not_false, ↓reduceIte]
-        rfl
-    · simp only [hB1, eq_iff_iff, false_iff, not_true_eq_false, decide_false, Bool.not_false, ↓reduceIte]
-      rfl
-  · simp only [hB0, eq_iff_iff, false_iff, not_true_eq_false, decide_false, Bool.not_false, ↓reduceIte]
-    rfl
+  rfl
 
 theorem AsidTable_get_active_lifts (m : MemState) (slot : Word) :
     AsidTable_get_active m slot =
@@ -198,7 +183,7 @@ theorem AsidTable_get_active_lifts (m : MemState) (slot : Word) :
         (fun (r, sub') => (r, m.withSv39MmuGrown sub')) := by
   dsimp only [AsidTable_get_active, Gen.Sv39MmuGrown.AsidTable_get_active,
     MemState.toSv39MmuGrown, MemState.withSv39MmuGrown]
-  split <;> rfl
+  rfl
 
 theorem AsidTable_get_root_pt_pa_lifts (m : MemState) (slot : Word) :
     AsidTable_get_root_pt_pa m slot =
@@ -206,7 +191,7 @@ theorem AsidTable_get_root_pt_pa_lifts (m : MemState) (slot : Word) :
         (fun (r, sub') => (r, m.withSv39MmuGrown sub')) := by
   dsimp only [AsidTable_get_root_pt_pa, Gen.Sv39MmuGrown.AsidTable_get_root_pt_pa,
     MemState.toSv39MmuGrown, MemState.withSv39MmuGrown]
-  split <;> rfl
+  rfl
 
 theorem AsidTable_get_satp_cached_lifts (m : MemState) (slot : Word) :
     AsidTable_get_satp_cached m slot =
@@ -214,7 +199,7 @@ theorem AsidTable_get_satp_cached_lifts (m : MemState) (slot : Word) :
         (fun (r, sub') => (r, m.withSv39MmuGrown sub')) := by
   dsimp only [AsidTable_get_satp_cached, Gen.Sv39MmuGrown.AsidTable_get_satp_cached,
     MemState.toSv39MmuGrown, MemState.withSv39MmuGrown]
-  split <;> rfl
+  rfl
 
 theorem mint_root_cap_lifts (m : MemState) (slot base size perms : Word) :
     mint_root_cap m slot base size perms =

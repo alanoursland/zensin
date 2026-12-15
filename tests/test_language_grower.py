@@ -1,7 +1,7 @@
 """Tests for the Guy Steele / IDL-capture language grower (`zsc/grow.py`):
 - Bitfield range & overlap validation
 - Predicate encapsulation on grown `table` columns (`_ref_<col>` omitted for refined columns!)
-- 100% algebraic discharge (`65 / 65` obligations) on `sv39_mmu_grown.zs`
+- 100% algebraic discharge (`48 / 48` obligations) on `sv39_mmu_grown.zs`
 - Bitfield non-interference & round-trip lens laws across Python, GCC C11, and `#![no_std]` Rust
 """
 
@@ -47,6 +47,7 @@ class TestLanguageGrower(unittest.TestCase):
     def test_sv39_mmu_grown_100_percent_algebraic_proof_and_encapsulation(self) -> None:
         zsg_text = (EXAMPLES_DIR / "sv39_mmu_grown.zsg").read_text(encoding="utf-8")
         grown_zs = grow_source(zsg_text)
+        self.assertEqual(grown_zs.strip(), (EXAMPLES_DIR / "sv39_mmu_grown.zs").read_text(encoding="utf-8").strip())
         checked = analyze(parse(grown_zs))
 
         # Encapsulation check: `root_pt_pa` has predicate `PageAligned4K`, so
@@ -55,10 +56,11 @@ class TestLanguageGrower(unittest.TestCase):
         self.assertNotIn("AsidTable_ref_root_pt_pa", checked.fn_contracts)
         self.assertIn("AsidTable_ref_tlb_flushes", checked.fn_contracts)
 
-        # All 65 obligations in the 37-function expanded module prove algebraically!
+        # Native row bounds and the refined store are included in the gate.
         summary = verify_lite(checked)
-        self.assertEqual(len(summary.verdicts), 65)
-        self.assertEqual(summary.proven_algebraic, 65)
+        self.assertIn("FIELD_PRED", {v.obligation.kind for v in summary.verdicts})
+        self.assertEqual(len(summary.verdicts), 48)
+        self.assertEqual(summary.proven_algebraic, 48)
         self.assertEqual(summary.falsified, 0)
 
     @unittest.skipIf(GCC_BIN is None or RUSTC_BIN is None, "gcc or rustc missing")

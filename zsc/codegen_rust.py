@@ -98,10 +98,11 @@ class RustEmitter:
                 rt = self._rs_type(self.checked.consts[d.name][0])
                 parts.append(f"pub const {d.name}: {rt} = {self._emit_expr(d.value)};")
             elif isinstance(d, MemDecl):
-                et = self._rs_type(d.elem_type)
+                m = self.checked.mems[d.name]
+                et = self._rs_type(m.elem_type)
                 z = "false" if et == "bool" else "0"
                 mangle_attr = "#[no_mangle]\n" if self.extern_c_abi else ""
-                parts.append(f"{mangle_attr}pub static mut {d.name}: [{et}; {d.size}] = [{z}; {d.size}];")
+                parts.append(f"{mangle_attr}pub static mut {d.name}: [{et}; {m.capacity}] = [{z}; {m.capacity}];")
 
         # External hardware hooks (`ext fn`)
         ext_decls = [d for d in self.checked.program.decls if isinstance(d, ExtFnDecl)]
@@ -125,6 +126,12 @@ class RustEmitter:
         if isinstance(t, NamedType):
             if t.name in ("u64", "Word"):
                 return "u64"
+            if t.name == "u8":
+                return "u8"
+            if t.name == "bytes":
+                return "*const u8"
+            if t.name == "mut_bytes":
+                return "*mut u8"
             if t.name == "bool":
                 return "bool"
             if t.name == "Type":
@@ -181,7 +188,9 @@ class RustEmitter:
                 elif isinstance(st.target, IndexExpr) and isinstance(st.target.base, Ident):
                     arr = st.target.base.name
                     et = self._rs_type(self.checked.mems[arr].elem_type)
-                    idx = self._emit_expr(st.target.index)
+                    idx = self._emit_expr(self.checked.slot_index(st.target))
+                    if et == "u8":
+                        rhs = f"({rhs}) as u8"
                     lines.append(
                         f"{pad}{{ let __idx = ({idx}) as usize; let __val = {rhs}; "
                         f"unsafe {{ *(&raw mut {arr} as *mut {et}).add(__idx) = __val; }} }}"
@@ -237,7 +246,7 @@ class RustEmitter:
                 if isinstance(op, IndexExpr) and isinstance(op.base, Ident):
                     arr = op.base.name
                     et = self._rs_type(self.checked.mems[arr].elem_type)
-                    idx_s = self._emit_expr(op.index)
+                    idx_s = self._emit_expr(self.checked.slot_index(op))
                     return f"unsafe {{ (&raw mut {arr} as *mut {et}).add(({idx_s}) as usize) }}"
             inner = self._emit_expr(expr.operand)
             if expr.op == "@":
@@ -269,8 +278,9 @@ class RustEmitter:
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
             arr = expr.base.name
             et = self._rs_type(self.checked.mems[arr].elem_type)
-            idx_s = self._emit_expr(expr.index)
-            return f"unsafe {{ *(&raw const {arr} as *const {et}).add(({idx_s}) as usize) }}"
+            idx_s = self._emit_expr(self.checked.slot_index(expr))
+            load = f"unsafe {{ *(&raw const {arr} as *const {et}).add(({idx_s}) as usize) }}"
+            return f"({load} as u64)" if et == "u8" else load
         if isinstance(expr, CallExpr):
             args_s = ", ".join(self._emit_expr(a) for a in expr.args)
             if isinstance(expr.callee, Ident):

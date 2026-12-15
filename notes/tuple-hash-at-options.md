@@ -1,6 +1,57 @@
-# Reintroducing Tuples Alongside `#` and `@`: Three Candidate Designs
+# Fixed records, references and byte I/O
 
-> **Status:** Exploratory design comparison for the punted tuple + `#`/`@` problem documented in [hash-and-at.md](hash-and-at.md). None of these is chosen yet—`Zs-0` currently runs tuple-free so these options can be evaluated cleanly without premature lock-in.
+**Milestone D selects Option 3.** Native `struct` declarations describe a fixed view over contiguous words. The parser recognizes the `struct` keyword and an optional `.field` immediately after `]` with one token of lookahead. Type lookup happens during checking. Prefix `#` takes a reference to the entire selected place and prefix `@` dereferences it. There is no implicit pointer chase, tuple splat, record literal or whole-row copy.
+
+## Record layout
+
+```zs
+pred Access(x: u64) { x < 8 }
+
+struct Cap {
+    base: u64
+    perms: Access
+    hits: u64
+}
+
+mem caps[16]: Cap
+
+fn record_hit(i: u64, rights: Access) -> u64 where (i < 16) {
+    caps[i].perms = rights
+    let p: u64# = #caps[i].hits
+    @p = @p + 1
+    return @p
+}
+```
+
+- A layout has one or more distinct named fields, separated by commas or newlines. Each occupies one word in declaration order. An omitted type defaults to `u64`. A field accepts `u64`, `Word` or a unary predicate on a word. Each `mem` declaration allocates its own zero-initialized storage. Layouts and their regions can be imported.
+- `caps` has 16 rows and 48 words. `caps[i].hits` selects slot `i * 3 + 2`. The checker rejects capacities that overflow a word. Each load, store and hash requires a proof of the **logical** bound `i < 16` before address arithmetic. Checking only the wrapped physical index would allow aliases.
+- The same projection feeds Lean, C, Rust and the simulator. In [CoreSemantics.lean](../lean/Zensin/CoreSemantics.lean), `record_slot_exact` proves the physical index is in bounds without wraparound and `State.record_field_isolation` proves writes preserve other fields and rows.
+- A refined store adds a `FIELD_PRED` obligation. A read yields a word because the initial zero may fail the predicate. Taking `#caps[i].perms` or accessing a backing word by raw index is rejected. Unrefined fields support the ordinary `MemRef` laws and `u64#` ABI.
+
+The [Sv39 example](../examples/sv39_mmu_grown.zs) uses a native four-word ASID layout. Legacy `.zsg` tables delegate to these layouts. Bitfields can still be expanded separately.
+
+## External byte buffers
+
+```zs
+mem packet[256]: u8
+ext fn receive(dst: mut_bytes(n), n: u64) -> (got: u64) where (got <= n)
+ext fn transmit(src: bytes(n), n: u64) -> (sent: u64) where (sent <= n)
+```
+
+The [echo example](../examples/byte_io.zs) calls `receive(#packet[off], count)` and transmits only the returned number of bytes. `u8` is a storage type. Loads zero-extend to `u64` and stores require `value < 256` (`BYTE_RANGE`).
+
+| External parameter | C11 | Rust | Python hook |
+| --- | --- | --- | --- |
+| `src: bytes(n)` | `const uint8_t *` | `*const u8` | read-only `memoryview` |
+| `dst: mut_bytes(n)` | `uint8_t *` | `*mut u8` | writable `memoryview` |
+| `n: u64` | `uint64_t` | `u64` | integer byte count |
+
+- The annotation names a word parameter in the same signature. Its position and the buffer direction are part of the imported contract. There are no hidden ABI arguments. Use scalar parameters and the result in `where` clauses.
+- A byte address is valid only as a direct external argument. Bind side-effecting arguments to locals first. The caller proves `off < capacity` and `n <= capacity - off` (`SLICE_BOUNDS`). A zero-length transfer still needs a live base cell. `byte_slice_in_bounds` proves each accessed byte lies inside the region.
+- The generated Lean model exposes bounded `ByteSlice.get` and `MutByteSlice.set`. The simulator releases its views on return. Capture a count loaded from writable memory in a local if a later proof needs its original value.
+- **Host trust boundary.** External code must use the borrowed pointers only during the call, access only the specified windows, and honor result contracts. The core `evalExtPre` checks the windows. `ExtConforms` requires `ByteEffects`, which preserves active stack slots and limits changed cells to the union of writable windows with byte-sized results. The compiler does not verify the host implementation. Overlapping windows carry no disjointness guarantee.
+
+## Original design comparison
 
 ---
 

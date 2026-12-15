@@ -1,20 +1,8 @@
 # `Zs-0`: Scalar-First Minimal Seed Specification (Experimental)
 
-> **Status:** Experimental working specification built overnight to test Zensin's core ideas end-to-end while **punting on tuples**. Nothing here is set in stone—`Zs-0` is a concrete vertical slice designed to validate 1-token local disambiguation, `#`/`@` references, `must` contract ownership, Python fuzzing, Lean 4 obligation generation, and GCC-verified freestanding C codegen.
+## 1. Composite layout decision
 
----
-
-## 1. Why a Tuple-Free `Zs-0` Vertical Slice Works So Well Right Now
-
-Because tuple interactions with `#` and `@` are intentionally punted (see [hash-and-at.md](hash-and-at.md) and [tuple-hash-at-options.md](tuple-hash-at-options.md)), `Zs-0` tests a classic systems hypothesis inspired by **BCPL, B, and Forth**:
-
-> *How far can minimal Zensin go with 64-bit machine words, contiguous word arrays, `#`/`@` references, executable predicates, and `must`—before adding tuples at all?*
-
-Surprisingly far:
-- Physical page-frame bitmap allocators, page-table entry (PTE) bitfield encoders, capability tables stored over flat word slots, trap dispatch tables (`#handler` / `@fn_ref`), and checksummed fault-resilient handles all express cleanly without structs.
-- Every `#` and `@` rule (`#x`, `#arr[i]`, `#fn_name`, `u64#`, `@p`, `@fn_ref(args)`) can be exercised and differential-tested across Python, Lean 4, and C with **zero** tuple-splatting or `.field` precedence ambiguity.
-
----
+[Option 3](tuple-hash-at-options.md) adds fixed record views over contiguous words. A layout name is valid as the element type of a top-level `mem` declaration. Field selectors require an indexed row. The language has no tuple splat or automatic dereference.
 
 ## 2. Value Universe in `Zs-0`
 
@@ -28,11 +16,12 @@ Every runtime value in `Zs-0` belongs to one of four explicit categories:
 2. **Boolean (`bool`):**
    - `true` and `false`, produced by comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) and logical connectives (`&&`, `||`, `!`).
    - Kept distinct from `u64` in conditions (`if`, `while`, `must`) so `BitVec 64` and `Prop`/`Bool` map cleanly into Lean 4 without C's implicit nonzero truthiness bugs.
-3. **Contiguous Word Array (`u64[N]`):**
-   - Fixed-capacity contiguous sequence of `u64` machine words (`let bitmap: u64[8] = [0; 8]` or top-level `mem` declarations), indexed via `arr[idx]` with `must(idx < N)` bounds obligations.
-4. **Hash / Reference (`T#`):**
-   - `u64#` — reference to a mutable `u64` variable (`#x`) or array slot (`#arr[idx]`).
-   - `fn(u64, u64) -> u64#` (or `Fn#`) — reference to a function (`#my_handler`), invoked indirectly via `@fn_ref(a, b)`.
+3. **Fixed storage**
+   - `mem slots[N]` holds words. `mem slots[N]: Row` holds `N` rows of a named `struct`. Source indices count rows. Fields occupy consecutive words. Refined fields check stores and expose word reads.
+   - `mem packet[N]: u8` holds bytes. Loads return a zero-extended word and stores require a proof of `value < 256`. External parameters `bytes(n)` and `mut_bytes(n)` borrow read-only and writable windows with a separate word count.
+4. **Hash / Reference (`T#`)**
+   - `u64#` designates a mutable word local, array element or unrefined field (`#rows[i].hits`).
+   - `(fn(u64, u64) -> u64)#` is a function reference, invoked as `(@fn_ref)(a, b)`.
 
 ---
 
@@ -41,16 +30,19 @@ Every runtime value in `Zs-0` belongs to one of four explicit categories:
 Every top-level item and every statement is disambiguated on **token 1** with zero symbol-table lookups:
 
 ```ebnf
-Program     ::= TopDecl*
+Program     ::= ("import" IDENT NL)* TopDecl*
 
 TopDecl     ::= PredDecl
               | ExtDecl
+              | StructDecl
               | MemDecl
               | FnDecl
               | ConstDecl
 
 ConstDecl   ::= "const" IDENT (":" Type)? "=" Expr NL
-MemDecl     ::= "mem" IDENT "[" INT "]" NL
+StructDecl  ::= "struct" IDENT "{" Field (("," NL* | NL) Field)* ("," NL* | NL)? "}"
+Field       ::= IDENT (":" Type)?
+MemDecl     ::= "mem" IDENT "[" INT "]" (":" Type)? NL
 PredDecl    ::= "pred" IDENT "(" ParamList? ")" "{" Expr "}" NL
 ExtDecl     ::= "ext" "fn" IDENT "(" ParamList? ")" ("->" RetSpec)? WhereClause? NL
 FnDecl      ::= "fn" IDENT "(" ParamList? ")" ("->" RetSpec)? WhereClause? Block
@@ -61,7 +53,7 @@ RetSpec     ::= "(" IDENT (":" Type)? ")" | Type | "(" ")"
 WhereClause ::= "where" "(" Expr ("," Expr)* ")"
 
 Type        ::= BaseType "#"*
-BaseType    ::= IDENT | "fn" "(" TypeList? ")" ("->" Type)?
+BaseType    ::= IDENT ("(" Expr ("," Expr)* ")")? | "fn" "(" TypeList? ")" ("->" Type)?
 
 Block       ::= "{" NL* (Stmt NL*)* "}"
 
@@ -83,7 +75,7 @@ ReturnStmt  ::= "return" Expr?
 AssignOrExprStmt ::= Place "=" Expr
                    | CallExpr
 
-Place       ::= IDENT ("[" Expr "]")?
+Place       ::= IDENT ("[" Expr "]" ("." IDENT)?)?
               | "@" PrimaryExpr
 ```
 
@@ -92,8 +84,8 @@ Place       ::= IDENT ("[" Expr "]")?
 | Level | Operators | Associativity | Notes |
 | :---: | :--- | :---: | :--- |
 | 1 | Literals, `IDENT`, `(Expr)` | — | Grouping `(a + b)` evaluates directly to inner scalar |
-| 2 | `f(args)`, `arr[idx]` | Left (postfix) | Direct static call or contiguous array indexing |
-| 3 | `#place`, `@expr`, `-expr`, `~expr`, `!expr` | Right (prefix) | `#` only accepts addressable places/functions; `@fn_ref(args)` calls indirectly |
+| 2 | `f(args)`, `arr[idx]`, `rows[i].field` | Left (postfix) | Direct static call or contiguous array indexing |
+| 3 | `#place`, `@expr`, `-expr`, `~expr`, `!expr` | Right (prefix) | `#` only accepts addressable places/functions; `(@fn_ref)(args)` calls indirectly |
 | 4 | `*`, `/`, `%` | Left | `*` is **100% multiplication** |
 | 5 | `+`, `-` | Left | Modular 64-bit word addition/subtraction |
 | 6 | `<<`, `>>` | Left | Requires shift amount `< 64` for UB-free C |
@@ -104,7 +96,7 @@ Place       ::= IDENT ("[" Expr "]")?
 | 11 | `&&` | Left | Logical short-circuit AND |
 | 12 | `\|\|` | Left | Logical short-circuit OR |
 
-> **Indirect Call Precedence Rule:** In `@handler(a, b)`, function-call `(a, b)` binds to the dereferenced callable `@handler` (or written `(@handler)(a, b)`), while `@arr[i]` dereferences the hash stored in `arr[i]`. To keep both unambiguous, `Zs-0` parses `@ident(args)` as an indirect call through `ident` (since `ident(args)` is a temporary return rvalue and `@` on a non-hash call can also be written `@(get_fn())(args)`).
+Prefix operators bind after postfix expressions. `@handler(a, b)` means `@(handler(a, b))`. Use `(@handler)(a, b)` to call through a reference. `#rows[i].field` takes a lens on the selected field.
 
 ---
 
@@ -115,7 +107,7 @@ Place       ::= IDENT ("[" Expr "]")?
 2. **No Silent Function Decay:**
    A function identifier `foo` is only legal in `foo(args)` (direct call) or `#foo` (taking a 1-word function reference). Passing bare `foo` is rejected.
 3. **Addressable `#` Operands Only:**
-   `#` may only target a mutable `let` variable (`#x`), a `mem`/array slot (`#table[i]`), a function (`#foo`), or a predicate/type (`#PageAligned`). Taking `#(a + b)` or `#foo()` is rejected.
+   `#` may only target a mutable `let` variable (`#x`), a word slot (`#table[i]`), an unrefined field (`#rows[i].hits`), a function (`#foo`), or a predicate/type (`#PageAligned`). Taking `#(a + b)` or `#foo()` is rejected.
 4. **Automatic Contract Ownership Classification:**
    - Entry parameter types (`x: PageAligned`), `where (...)` clauses mentioning only parameters, and leading `must(...)` statements mentioning only unmodified parameters become **Caller Preconditions**.
    - Clauses mentioning the named return variable (`-> (res: u64)`) or post-mutation locals become **Callee Obligations / Postconditions**.
@@ -123,3 +115,6 @@ Place       ::= IDENT ("[" Expr "]")?
 5. **Strict Left-to-Right Operational Evaluation Order (CompCert-Style C11 Sequencing):**
    - `Zs-0` mandates **deterministic left-to-right evaluation** of binary operands, call targets/arguments, and assignment targets (`arr[idx_expr] = rhs_expr` evaluates `idx_expr` before `rhs_expr`).
    - Because C11 leaves subexpression evaluation order unspecified (`f() ^ (x * mem[8])` allowed `gcc -O2` to load `mem[8]` before calling `f()` during Csmith differential fuzzing!), `codegen_c.py` hoists expressions containing function calls into sequenced ANF temporaries (`__zs_t0`, `__zs_t1`), guaranteeing bit-exact agreement across Python, Lean 4, Freestanding C11, and `#![no_std]` Rust.
+6. **Fixed views and byte I/O**
+   - `UB_BOUNDS` uses the logical row count. `FIELD_PRED` checks a refined store. The checker rejects empty or duplicate fields, missing projections, unsupported field types, raw row references and capacity overflow.
+   - Pass `#packet[off]` directly to an external `bytes(n)` or `mut_bytes(n)` parameter. The caller proves `off < N` and `n <= N - off`. A zero-length call still requires an in-bounds address. See the [ABI and host obligations](tuple-hash-at-options.md#external-byte-buffers).

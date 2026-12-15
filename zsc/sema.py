@@ -36,6 +36,7 @@ from .ast_nodes import (
     ReturnStmt,
     Span,
     Stmt,
+    StructDecl,
     TypeExpr,
     UnaryExpr,
     WhileStmt,
@@ -56,6 +57,14 @@ class SemanticError(Exception):
 U64_TYPE = NamedType("u64")
 BOOL_TYPE = NamedType("bool")
 TYPE_REF_TYPE = RefType(NamedType("Type"))
+
+
+def byte_view(t: TypeExpr) -> Optional[Tuple[bool, int]]:
+    """Checked buffer types encode direction and the length parameter's position."""
+    if isinstance(t, NamedType) and t.name in ("bytes", "mut_bytes"):
+        if len(t.args) == 1 and isinstance(t.args[0], IntLit):
+            return t.name == "mut_bytes", t.args[0].value
+    return None
 
 
 @dataclass(frozen=True)
@@ -111,6 +120,10 @@ class CheckedProgram:
     source_label: Optional[str] = None
     symbol_origins: Dict[str, Tuple[Optional[Path], Span]] = field(default_factory=dict)
     decl_source_files: Dict[str, str] = field(default_factory=dict)
+    layouts: Dict[str, StructDecl] = field(default_factory=dict)
+
+    def slot_index(self, access: IndexExpr) -> Expr:
+        return self.mems[access.base.name].slot(access)
 
 
 def free_idents(expr: Expr) -> Set[str]:
@@ -211,6 +224,7 @@ def subst_expr(expr: Expr, mapping: Dict[str, Expr]) -> Expr:
             subst_expr(expr.base, mapping),
             subst_expr(expr.index, mapping),
             expr.span,
+            expr.field_name,
         )
     if isinstance(expr, CallExpr):
         new_callee = (
@@ -361,6 +375,7 @@ class SemanticAnalyzer:
         self.source_label = source_label
         self.consts: Dict[str, Tuple[TypeExpr, Expr]] = {}
         self.mems: Dict[str, MemDecl] = {}
+        self.layouts: Dict[str, StructDecl] = {}
         self.preds: Dict[str, PredDecl] = {}
         self.fns: Dict[str, FnDecl | ExtFnDecl] = {}
         self.contracts: Dict[str, FnContract] = {}
@@ -406,6 +421,16 @@ class SemanticAnalyzer:
                         if dep_lbl:
                             self._decl_source_files[d.name] = dep_chk.decl_source_files.get(d.name, dep_lbl)
 
+                elif isinstance(d, StructDecl):
+                    if d.name in self._imported_origins:
+                        raise SemanticError(
+                            f"Cross-module struct collision on '{d.name}' between "
+                            f"'{self._imported_origins[d.name]}' and '{dep_name}'", d.span
+                        )
+                    self._imported_origins[d.name] = dep_name
+                    self.layouts[d.name] = d
+                    self._linked_imported_decls.append(d)
+                    self._symbol_origins[d.name] = (imp_mod.source_path, d.span)
                 elif isinstance(d, MemDecl):
                     if d.name in self._imported_origins:
                         prev_mod = self._imported_origins[d.name]
@@ -509,6 +534,7 @@ class SemanticAnalyzer:
             program=linked_prog,
             consts=self.consts,
             mems=self.mems,
+            layouts=self.layouts,
             preds=self.preds,
             fn_contracts=self.contracts,
             local_program=self.program,
@@ -523,6 +549,18 @@ class SemanticAnalyzer:
     # -----------------------------------------------------------------------
 
     def _collect_top_decls(self) -> None:
+        for d in self.program.decls:
+            if isinstance(d, StructDecl):
+                if d.name in ("u64", "Word", "bool", "Type", "u8", "bytes", "mut_bytes"):
+                    raise SemanticError(f"Reserved layout name '{d.name}'", d.span)
+                if not d.fields:
+                    raise SemanticError(f"Empty struct '{d.name}'", d.span)
+                names = set()
+                for f in d.fields:
+                    if f.name in names:
+                        raise SemanticError(f"Duplicate field '{d.name}.{f.name}'", f.span)
+                    names.add(f.name)
+                self.layouts[d.name] = d
         seen: Dict[str, Span] = {}
         for d in self.program.decls:
             if d.name in self._imported_origins:
@@ -542,12 +580,30 @@ class SemanticAnalyzer:
             if isinstance(d, ConstDecl):
                 self.consts[d.name] = (U64_TYPE, d.value)
             elif isinstance(d, MemDecl):
-                phys = self._resolve_phys_type(d.elem_type, d.span, allow_preds=False)
-                self.mems[d.name] = MemDecl(d.name, d.size, phys, d.span)
+                t = d.elem_type
+                layout = self.layouts.get(t.name) if isinstance(t, NamedType) and not t.args else None
+                if layout:
+                    self.mems[d.name] = MemDecl(d.name, d.size, U64_TYPE, d.span, layout.fields)
+                elif d.is_byte:
+                    self.mems[d.name] = d
+                else:
+                    phys = self._resolve_phys_type(t, d.span, allow_preds=False)
+                    self.mems[d.name] = MemDecl(d.name, d.size, phys, d.span)
+                if self.mems[d.name].capacity >= 1 << 64:
+                    raise SemanticError(f"Layout capacity overflow for '{d.name}'", d.span)
             elif isinstance(d, PredDecl):
+                if d.name in ("u8", "bytes", "mut_bytes"):
+                    raise SemanticError(f"Reserved storage type '{d.name}'", d.span)
                 self.preds[d.name] = d
             elif isinstance(d, (FnDecl, ExtFnDecl)):
                 self.fns[d.name] = d
+
+        for d in self.program.decls:
+            if isinstance(d, StructDecl):
+                for f in d.fields:
+                    t = f.type_ann
+                    if not isinstance(t, NamedType) or t.args or self._resolve_phys_type(t, f.span) != U64_TYPE:
+                        raise SemanticError(f"Field '{d.name}.{f.name}' requires u64 or a unary word predicate", f.span)
 
     def _resolve_phys_type(
         self, t: Optional[TypeExpr], sp: Span, allow_preds: bool = True
@@ -690,6 +746,20 @@ class SemanticAnalyzer:
                         p.span,
                     )
                 seen_p.add(p.name)
+                t = p.type_ann
+                if isinstance(t, NamedType) and t.name in ("bytes", "mut_bytes"):
+                    if not isinstance(d, ExtFnDecl):
+                        raise SemanticError("Byte buffers are only allowed on 'ext fn' parameters", p.span)
+                    if len(t.args) != 1 or not isinstance(t.args[0], Ident):
+                        raise SemanticError(f"Expected '{t.name}(length_parameter)'", p.span)
+                    name = t.args[0].name
+                    i = next((i for i, arg in enumerate(d.params) if arg.name == name), None)
+                    if i is None:
+                        raise SemanticError(f"Unknown byte count '{name}'", p.span)
+                    if self._resolve_phys_type(d.params[i].type_ann, p.span) != U64_TYPE:
+                        raise SemanticError("Byte count must be u64", p.span)
+                    p_phys.append(NamedType(t.name, (IntLit(i),), p.span))
+                    continue
                 p_phys.append(self._resolve_phys_type(p.type_ann, p.span))
                 pred_e = self._annotation_predicate_expr(Ident(p.name, p.span), p.type_ann)
                 if pred_e is not None:
@@ -711,6 +781,10 @@ class SemanticAnalyzer:
                     if pred_e is not None:
                         postconditions.append(pred_e)
 
+            if any(byte_view(pt) for pt in p_phys):
+                if any(t is not None and not isinstance(t, NamedType) for t in [*p_phys, ret_phys]):
+                    raise SemanticError("Byte I/O accepts scalar values and bounded buffers only", d.span)
+
             # Classify `where (...)` clauses into Preconditions vs Postconditions
             header_env = {k: v[0] for k, v in self.consts.items()}
             for p, pt in zip(d.params, p_phys):
@@ -719,6 +793,8 @@ class SemanticAnalyzer:
                 header_env[ret_name or "__ret"] = ret_phys
 
             for wc in d.where_clauses:
+                if any(byte_view(pt) and p.name in free_idents(wc) for p, pt in zip(d.params, p_phys)):
+                    raise SemanticError("Use the byte count, not the buffer pointer, in 'where'", wc.span)
                 wc_t = self._infer_expr_type(
                     wc, header_env, assigned=set(header_env.keys()), contract=None
                 )
@@ -867,15 +943,14 @@ class SemanticAnalyzer:
                         and st.init.callee.name in self.contracts
                     ):
                         callee_c = self.contracts[st.init.callee.name]
-                        if callee_c.postconditions and all(
-                            self._is_pure_value_expr(a) for a in st.init.args
-                        ):
+                        if callee_c.postconditions:
                             ret_key = callee_c.ret_name or "__ret"
                             sub_map = {ret_key: Ident(st.name, st.span)}
                             for p_obj, a_expr in zip(callee_c.params, st.init.args):
                                 sub_map[p_obj.name] = a_expr
                             for post in callee_c.postconditions:
-                                curr_assumptions.append(subst_expr(post, sub_map))
+                                if self._stable_call_args(callee_c, st.init.args, post):
+                                    curr_assumptions.append(subst_expr(post, sub_map))
                     pred_e = self._annotation_predicate_expr(Ident(st.name, st.span), st.type_ann)
                     if pred_e is not None:
                         add_obligation(
@@ -947,6 +1022,20 @@ class SemanticAnalyzer:
                         )
                     if isinstance(st.target.base, Ident) and st.target.base.name in self.mems:
                         mem_name = st.target.base.name
+                        m = self.mems[mem_name]
+                        if m.is_byte:
+                            add_obligation(
+                                "BYTE_RANGE", BinaryExpr("<", st.value, IntLit(256), st.span),
+                                f"Byte store to '{mem_name}' must fit in u8", st.span, tuple(curr_assumptions),
+                            )
+                        if st.target.field_name:
+                            f = next(f for f in m.fields if f.name == st.target.field_name)
+                            pred = self._annotation_predicate_expr(st.value, f.type_ann)
+                            if pred is not None:
+                                add_obligation(
+                                    "FIELD_PRED", pred, f"Store to refined field '{mem_name}[...].{f.name}'",
+                                    st.span, tuple(curr_assumptions),
+                                )
                         contract.writes_mem.add(mem_name)
                         ref_vars = {vn for vn, vt in curr_env.items() if isinstance(vt, RefType)}
                         inv_mem = {mem_name} | ref_vars
@@ -1367,6 +1456,10 @@ class SemanticAnalyzer:
                     expr.span,
                 )
             mem_decl = self.mems[expr.base.name]
+            if mem_decl.fields and expr.field_name is None:
+                raise SemanticError(f"Record '{mem_decl.name}[...]' requires a field projection", expr.span)
+            if expr.field_name and not any(f.name == expr.field_name for f in mem_decl.fields):
+                raise SemanticError(f"Unknown field '{expr.field_name}' on '{mem_decl.name}'", expr.span)
             if contract is not None:
                 contract.reads_mem.add(mem_decl.name)
             idx_t = self._infer_expr_type(
@@ -1386,7 +1479,7 @@ class SemanticAnalyzer:
                     expr.span,
                     path_assumptions,
                 )
-            return mem_decl.elem_type
+            return U64_TYPE if mem_decl.is_byte else mem_decl.elem_type
 
         if isinstance(expr, CallExpr):
             return self._check_call(
@@ -1410,6 +1503,8 @@ class SemanticAnalyzer:
             if name in self.fns:
                 fn_c = self.contracts.get(name)
                 if fn_c is not None:
+                    if any(byte_view(pt) for pt in fn_c.param_phys_types):
+                        raise SemanticError("External byte buffers require a direct call", sp)
                     return RefType(FnType(fn_c.param_phys_types, fn_c.ret_phys_type))
                 fn_d = self.fns[name]
                 p_types = tuple(self._resolve_phys_type(p.type_ann, p.span) for p in fn_d.params)
@@ -1443,7 +1538,14 @@ class SemanticAnalyzer:
             elem_t = self._infer_expr_type(
                 operand, env, assigned, contract, path_assumptions, add_obligation
             )
-            if contract is not None and isinstance(operand.base, Ident) and operand.base.name in self.mems:
+            m = self.mems[operand.base.name]
+            if m.is_byte:
+                raise SemanticError("Byte references are only valid as direct external buffer arguments", sp)
+            if operand.field_name:
+                f = next(f for f in m.fields if f.name == operand.field_name)
+                if self._annotation_predicate_expr(operand, f.type_ann) is not None:
+                    raise SemanticError(f"Cannot take a mutable reference to refined field '{f.name}'", sp)
+            if contract is not None:
                 contract.writes_mem.add(operand.base.name)
             return RefType(elem_t)
 
@@ -1451,6 +1553,28 @@ class SemanticAnalyzer:
             f"Cannot take '#' hash of temporary rvalue '{format_expr(operand)}'; bind it with 'let' first",
             sp,
         )
+
+    def _stable_call_args(self, target: FnContract, args: Tuple[Expr, ...], post: Optional[Expr] = None) -> bool:
+        def independent(e: Expr) -> bool:
+            if isinstance(e, UnaryExpr):
+                return e.op not in ("@", "#") and independent(e.operand)
+            if isinstance(e, BinaryExpr):
+                return independent(e.left) and independent(e.right)
+            return isinstance(e, (IntLit, BoolLit, Ident))
+
+        # Only re-evaluated arguments can invalidate this postcondition.
+        may_write_bytes = post is not None and any(
+            isinstance(pt, NamedType) and pt.name == "mut_bytes" for pt in target.param_phys_types
+        )
+        reused = free_idents(post) if may_write_bytes else set()
+        for param, pt, arg in zip(target.params, target.param_phys_types, args):
+            if byte_view(pt) and isinstance(arg, UnaryExpr) and arg.op == "#" and isinstance(arg.operand, IndexExpr):
+                arg = arg.operand.index
+            elif param.name in reused and not independent(arg):
+                return False
+            if not self._is_pure_value_expr(arg):
+                return False
+        return True
 
     def _check_call(
         self,
@@ -1464,7 +1588,34 @@ class SemanticAnalyzer:
     ) -> TypeExpr:
         arg_types: List[TypeExpr] = []
         running_assumptions = path_assumptions
-        for a in call.args:
+        target = self.contracts.get(call.callee.name) if isinstance(call.callee, Ident) else None
+        if target and any(byte_view(pt) for pt in target.param_phys_types):
+            if len(call.args) != len(target.params):
+                raise SemanticError(f"Function '{target.name}' expects {len(target.params)} argument(s)", call.span)
+            if add_obligation is None or not self._stable_call_args(target, call.args):
+                raise SemanticError("Call external byte I/O in the body with #buffer[offset] and side-effect-free arguments", call.span)
+        for i, a in enumerate(call.args):
+            pt = target.param_phys_types[i] if target and i < len(target.params) else None
+            view = byte_view(pt) if pt else None
+            if view:
+                writable, len_idx = view
+                if not (isinstance(a, UnaryExpr) and a.op == "#" and isinstance(a.operand, IndexExpr)
+                        and isinstance(a.operand.base, Ident) and a.operand.field_name is None):
+                    raise SemanticError("Expected #buffer[offset] for external byte slice", a.span)
+                cell = a.operand
+                m = self.mems.get(cell.base.name)
+                if not m or not m.is_byte:
+                    raise SemanticError(f"Expected a u8 buffer, got '{cell.base.name}'", a.span)
+                self._infer_expr_type(cell, env, assigned, contract, running_assumptions, add_obligation)
+                remaining = BinaryExpr("-", IntLit(m.size), cell.index, a.span)
+                add_obligation(
+                    "SLICE_BOUNDS", BinaryExpr("<=", call.args[len_idx], remaining, a.span),
+                    f"Byte count must fit the remaining capacity of '{m.name}'", a.span, running_assumptions,
+                )
+                if writable:
+                    contract.writes_mem.add(m.name)
+                arg_types.append(pt)
+                continue
             arg_types.append(
                 self._infer_expr_type(a, env, assigned, contract, running_assumptions, add_obligation)
             )

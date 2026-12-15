@@ -38,6 +38,7 @@ from .ast_nodes import (
     ReturnSpec,
     ReturnStmt,
     Stmt,
+    StructDecl,
     TopDecl,
     TypeExpr,
     UnaryExpr,
@@ -99,7 +100,8 @@ def format_expr(expr: Expr, parent_prec: int = 0, is_right_child: bool = False) 
         base_s = format_expr(expr.base, parent_prec=200)
         if isinstance(expr.base, (UnaryExpr, BinaryExpr)):
             base_s = f"({format_expr(expr.base)})"
-        return f"{base_s}[{format_expr(expr.index)}]"
+        suffix = f".{expr.field_name}" if expr.field_name else ""
+        return f"{base_s}[{format_expr(expr.index)}]{suffix}"
     if isinstance(expr, CallExpr):
         callee_s = format_expr(expr.callee)
         if not isinstance(expr.callee, (Ident, IndexExpr, CallExpr)):
@@ -172,6 +174,9 @@ def format_decl(d: TopDecl) -> str:
     if isinstance(d, ConstDecl):
         t_s = f": {format_type(d.type_ann)}" if d.type_ann else ""
         return f"const {d.name}{t_s} = {format_expr(d.value)}"
+    if isinstance(d, StructDecl):
+        fields = "\n".join(f"    {format_param(f)}" for f in d.fields)
+        return f"struct {d.name} {{\n{fields}\n}}"
     if isinstance(d, MemDecl):
         if isinstance(d.elem_type, NamedType) and d.elem_type.name == "u64" and not d.elem_type.args:
             return f"mem {d.name}[{d.size}]"
@@ -440,6 +445,18 @@ class _CommentWeavingPrinter:
         if isinstance(d, ConstDecl):
             t_s = f": {format_type(d.type_ann)}" if d.type_ann else ""
             out.append(f"const {d.name}{t_s} = {format_expr(d.value)}{self._take_eol(d.span.line)}")
+            return
+
+        if isinstance(d, StructDecl):
+            last = d.fields[-1].span.line if d.fields else d.span.line
+            open_ln = self._find_open_brace_line(d.span.line, last)
+            close_ln = self.brace_close.get(open_ln, last + 1)
+            out.append(f"struct {d.name} {{{self._take_eol(d.span.line, open_ln)}")
+            for f in d.fields:
+                self._flush_standalone_up_to(f.span.line, indent=1, out=out)
+                out.append(f"    {format_param(f)}{self._take_eol(f.span.line)}")
+            self._flush_standalone_up_to(close_ln - 1, indent=1, out=out)
+            out.append(f"}}{self._take_eol(close_ln)}")
             return
 
         if isinstance(d, MemDecl):

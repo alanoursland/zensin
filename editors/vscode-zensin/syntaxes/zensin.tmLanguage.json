@@ -164,7 +164,7 @@
         },
         {
           "name": "keyword.declaration.zensin",
-          "match": "\\b(fn|let|const|bitfield|table)\\b"
+          "match": "\\b(fn|let|const|struct|bitfield|table)\\b"
         }
       ]
     },
@@ -192,7 +192,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.zensin",
-          "match": "\\b(u64|bool|Word|Type)\\b"
+          "match": "\\b(u64|u8|bytes|mut_bytes|bool|Word|Type)\\b"
         },
         {
           "name": "entity.name.type.predicate.zensin",

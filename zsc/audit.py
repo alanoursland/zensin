@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 from typing import Dict, FrozenSet, List, Optional, Tuple
-from .ast_nodes import BoolLit
+from .ast_nodes import BoolLit, MemDecl
 from .codegen_lean import emit_lean_spec
 from .codegen_py import load_python_module
 from .fuzzer import BOUNDARY_WORDS, _gen_arg, build_predicate_pools
@@ -1032,8 +1032,13 @@ def generate_audit_report(
     )
     if not ext_fns and not checked.mems:
         lines.append("  (pure module — zero hardware ext hooks or global mem arrays)")
-    for m in checked.mems.values():
-        lines.append(f"  mem {m.name}[{m.size}]: {format_type(m.elem_type)}")
+    for decl in checked.program.decls:
+        if isinstance(decl, MemDecl):
+            m = checked.mems[decl.name]
+            lines.append(f"  mem {m.name}[{m.size}]: {format_type(decl.elem_type)}")
+            if m.fields:
+                fields = ", ".join(f"{i}={format_param(f)}" for i, f in enumerate(m.fields))
+                lines.append(f"    {m.capacity} words, stride {len(m.fields)} ({fields})")
     for ec in ext_fns:
         ps = ", ".join(format_param(p) for p in ec.params)
         rs = format_type(ec.ret_phys_type) if ec.ret_phys_type else "()"

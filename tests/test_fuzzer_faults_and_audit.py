@@ -279,6 +279,48 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertEqual(r_custom_ok.authored_theorems, ["clamp_idempotent_at_255"])
             self.assertTrue(c_out.is_file())
 
+    def test_standalone_compiler_upgrade_never_relinks_a_running_repository_compiler(self) -> None:
+        """Keep the old image open across an upgrade, without a timing-dependent race."""
+        from zsc import builder
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir) / "repo"
+            (repo / "lean" / "Zensin").mkdir(parents=True)
+            (repo / "lakefile.lean").touch()
+            for name in ("Tactics.lean", "AxiomAudit.lean"):
+                (repo / "lean" / "Zensin" / name).touch()
+            host = builder.resolve_project_layout(repo)
+            client = builder.resolve_project_layout(Path(tmpdir) / "client" / "src" / "a.zs")
+            link_target = builder._zensin_exe_candidates(host.lake_dir)[0]
+            link_target.parent.mkdir(parents=True)
+            link_target.write_bytes(b"compiler one")
+            old = builder._publish_compiler(link_target, host.lake_dir, "v1")
+
+            def build_local(lake, cwd, targets):
+                self.assertEqual(cwd, client.lake_workspace_dir)
+                binary = builder._zensin_exe_candidates(client.lake_dir)[0]
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"compiler two")
+                return True, ""
+
+            with old.open("rb") as running, patch.object(builder, "ZSC_PKG_DIR", repo / "zsc"), \
+                    patch.object(builder, "compute_lean_tcb_hash", return_value="v2"), \
+                    patch.object(builder, "_invoke_lake_build", side_effect=build_local) as build:
+                current, error = builder.ensure_zensin_exe(Path("lake"), client)
+                self.assertIsNotNone(current, error)
+                self.assertEqual(current.read_bytes(), b"compiler two")
+                self.assertEqual(builder.ensure_zensin_exe(Path("lake"), client), (current, None))
+                build.assert_called_once()
+                if os.name == "nt":
+                    # Windows refuses to unlink an open file. Lake must be free
+                    # to replace its own link target while the old image is busy.
+                    self.assertNotEqual(old, link_target)
+                    link_target.unlink()
+                    link_target.write_bytes(b"new repository compiler")
+                self.assertEqual(running.read(), b"compiler one")
+            current.write_bytes(b"changed since the stamp was issued")
+            self.assertIsNone(builder._stamped_compiler(client.lake_dir, "v2"))
+
     def test_partial_build_after_compiler_upgrade_invalidates_untouched_modules(self) -> None:
         """Regression test (Review Finding #2): a partial build (`zsc build mod_a.zs`) after a
         compiler upgrade must NOT allow untouched sibling modules (`mod_b.zs`) to get stale cache
@@ -296,14 +338,14 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
 
             # 1. Build both modules under initial compiler hash
             s1 = build_project([mod_a, mod_b])
-            self.assertTrue(s1.all_verified)
+            self.assertTrue(s1.all_verified, [r.error_message for r in s1.results])
             b_c_out = proj / "build" / "c" / "mod_b.c"
             self.assertTrue(b_c_out.is_file())
 
             # 2. Simulate compiler upgrade and run a PARTIAL build of `mod_a` only!
             with patch("zsc.builder.compute_compiler_hash", return_value="upgraded_compiler_hash_v2"):
                 ra = build_single_module(mod_a)
-                self.assertTrue(ra.verified)
+                self.assertTrue(ra.verified, ra.error_message)
                 self.assertFalse(ra.cache_hit)
 
                 # `mod_b` was untouched, so its old C output MUST be quarantined immediately
@@ -317,7 +359,7 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
 
                 # 3. Building `mod_b` now MUST miss the cache (`cache_hit == False`) and rebuild under v2!
                 rb = build_single_module(mod_b)
-                self.assertTrue(rb.verified)
+                self.assertTrue(rb.verified, rb.error_message)
                 self.assertFalse(rb.cache_hit, "Untouched module falsely hit cache after compiler upgrade!")
                 self.assertTrue(b_c_out.is_file())
                 mf2 = load_manifest(proj / "build" / "manifest.json")

@@ -94,19 +94,18 @@ theorem register_address_space_correct_and_isolated
         mem'.AsidTable_mem ((other * (4#64)) + off) =
           mem.AsidTable_mem ((other * (4#64)) + off)) := by
   rcases asid_row_bounds_and_fits slot root_pa hRow hPa with
-    ⟨hPpnFits, hAsidFits, hB0, hB1, hB2, _, hPaRT⟩
+    ⟨hPpnFits, hAsidFits, _, _, _, _, hPaRT⟩
   rcases asid_row_offsets_ne slot with ⟨h01, h02, h12⟩
   rcases satp_csr_pack_unpack_roundtrip (0#64) (root_pa >>> (12#64)) slot hPpnFits hAsidFits with
     ⟨hGetPpn, hGetAsid, hGetMode⟩
-  dsimp only [register_address_space, AsidTable_set_active,
-    AsidTable_set_root_pt_pa, AsidTable_set_satp_cached]
-  simp only [hPpnFits, hAsidFits, hB0, hB1, hB2,
+  dsimp only [register_address_space]
+  simp only [hPpnFits, hAsidFits,
     decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   refine ⟨_, _, rfl, hGetMode, hGetAsid, ?_, ?_, ?_, ?_, ?_⟩
   · rw [hGetPpn]; exact hPaRT
-  · simp [AsidTable_get_active, hB0, h01, h02]
-  · simp [AsidTable_get_root_pt_pa, hB1, h12]
-  · simp [AsidTable_get_satp_cached, hB2]
+  · simp [AsidTable_get_active, h01, h02]
+  · simp [AsidTable_get_root_pt_pa, h12]
+  · simp [AsidTable_get_satp_cached]
   · intro other off hOther hNe hOff
     rcases distinct_asid_rows_disjoint slot other off hRow hOther hNe hOff with
       ⟨hD0, hD1, hD2, _⟩
@@ -128,13 +127,11 @@ theorem record_tlb_shootdown_increments_and_isolates
         off < (4#64) →
         mem'.AsidTable_mem ((other * (4#64)) + off) =
           mem.AsidTable_mem ((other * (4#64)) + off)) := by
-  have hB3 : ((slot * (4#64)) + (3#64)) < (0x40#64) := by revert hRow; bv_decide
   dsimp only [record_tlb_shootdown, AsidTable_ref_tlb_flushes]
-  simp only [hB3, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-    MemState.ref_AsidTable_mem]
+  simp only [MemState.ref_AsidTable_mem]
   refine ⟨_, _, rfl, ?_, ?_, ?_⟩
   · simp
-  · simp [AsidTable_get_tlb_flushes, hB3]
+  · simp [AsidTable_get_tlb_flushes]
   · intro other off hOther hNe hOff
     rcases distinct_asid_rows_disjoint slot other off hRow hOther hNe hOff with
       ⟨_, _, _, hD3⟩

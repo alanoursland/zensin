@@ -15,6 +15,8 @@ abbrev Word := BitVec 64
     erase to their underlying physical machine representation). -/
 inductive PhysType where
   | u64
+  | u8       -- storage only, promoted to Word on load
+  | constU8  -- read-only external byte pointer target
   | bool
   | ptr   (target : PhysType)
   | fnPtr (params : List PhysType) (ret : Option PhysType)
@@ -143,6 +145,13 @@ structure PredDecl where
   body   : Expr
   deriving Repr
 
+/-- Positions in the ordinary external argument list. No hidden ABI arguments. -/
+structure ByteBufferContract where
+  pointer  : Nat
+  count    : Nat
+  writable : Bool
+  deriving Repr
+
 /-- External hardware / ABI boundary declaration (`ext fn`).
     `preCond` is proven by callers and erased in C11; `postCond` is guaranteed by the
     external ABI (`ExtConforms`) and erased in C11. -/
@@ -153,6 +162,7 @@ structure ExtFnDecl where
   retType  : Option PhysType := some .u64
   preCond  : Option Expr := none
   postCond : Option Expr := none
+  buffers  : List ByteBufferContract := []
   deriving Repr
 
 structure FnIR where

@@ -184,80 +184,37 @@ fn Sv39Leaf_set_ppn(word: u64, val: Sv39Leaf_ppn_Fits) -> (updated: u64) {
     return merged
 }
 
-const AsidTable_CAP: u64 = 16
+struct AsidEntry {
+    active: u64
+    root_pt_pa: PageAligned4K
+    satp_cached: u64
+    tlb_flushes: u64
+}
 
-const AsidTable_STRIDE: u64 = 4
-
-mem AsidTable_mem[64]
+mem AsidTable_mem[16]: AsidEntry
 
 pred AsidTable_Row(row: u64) {
     row < 16
 }
 
-fn AsidTable_get_active(row: AsidTable_Row) -> (val: u64) {
-    let slot = row * 4
-    must(slot < 64)
-    return AsidTable_mem[slot]
+fn AsidTable_get_active(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].active
 }
 
-fn AsidTable_set_active(row: AsidTable_Row, val: u64) {
-    let slot = row * 4
-    must(slot < 64)
-    AsidTable_mem[slot] = val
+fn AsidTable_get_root_pt_pa(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].root_pt_pa
 }
 
-fn AsidTable_ref_active(row: AsidTable_Row) -> (ptr: u64#) {
-    let slot = row * 4
-    must(slot < 64)
-    return #AsidTable_mem[slot]
+fn AsidTable_get_satp_cached(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].satp_cached
 }
 
-fn AsidTable_get_root_pt_pa(row: AsidTable_Row) -> (val: u64) {
-    let slot = row * 4 + 1
-    must(slot < 64)
-    return AsidTable_mem[slot]
+fn AsidTable_get_tlb_flushes(row: AsidTable_Row) -> u64 {
+    return AsidTable_mem[row].tlb_flushes
 }
 
-fn AsidTable_set_root_pt_pa(row: AsidTable_Row, val: PageAligned4K) {
-    let slot = row * 4 + 1
-    must(slot < 64)
-    AsidTable_mem[slot] = val
-}
-
-fn AsidTable_get_satp_cached(row: AsidTable_Row) -> (val: u64) {
-    let slot = row * 4 + 2
-    must(slot < 64)
-    return AsidTable_mem[slot]
-}
-
-fn AsidTable_set_satp_cached(row: AsidTable_Row, val: u64) {
-    let slot = row * 4 + 2
-    must(slot < 64)
-    AsidTable_mem[slot] = val
-}
-
-fn AsidTable_ref_satp_cached(row: AsidTable_Row) -> (ptr: u64#) {
-    let slot = row * 4 + 2
-    must(slot < 64)
-    return #AsidTable_mem[slot]
-}
-
-fn AsidTable_get_tlb_flushes(row: AsidTable_Row) -> (val: u64) {
-    let slot = row * 4 + 3
-    must(slot < 64)
-    return AsidTable_mem[slot]
-}
-
-fn AsidTable_set_tlb_flushes(row: AsidTable_Row, val: u64) {
-    let slot = row * 4 + 3
-    must(slot < 64)
-    AsidTable_mem[slot] = val
-}
-
-fn AsidTable_ref_tlb_flushes(row: AsidTable_Row) -> (ptr: u64#) {
-    let slot = row * 4 + 3
-    must(slot < 64)
-    return #AsidTable_mem[slot]
+fn AsidTable_ref_tlb_flushes(row: AsidTable_Row) -> u64# {
+    return #AsidTable_mem[row].tlb_flushes
 }
 
 fn register_address_space(slot: AsidTable_Row, root_pa: PageAligned4K) -> (satp_val: u64) {
@@ -267,9 +224,9 @@ fn register_address_space(slot: AsidTable_Row, root_pa: PageAligned4K) -> (satp_
     let satp0 = SatpCsr_set_ppn(0, root_ppn)
     let satp1 = SatpCsr_set_asid(satp0, slot)
     let satp_final = SatpCsr_set_mode(satp1, SV39_MODE_VAL)
-    AsidTable_set_active(slot, 1)
-    AsidTable_set_root_pt_pa(slot, root_pa)
-    AsidTable_set_satp_cached(slot, satp_final)
+    AsidTable_mem[slot].active = 1
+    AsidTable_mem[slot].root_pt_pa = root_pa
+    AsidTable_mem[slot].satp_cached = satp_final
     return satp_final
 }
 

@@ -42,7 +42,8 @@ def ExtConforms (mod : ModuleIR) (ext : ExtOracle) : Prop :=
     ∃ retVal sRawPost,
       ext extDecl.name argVals s.scrubTemps = some (retVal, sRawPost) ∧
       retVal.isSome = extDecl.retType.isSome ∧
-      evalExtPost mod extDecl argVals retVal (mergeExtState s sRawPost) = some true
+      evalExtPost mod extDecl argVals retVal (mergeExtState s sRawPost) = some true ∧
+      ByteEffects extDecl argVals s (mergeExtState s sRawPost)
 
 theorem extConforms_no_ext (mod : ModuleIR) (ext : ExtOracle) (h : mod.extFns = []) :
     ExtConforms mod ext := by
@@ -95,7 +96,8 @@ def wpStmt (mod : ModuleIR) (specs : FnSpecEnv) (st : Stmt)
                 evalExtPre mod extDecl argVals s = some true ∧
                 ∀ retVal sRawPost,
                   retVal.isSome = extDecl.retType.isSome →
-                  evalExtPost mod extDecl argVals retVal (mergeExtState s sRawPost) = some true →
+                  (evalExtPost mod extDecl argVals retVal (mergeExtState s sRawPost) = some true ∧
+                   ByteEffects extDecl argVals s (mergeExtState s sRawPost)) →
                   ∃ sNext,
                     applyCallDest (mergeExtState s sRawPost) dest extDecl.retType retVal = some sNext ∧
                     Q sNext
@@ -642,6 +644,8 @@ theorem evalExtPre_extends (dep linked : ModuleIR) (hExt : ModuleExtends dep lin
     evalExtPre dep extDecl argVals s = some true →
     evalExtPre linked extDecl argVals s = some true := by
   unfold evalExtPre
+  split
+  · intro h; exact h
   cases extDecl.preCond with
   | none => intro h; exact h
   | some preE =>
@@ -1009,7 +1013,8 @@ def LocalExtConforms (linked app : ModuleIR) (ext : ExtOracle) : Prop :=
     ∃ retVal sRawPost,
       ext extDecl.name argVals s.scrubTemps = some (retVal, sRawPost) ∧
       retVal.isSome = extDecl.retType.isSome ∧
-      evalExtPost linked extDecl argVals retVal (mergeExtState s sRawPost) = some true
+      evalExtPost linked extDecl argVals retVal (mergeExtState s sRawPost) = some true ∧
+      ByteEffects extDecl argVals s (mergeExtState s sRawPost)
 
 private theorem find_extFn_filter_miss (dep : ModuleIR) (fnName : String)
     (hMiss : dep.findExtFn fnName = none) :
@@ -1062,6 +1067,8 @@ theorem extConforms_link
       have hPreD : evalExtPre dep depDecl argVals s = some true := by
         have hC := hPreClosed fnName depDecl hDepE
         unfold evalExtPre at hPreL ⊢
+        split at hPreL <;> rename_i hBuffers <;> simp only [hBuffers, ↓reduceIte] at *
+        · contradiction
         cases hP : depDecl.preCond with
         | none => rfl
         | some preE =>

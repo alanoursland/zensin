@@ -24,12 +24,15 @@ SELF_LEXER_PATH = Path(__file__).resolve().parent.parent / "examples" / "self_le
 GCC_BIN = shutil.which("gcc")
 RUSTC_BIN = shutil.which("rustc")
 
-SAMPLE_ZS_SNIPPET = """// Self-tokenized Zs-0 kernel snippet!
+SAMPLE_ZS_SNIPPET = """// Zs
+struct Sample { tag: u64 }
+mem rows[1]: Sample
 fn bump(
     ptr: u64#,
     lim: u64
 ) -> (ok: u64)
 where (lim >= 0x10_00) {
+    rows[0].tag = @ptr
     let cur = @ptr
     must(cur != lim && cur <= lim)
     @ptr = cur + 1
@@ -53,6 +56,7 @@ def _host_token_to_self_kind(kind: str) -> int:
         "while": 20,
         "return": 21,
         "import": 22,
+        "struct": 23,
     }
     two_map = {
         "->": 30,
@@ -103,7 +107,7 @@ class TestSelfHostedLexer(unittest.TestCase):
         self.assertEqual(py_kinds, expected_kinds)
 
         # Verify hex literal `0x10_00` decoded to exact integer 0x1000 (4096)!
-        int_idx = expected_kinds.index(3)
+        int_idx = next(i for i, token in enumerate(host_toks) if token.value == "0x10_00")
         self.assertEqual(py_vals[int_idx], 0x1000)
 
         if GCC_BIN is None or RUSTC_BIN is None:

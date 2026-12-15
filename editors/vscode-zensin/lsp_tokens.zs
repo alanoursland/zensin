@@ -49,6 +49,10 @@ const PACK_WHERE: u64 = 0x7768657265
 const PACK_WHILE: u64 = 0x7768696C65
 const PACK_FALSE: u64 = 0x66616C7365
 const PACK_RETURN: u64 = 0x72657475726E
+const PACK_STRUCT: u64 = 0x737472756374
+const PACK_U8: u64 = 0x7538
+const PACK_BYTES: u64 = 0x6279746573
+const PACK_MUT_BYTE_PREFIX: u64 = 0xED75745F62797465
 const PACK_IMPORT: u64 = 0x696D706F7274
 // `invariant` is 9 bytes: first 8 bytes "invarian" (0x696E76617269616E) | LONG_IDENT_BIT, len == 9, last == 't' (116)
 const PACK_INVARIAN_PREFIX: u64 = 0xE96E76617269616E
@@ -319,12 +323,12 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
                 if packed == PACK_MEM {
                     next_decl = 1
                 }
-            } else if (packed == PACK_FN) || (packed == PACK_LET) || (packed == PACK_CONST) || (packed == PACK_IMPORT) || (packed == PACK_IF) || (packed == PACK_ELSE) || (packed == PACK_WHILE) || (packed == PACK_RETURN) {
+            } else if (packed == PACK_STRUCT) || (packed == PACK_FN) || (packed == PACK_LET) || (packed == PACK_CONST) || (packed == PACK_IMPORT) || (packed == PACK_IF) || (packed == PACK_ELSE) || (packed == PACK_WHILE) || (packed == PACK_RETURN) {
                 tok_type = ST_KEYWORD
-                if (packed == PACK_FN) || (packed == PACK_LET) || (packed == PACK_CONST) {
+                if (packed == PACK_STRUCT) || (packed == PACK_FN) || (packed == PACK_LET) || (packed == PACK_CONST) {
                     next_decl = 1
                 }
-            } else if (packed == PACK_U64) || (packed == PACK_BOOL) || (packed == PACK_WORD) || (packed == PACK_TYPE) {
+            } else if (packed == PACK_U8) || (packed == PACK_BYTES) || ((char_len == 9) && (packed == PACK_MUT_BYTE_PREFIX) && (last_ch == 115)) || (packed == PACK_U64) || (packed == PACK_BOOL) || (packed == PACK_WORD) || (packed == PACK_TYPE) {
                 tok_type = ST_TYPE
             } else if (packed == PACK_TRUE) || (packed == PACK_FALSE) {
                 tok_type = ST_KEYWORD

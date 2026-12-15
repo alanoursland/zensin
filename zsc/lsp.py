@@ -34,6 +34,7 @@ from .ast_nodes import (
     Program,
     Span,
     Stmt,
+    StructDecl,
     WhileStmt,
 )
 from .audit import AuditReport, LeanProofAudit, generate_audit_report
@@ -1122,6 +1123,7 @@ class ZensinLanguageServer:
         groups: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {
             "Imports": (2, []),
             "Constants": (14, []),
+            "Structs": (23, []),
             "Memory Regions": (8, []),
             "Predicates": (23, []),
             "External Hardware Hooks": (9, []),
@@ -1147,6 +1149,10 @@ class ZensinLanguageServer:
             if isinstance(d, ConstDecl):
                 groups["Constants"][1].append(
                     {"name": d.name, "kind": 14, "range": rng, "selectionRange": rng}
+                )
+            elif isinstance(d, StructDecl):
+                groups["Structs"][1].append(
+                    {"name": d.name, "kind": 23, "range": rng, "selectionRange": rng}
                 )
             elif isinstance(d, MemDecl):
                 groups["Memory Regions"][1].append(

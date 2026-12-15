@@ -40,6 +40,7 @@ OBJDUMP_BIN = shutil.which("objdump")
 
 
 GENERATED_MAPPING = (
+    ("examples/byte_io.zs", "ByteIo"),
     ("examples/page_align.zs", "PageAlign"),
     ("examples/frame_allocator.zs", "FrameAllocator"),
     ("examples/capability_vault.zs", "CapabilityVault"),
@@ -518,6 +519,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
 
         gate_mods = [f"Gate.{mod}Gate" for _, mod in GENERATED_MAPPING]
         proof_mods = [
+            "ByteIo",
             "FrameAllocator",
             "CapabilityVault",
             "TrapDispatch",
@@ -548,6 +550,9 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         core_pure_theorems = (
             "Zensin.State.readRef_writeRef_same",
             "Zensin.State.readRef_writeRef_other",
+            "Zensin.record_slot_exact",
+            "Zensin.State.record_field_isolation",
+            "Zensin.byte_slice_in_bounds",
             "Zensin.State.popCallFrame_traps_dangling_callee_ref",
             "Zensin.State.callee_setVar_preserves_caller_frames",
             "Zensin.State.popCallFrame_preserves_caller_frames_and_mem",
@@ -574,6 +579,8 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Zensin.compositional_c_compilation_sound",
         )
         authored_theorems = (
+            "Proofs.ByteIo.packet_write_isolated",
+            "Proofs.ByteIo.echo_short_transfer",
             "Proofs.FrameAllocator.alloc_specific_frame_oom_when_taken",
             "Proofs.FrameAllocator.alloc_specific_frame_correct",
             "Proofs.FrameAllocator.alloc_specific_frame_non_interference",

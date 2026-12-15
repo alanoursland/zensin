@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .audit import (
@@ -422,66 +423,83 @@ def _zensin_exe_candidates(lake_dir: Path) -> List[Path]:
     ]
 
 
+def _compiler_run_path(binary: Path, digest: str) -> Path:
+    # Windows locks running images. Keep the Lake link target replaceable even
+    # while a previous compiler is waiting for a long proof build to finish.
+    if os.name == "nt":
+        return binary.with_name(f"zensin-{digest[:20]}.exe")
+    return binary
+
+
+def _stamped_compiler(lake_dir: Path, tcb_hash: str) -> Optional[Path]:
+    try:
+        source, digest = (lake_dir / ".zensin_exe_hash").read_text(encoding="utf-8").split()
+        if source != tcb_hash or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        for binary in _zensin_exe_candidates(lake_dir):
+            path = _compiler_run_path(binary, digest)
+            if path.is_file() and sha256_bytes(path.read_bytes()) == digest:
+                return path
+    except (OSError, ValueError):
+        # Missing, incomplete, or legacy source-only stamp. Build from source.
+        pass
+    return None
+
+
+def _publish_compiler(binary: Path, lake_dir: Path, tcb_hash: str) -> Path:
+    data = binary.read_bytes()
+    digest = sha256_bytes(data)
+    path = _compiler_run_path(binary, digest)
+    if path != binary and not path.is_file():
+        # Publish a complete image atomically. Another builder may publish
+        # and start the identical image while we are writing our copy.
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            tmp = Path(staging) / "compiler.tmp"
+            tmp.write_bytes(data)
+            try:
+                tmp.rename(path)
+            except FileExistsError:
+                pass
+    if sha256_bytes(path.read_bytes()) != digest:
+        raise OSError(f"Compiler image changed before publication: {path}")
+    _write_if_changed(lake_dir / ".zensin_exe_hash", f"{tcb_hash} {digest}\n")
+    return path
+
+
 def ensure_zensin_exe(lake_bin: Path, layout: ProjectLayout) -> Tuple[Optional[Path], Optional[str]]:
-    """Resolves or builds the Lean-hosted `zensin` compiler binary (`lake build zensin`),
-    verifying via `.zensin_exe_hash` that it matches `compute_lean_tcb_hash()`.
-    """
+    """Resolve a compiler bound to both its Lean sources and executable contents."""
     tcb_hash = compute_lean_tcb_hash()
+    local = _stamped_compiler(layout.lake_dir, tcb_hash)
+    if local is not None:
+        return local, None
 
-    # 1. Check project's own Lake build directory
-    local_stamp = layout.lake_dir / ".zensin_exe_hash"
-    if local_stamp.is_file():
-        try:
-            if local_stamp.read_text(encoding="utf-8").strip() == tcb_hash:
-                for cand in _zensin_exe_candidates(layout.lake_dir):
-                    if cand.is_file():
-                        return cand, None
-        except OSError:
-            pass
-
-    # 2. If running inside a nested temp project while hosted from the canonical Zensin repo
-    #    (NOT from `bundled/`), reuse the repo's prebuilt `zensin` binary if up to date
-    #    and verify `lake_bin` itself is executable in the current environment!
+    # Standalone clients may share a matching compiler, but never rebuild in
+    # another project's Lake directory or update that project's stamp.
     repo_root = ZSC_PKG_DIR.parent
     if layout.is_standalone and _is_zensin_repo_root(repo_root):
-        repo_lake_dir = repo_root / "build" / "lean" / ".lake"
-        for cand in _zensin_exe_candidates(repo_lake_dir):
-            if cand.is_file():
-                repo_stamp = repo_lake_dir / ".zensin_exe_hash"
-                stamp_ok = (
-                    repo_stamp.is_file()
-                    and repo_stamp.read_text(encoding="utf-8").strip() == tcb_hash
+        shared = _stamped_compiler(repo_root / "build" / "lean" / ".lake", tcb_hash)
+        if shared is not None:
+            try:
+                probe = subprocess.run(
+                    [str(lake_bin), "--version"], capture_output=True, timeout=10,
                 )
-                if not stamp_ok:
-                    ok_r, out_r = _invoke_lake_build(lake_bin, repo_root, ["zensin"])
-                    if not ok_r:
-                        return None, out_r
-                    _write_if_changed(repo_stamp, tcb_hash + "\n")
-                else:
-                    # Quick permission check on `lake_bin` so sandboxed environments fail fast and cleanly
-                    try:
-                        probe = subprocess.run(
-                            [str(lake_bin), "--version"],
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=10,
-                        )
-                        if probe.returncode != 0:
-                            return None, f"Lean 4 `lake --version` exited {probe.returncode}."
-                    except OSError as exc:
-                        return None, f"Failed to execute Lean 4 kernel: {exc}"
-                return cand, None
+                if probe.returncode != 0:
+                    return None, f"Lean 4 `lake --version` exited {probe.returncode}."
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return None, f"Failed to execute Lean 4 kernel: {exc}"
+            return shared, None
 
-    # 3. Build `zensin` executable directly inside `layout.lake_workspace_dir` via `lake build zensin`
     ok, out = _invoke_lake_build(lake_bin, layout.lake_workspace_dir, ["zensin"])
     if not ok:
         return None, out
-    for cand in _zensin_exe_candidates(layout.lake_dir):
-        if cand.is_file():
-            _write_if_changed(local_stamp, tcb_hash + "\n")
-            return cand, None
+    if compute_lean_tcb_hash() != tcb_hash:
+        return None, "Lean compiler sources changed during compilation. Rebuild with a stable source tree."
+    for binary in _zensin_exe_candidates(layout.lake_dir):
+        if binary.is_file():
+            try:
+                return _publish_compiler(binary, layout.lake_dir, tcb_hash), None
+            except OSError as exc:
+                return None, f"Failed to prepare the Lean compiler executable: {exc}"
     return None, f"`lake build zensin` exited 0 in {layout.lake_workspace_dir} but `zensin` binary was not found.\n{out}"
 
 
@@ -1562,7 +1580,7 @@ def _build_single_layout_group(
                 for res, _, _ in dirty_queue:
                     res.quarantined = True
                     res.error_message = (
-                        f"Lean 4 kernel / AxiomAudit rejected {res.gate_module}:\n{exe_err}"
+                        f"Could not prepare the Lean compiler for {res.gate_module}:\n{exe_err}"
                     )
             else:
                 json_out_path = layout.build_dir / "lean" / f".zensin_build_{os.getpid()}.json"

@@ -93,6 +93,8 @@ partial def leanType (checked : CheckedZsProgram) (tOpt : Option ZsTypeExpr) : S
 
 partial def execType (checked : CheckedZsProgram) (tOpt : Option ZsTypeExpr) : String :=
   match tOpt with
+  | some (.named "bytes" _ _) => "ByteSlice"
+  | some (.named "mut_bytes" _ _) => "MutByteSlice"
   | none => "Unit"
   | some (.named name _ _) =>
       if name == "u64" || name == "Word" then "Word"
@@ -132,6 +134,10 @@ partial def defaultExecVal (checked : CheckedZsProgram) (tOpt : Option ZsTypeExp
       s!"\{ get := fun _ => {innerDef}, set := fun m _ => m }"
   | some (.fnTy _ _ _) => "(0#64)"
 
+private def renderLoad (checked : CheckedZsProgram) (name idx : String) : String :=
+  let load := s!"(mem.{name} {idx})"
+  if (assocFind? checked.mems name).any (·.isByte) then s!"({load} &&& (255#64))" else load
+
 partial def emitPureExpr (checked : CheckedZsProgram) (expr : ZsExpr) : String :=
   match expr with
   | .intLit val _ _ => fmtBitVec64 val
@@ -152,9 +158,9 @@ partial def emitPureExpr (checked : CheckedZsProgram) (expr : ZsExpr) : String :
         applyUnaryStr op (emitPureExpr checked operand)
   | .binary op l r _ =>
       applyBinaryStr op (emitPureExpr checked l) (emitPureExpr checked r)
-  | .index (.ident mName _) idx _ =>
-      s!"(mem.{mName} {emitPureExpr checked idx})"
-  | .index _ _ _ => "(0#64)"
+  | .index (.ident mName _) idx _ field =>
+      renderLoad checked mName (emitPureExpr checked (slotIndex checked mName idx field))
+  | .index _ _ _ _ => "(0#64)"
   | .call (.ident cname _) args _ =>
       let argsS := String.intercalate " " (args.map (emitPureExpr checked))
       if argsS.isEmpty then s!"({cname})" else s!"({cname} {argsS})"
@@ -216,7 +222,7 @@ partial def calledDirectFns (expr : ZsExpr) : List String :=
   | .intLit _ _ _ | .boolLit _ _ | .ident _ _ => []
   | .unary _ op _ => calledDirectFns op
   | .binary _ l r _ => strSetUnion (calledDirectFns l) (calledDirectFns r)
-  | .index _ idx _ => calledDirectFns idx
+  | .index _ idx _ _ => calledDirectFns idx
   | .call callee args _ =>
       let base :=
         match callee with
@@ -253,7 +259,7 @@ partial def calledOrRefFns (checked : CheckedZsProgram) (expr : ZsExpr) : List S
         | _, _ => []
       strSetUnion base (calledOrRefFns checked operand)
   | .binary _ l r _ => strSetUnion (calledOrRefFns checked l) (calledOrRefFns checked r)
-  | .index _ idx _ => calledOrRefFns checked idx
+  | .index _ idx _ _ => calledOrRefFns checked idx
   | .call callee args _ =>
       let base :=
         match callee with
@@ -378,13 +384,17 @@ private partial def exprHasStatefulCall (ctx : ExecEmitCtx) (expr : ZsExpr) : Bo
   | .intLit _ _ _ | .boolLit _ _ | .ident _ _ => false
   | .unary _ op _ => exprHasStatefulCall ctx op
   | .binary _ l r _ => exprHasStatefulCall ctx l || exprHasStatefulCall ctx r
-  | .index _ idx _ => exprHasStatefulCall ctx idx
+  | .index _ idx _ _ => exprHasStatefulCall ctx idx
   | .call (.ident cname _) args _ =>
       if !ctx.emittedPureFns.contains cname && !assocContains ctx.checked.preds cname then
         true
       else
         args.any (exprHasStatefulCall ctx)
   | .call _ _ _ => true
+
+private def renderMemRef (checked : CheckedZsProgram) (region idx : String) : String :=
+  let proj := if (assocFind? checked.mems region).any (·.isByte) then "slice" else "ref"
+  s!"(MemState.{proj}_{region} {idx})"
 
 private partial def emitExecSyncExpr (ctx : ExecEmitCtx) (expr : ZsExpr) : String :=
   match expr with
@@ -396,8 +406,8 @@ private partial def emitExecSyncExpr (ctx : ExecEmitCtx) (expr : ZsExpr) : Strin
   | .unary op operand _ =>
       if op == "#" then
         match operand with
-        | .index (.ident mName _) idx _ =>
-            s!"(MemState.ref_{mName} {emitExecSyncExpr ctx idx})"
+        | .index (.ident mName _) idx _ field =>
+            renderMemRef ctx.checked mName (emitExecSyncExpr ctx (slotIndex ctx.checked mName idx field))
         | .ident name _ =>
             if let some tag := builtinTypeTag? name then toString tag
             else if assocContains ctx.checked.preds name then "10"
@@ -426,9 +436,9 @@ private partial def emitExecSyncExpr (ctx : ExecEmitCtx) (expr : ZsExpr) : Strin
         applyUnaryStr op (emitExecSyncExpr ctx operand)
   | .binary op l r _ =>
       applyBinaryStr op (emitExecSyncExpr ctx l) (emitExecSyncExpr ctx r)
-  | .index (.ident mName _) idx _ =>
-      s!"(mem.{mName} {emitExecSyncExpr ctx idx})"
-  | .index _ _ _ => "(0#64)"
+  | .index (.ident mName _) idx _ field =>
+      renderLoad ctx.checked mName (emitExecSyncExpr ctx (slotIndex ctx.checked mName idx field))
+  | .index _ _ _ _ => "(0#64)"
   | .call (.ident cname _) args _ =>
       let argsS := String.intercalate " " (args.map (emitExecSyncExpr ctx))
       if argsS.isEmpty then s!"({cname})" else s!"({cname} {argsS})"
@@ -443,7 +453,11 @@ private partial def emitExecExpr (ctx : ExecEmitCtx) (expr : ZsExpr) (indent : N
     match expr with
     | .unary op operand _ =>
         if op == "#" then
-          cont (emitExecSyncExpr ctx expr) indent
+          match operand with
+          | .index (.ident arr _) idx _ field =>
+              emitExecExpr ctx (slotIndex ctx.checked arr idx field) indent fuelVar fun idxS ind =>
+                cont (renderMemRef ctx.checked arr idxS) ind
+          | _ => cont (emitExecSyncExpr ctx expr) indent
         else
           emitExecExpr ctx operand indent fuelVar fun innerS ind => do
             let applied := if op == "@" then s!"(({innerS}).get mem)" else applyUnaryStr op innerS
@@ -464,9 +478,9 @@ private partial def emitExecExpr (ctx : ExecEmitCtx) (expr : ZsExpr) (indent : N
         emitExecExpr ctx left indent fuelVar fun lS ind1 =>
           emitExecExpr ctx right ind1 fuelVar fun rS ind2 =>
             cont (applyBinaryStr op lS rS) ind2
-    | .index (.ident arr _) idx _ =>
-        emitExecExpr ctx idx indent fuelVar fun idxS ind =>
-          cont s!"(mem.{arr} {idxS})" ind
+    | .index (.ident arr _) idx _ field =>
+        emitExecExpr ctx (slotIndex ctx.checked arr idx field) indent fuelVar fun idxS ind =>
+          cont (renderLoad ctx.checked arr idxS) ind
     | .call _ args _ =>
         emitExecArgs ctx args [] indent fuelVar fun argStrs indArgs =>
           emitExecCallSite ctx expr argStrs indArgs fuelVar cont
@@ -497,6 +511,13 @@ private partial def emitExecCallSite (ctx : ExecEmitCtx) (expr : ZsExpr)
         let resPat ← if fc.retPhysType.isNone then pure "()" else freshId "res"
         let resVal := if fc.retPhysType.isNone then "()" else resPat
         if fc.isExt then
+          let extArgs := (List.zip fc.paramPhysTypes argStrs).map fun (pt, arg) =>
+            match byteView? pt with
+            | some (writable, i) =>
+                let view := s!"({arg} {argStrs[i]!})"
+                if writable then view else s!"{view}.toByteSlice"
+            | none => arg
+          let argsS := if extArgs.isEmpty then "" else " " ++ String.intercalate " " extArgs
           let nextS ← cont resVal indent
           return s!"{pad}let ({resPat}, mem) := ext.{cname} mem{argsS}\n{nextS}"
         else
@@ -602,8 +623,8 @@ private partial def emitExecStmts (ctx : ExecEmitCtx) (stmts : List ZsStmt)
             let nextS ← emitExecStmts ctx rest c inScope retPair ind fuelVar onFallthrough
             return s!"{headLine}\n{nextS}"
 
-      | .assignStmt (.index (.ident arrName _) idxE _) value _ =>
-          emitExecExpr ctx idxE indent fuelVar fun idxS ind1 =>
+      | .assignStmt (.index (.ident arrName _) idxE _ field) value _ =>
+          emitExecExpr ctx (slotIndex ctx.checked arrName idxE field) indent fuelVar fun idxS ind1 =>
             emitExecExpr ctx value ind1 fuelVar fun valS ind2 => do
               let p := padSpaces ind2
               let nextS ← emitExecStmts ctx rest c inScope retPair ind2 fuelVar onFallthrough
@@ -782,8 +803,8 @@ private partial def emitExecStmtsStep (ctx : ExecEmitCtx) (stmts : List ZsStmt)
             let nextS ← emitExecStmtsStep ctx rest c inScope retPair outerStateTy ind fuelVar onFallthrough
             return s!"{headLine}\n{nextS}"
 
-      | .assignStmt (.index (.ident arrName _) idxE _) value _ =>
-          emitExecExpr ctx idxE indent fuelVar fun idxS ind1 =>
+      | .assignStmt (.index (.ident arrName _) idxE _ field) value _ =>
+          emitExecExpr ctx (slotIndex ctx.checked arrName idxE field) indent fuelVar fun idxS ind1 =>
             emitExecExpr ctx value ind1 fuelVar fun valS ind2 => do
               let p := padSpaces ind2
               let nextS ← emitExecStmtsStep ctx rest c inScope retPair outerStateTy ind2 fuelVar onFallthrough
@@ -938,7 +959,7 @@ private def emitStatefulFn (checked : CheckedZsProgram) (emittedPureFns fuelFns 
    ========================================================================= -/
 
 private partial def exprUsesMem : ZsExpr → Bool
-  | .index _ _ _ => true
+  | .index _ _ _ _ => true
   | .unary _ op _ => exprUsesMem op
   | .binary _ l r _ => exprUsesMem l || exprUsesMem r
   | .call _ args _ => args.any exprUsesMem
@@ -1154,6 +1175,22 @@ partial def emitLeanSpec
           , s!"@[simp] def MemState.ref_{m.name} (idx : Word) : MemRef MemState {et} :="
           , s!"  \{ get := fun m => m.{m.name} idx, set := fun m v => m.set_{m.name} idx v }"
           , "" ]
+
+      if checked.fnContracts.any (fun (_, fc) => fc.paramPhysTypes.any (fun t => (byteView? t).isSome)) then
+        lines := lines ++
+          [ "structure ByteSlice where"
+          , "  get : MemState → Word → Option Word"
+          , ""
+          , "structure MutByteSlice extends ByteSlice where"
+          , "  set : MemState → Word → Word → Option MemState"
+          , "" ]
+        for (_, m) in checked.mems do
+          if m.isByte then
+            lines := lines ++
+              [ s!"def MemState.slice_{m.name} (off len : Word) : MutByteSlice :="
+              , s!"  \{ get := fun m i => if i < len then some (m.{m.name} (off + i) &&& (255#64)) else none"
+              , s!"    set := fun m i v => if i < len && v < 256 then some (m.set_{m.name} (off + i) v) else none }"
+              , "" ]
 
       let totalHostFields :=
         checked.mems.length + (if hasLocalCells then 2 else if checked.mems.isEmpty then 1 else 0)

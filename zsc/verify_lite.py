@@ -118,6 +118,7 @@ class ObligationAnalyzer:
                 expr.base,
                 self._expand_preds_and_consts(expr.index),
                 expr.span,
+                expr.field_name,
             )
         if isinstance(expr, CallExpr) and isinstance(expr.callee, Ident):
             cname = expr.callee.name

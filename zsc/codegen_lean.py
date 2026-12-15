@@ -38,7 +38,7 @@ from .ast_nodes import (
     UnaryExpr,
     WhileStmt,
 )
-from .sema import BOOL_TYPE, U64_TYPE, CheckedProgram, FnContract, ProofObligation, free_idents
+from .sema import BOOL_TYPE, U64_TYPE, CheckedProgram, FnContract, ProofObligation, byte_view, free_idents
 
 _BUILTIN_TYPE_TAGS: Dict[str, int] = {
     "u64": 1,
@@ -227,6 +227,24 @@ class LeanEmitter:
                         "",
                     ]
                 )
+
+            if any(byte_view(pt) for fc in self.checked.fn_contracts.values() for pt in fc.param_phys_types):
+                lines.extend([
+                    "structure ByteSlice where",
+                    "  get : MemState → Word → Option Word",
+                    "",
+                    "structure MutByteSlice extends ByteSlice where",
+                    "  set : MemState → Word → Word → Option MemState",
+                    "",
+                ])
+                for m in self.checked.mems.values():
+                    if m.is_byte:
+                        lines.extend([
+                            f"def MemState.slice_{m.name} (off len : Word) : MutByteSlice :=",
+                            f"  {{ get := fun m i => if i < len then some (m.{m.name} (off + i) &&& (255#64)) else none",
+                            f"    set := fun m i v => if i < len && v < 256 then some (m.set_{m.name} (off + i) v) else none }}",
+                            "",
+                        ])
 
             total_host_fields = len(self.checked.mems) + (
                 2 if self.has_local_cells else (1 if not self.checked.mems else 0)
@@ -447,6 +465,8 @@ class LeanEmitter:
         return "Word"
 
     def _exec_type(self, t: Optional[TypeExpr]) -> str:
+        if isinstance(t, NamedType) and t.name in ("bytes", "mut_bytes"):
+            return "ByteSlice" if t.name == "bytes" else "MutByteSlice"
         if t is None:
             return "Unit"
         if isinstance(t, NamedType):
@@ -711,7 +731,7 @@ class LeanEmitter:
             if isinstance(tgt, IndexExpr) and isinstance(tgt.base, Ident):
                 arr_name = tgt.base.name
                 return self._emit_exec_expr(
-                    tgt.index,
+                    self.checked.slot_index(tgt),
                     indent,
                     fuel_var,
                     lambda idx_s, ind1: self._emit_exec_expr(
@@ -1077,7 +1097,7 @@ class LeanEmitter:
             if isinstance(tgt, IndexExpr) and isinstance(tgt.base, Ident):
                 arr_name = tgt.base.name
                 return self._emit_exec_expr(
-                    tgt.index,
+                    self.checked.slot_index(tgt),
                     indent,
                     fuel_var,
                     lambda idx_s, ind1: self._emit_exec_expr(
@@ -1333,7 +1353,13 @@ class LeanEmitter:
             return cont(self._emit_exec_sync_expr(expr), indent)
 
         if isinstance(expr, UnaryExpr):
-            if expr.op in ("#", "@") and expr.op == "#":
+            if expr.op == "#":
+                if isinstance(expr.operand, IndexExpr) and isinstance(expr.operand.base, Ident):
+                    arr = expr.operand.base.name
+                    return self._emit_exec_expr(
+                        self.checked.slot_index(expr.operand), indent, fuel_var,
+                        lambda idx, ind: cont(self._mem_ref(arr, idx), ind),
+                    )
                 return cont(self._emit_exec_sync_expr(expr), indent)
             return self._emit_exec_expr(
                 expr.operand,
@@ -1382,10 +1408,10 @@ class LeanEmitter:
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
             arr = expr.base.name
             return self._emit_exec_expr(
-                expr.index,
+                self.checked.slot_index(expr),
                 indent,
                 fuel_var,
-                lambda idx_s, ind: cont(f"(mem.{arr} {idx_s})", ind),
+                lambda idx_s, ind: cont(self._load(arr, idx_s), ind),
             )
 
         if isinstance(expr, CallExpr):
@@ -1440,6 +1466,14 @@ class LeanEmitter:
             res_val = "()" if fc.ret_phys_type is None else res_pat
 
             if fc.is_ext:
+                ext_args = []
+                for pt, arg in zip(fc.param_phys_types, arg_strs):
+                    view = byte_view(pt)
+                    if view:
+                        writable, i = view
+                        arg = f"({arg} {arg_strs[i]})" + ("" if writable else ".toByteSlice")
+                    ext_args.append(arg)
+                args_s = "".join(f" {a}" for a in ext_args)
                 return (
                     f"{pad}let ({res_pat}, mem) := ext.{cname} mem{args_s}\n"
                     + cont(res_val, indent)
@@ -1483,6 +1517,14 @@ class LeanEmitter:
             ),
         )
 
+    def _mem_ref(self, arr: str, idx: str) -> str:
+        proj = "slice" if self.checked.mems[arr].is_byte else "ref"
+        return f"(MemState.{proj}_{arr} {idx})"
+
+    def _load(self, arr: str, idx: str) -> str:
+        load = f"(mem.{arr} {idx})"
+        return f"({load} &&& (255#64))" if self.checked.mems[arr].is_byte else load
+
     def _emit_exec_sync_expr(self, expr: Expr) -> str:
         if isinstance(expr, IntLit):
             if expr.value >= 16:
@@ -1498,8 +1540,8 @@ class LeanEmitter:
             if expr.op == "#":
                 op = expr.operand
                 if isinstance(op, IndexExpr) and isinstance(op.base, Ident):
-                    idx_s = self._emit_exec_sync_expr(op.index)
-                    return f"(MemState.ref_{op.base.name} {idx_s})"
+                    idx_s = self._emit_exec_sync_expr(self.checked.slot_index(op))
+                    return self._mem_ref(op.base.name, idx_s)
                 if isinstance(op, Ident):
                     if op.name in _BUILTIN_TYPE_TAGS:
                         return str(_BUILTIN_TYPE_TAGS[op.name])
@@ -1530,7 +1572,7 @@ class LeanEmitter:
             r = self._emit_exec_sync_expr(expr.right)
             return self._apply_binary_str(expr.op, l, r)
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
-            return f"(mem.{expr.base.name} {self._emit_exec_sync_expr(expr.index)})"
+            return self._load(expr.base.name, self._emit_exec_sync_expr(self.checked.slot_index(expr)))
         if isinstance(expr, CallExpr):
             args_s = " ".join(self._emit_exec_sync_expr(a) for a in expr.args)
             if isinstance(expr.callee, Ident):
@@ -1816,7 +1858,7 @@ class LeanEmitter:
             r = self._emit_expr(expr.right)
             return self._apply_binary_str(expr.op, l, r)
         if isinstance(expr, IndexExpr) and isinstance(expr.base, Ident):
-            return f"(mem.{expr.base.name} {self._emit_expr(expr.index)})"
+            return self._load(expr.base.name, self._emit_expr(self.checked.slot_index(expr)))
         if isinstance(expr, CallExpr):
             args_s = " ".join(self._emit_expr(a) for a in expr.args)
             if isinstance(expr.callee, Ident):

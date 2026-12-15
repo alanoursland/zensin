@@ -2276,6 +2276,7 @@ theorem anfExpr_sound (mod : ModuleIR) (ext : ExtOracle) (fuel : Nat) :
                             have hPreEq : evalExtPre mod extDecl argVals s2 =
                                 evalExtPre mod extDecl argVals sA2 := by
                               unfold evalExtPre
+                              rw [hSame2.memCap]
                               cases extDecl.preCond with
                               | none => rfl
                               | some preE => dsimp only; rw [hSame2.pushCallFrame_eq]
