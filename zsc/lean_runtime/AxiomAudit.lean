@@ -121,15 +121,23 @@ def verifyCurrentModuleAxioms (allowBVDecide : Bool := true) : MetaM (Array Name
         allAxioms := allAxioms.push ax
   return allAxioms
 
+private def isSystemOrGeneratedRoot (modName : Name) : Bool :=
+  match modName.getRoot with
+  | .str .anonymous root =>
+      root == "Init" || root == "Std" || root == "Lean" ||
+      root == "Lake" || root == "Zensin" || root == "Gen" || root == "Gate"
+  | _ => true
+
 /-- Entry point invoked by `zsc audit` / `zsc emit-c` / `zsc emit-rs` via `#eval`. -/
 def cliAuditTarget (target : Name) (allowBVDecide : Bool := true) : MetaM Unit := do
   let axs ← verifyConstantAxioms target allowBVDecide
   let rendered := String.intercalate ", " (axs.toList.map toString)
   IO.println s!"ZENSIN_AXIOM_AUDIT_OK {target}: [{rendered}]"
 
-/-- Compile-time gate invoked inside `build/lean/Gate/<Module>Gate.lean` (and in-memory `--stdin`
+/-- Compile-time gate invoked inside `build/lean/Gate/<Module>Gate.lean` (and in-memory
     verification) to verify `verified_module`, EVERY declaration in the current module
-    (`env.constants.map₂`), AND every declaration inside an optional imported `proofs/<Module>.lean`. -/
+    (`env.constants.map₂`), every declaration in `authoredProofMod?`, AND every declaration
+    in EVERY non-stdlib / non-Zensin transitive module loaded in `env.header.moduleNames`. -/
 def cliAuditGate (verifiedSuite : Name) (authoredProofMod? : Option Name := none) (allowBVDecide : Bool := true) : MetaM Unit := do
   let suiteAxs ← verifyConstantAxioms verifiedSuite allowBVDecide
   let mut merged : Array Name := suiteAxs
@@ -147,6 +155,14 @@ def cliAuditGate (verifiedSuite : Name) (authoredProofMod? : Option Name := none
       if !seen.contains ax then
         seen := seen.insert ax
         merged := merged.push ax
+  let env ← getEnv
+  for impMod in env.header.moduleNames do
+    if !isSystemOrGeneratedRoot impMod && some impMod != authoredProofMod? then
+      let depAxs ← verifyModuleAxioms impMod allowBVDecide
+      for ax in depAxs do
+        if !seen.contains ax then
+          seen := seen.insert ax
+          merged := merged.push ax
   let rendered := String.intercalate ", " (merged.toList.map toString)
   IO.println s!"ZENSIN_AXIOM_AUDIT_OK {verifiedSuite}: [{rendered}]"
 

@@ -480,11 +480,12 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
 
         gate_mods = [f"Gate.{mod}Gate" for _, mod in GENERATED_MAPPING]
         proof_mods = [
-            "PageAlign",
             "FrameAllocator",
             "CapabilityVault",
             "TrapDispatch",
             "MicrokernelIpc",
+            "Sv39MmuGrown",
+            "RiscvTrapKernel",
             "SecdedEcc",
             "CfiGlitchGuard",
         ]
@@ -530,11 +531,6 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Zensin.anfExprOpt_c_left_to_right_sound",
         )
         authored_theorems = (
-            "Proofs.PageAlign.align_down_4k_idempotent",
-            "Proofs.PageAlign.align_up_4k_idempotent",
-            "Proofs.PageAlign.align_down_le_align_up",
-            "Proofs.PageAlign.encode_sv39_pte_enforces_wx",
-            "Proofs.PageAlign.sv39_pte_encode_decode_roundtrip",
             "Proofs.FrameAllocator.alloc_specific_frame_oom_when_taken",
             "Proofs.FrameAllocator.alloc_specific_frame_correct",
             "Proofs.FrameAllocator.alloc_specific_frame_non_interference",
@@ -562,6 +558,14 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Proofs.MicrokernelIpc.derive_ep_cap_preserves_parent_badge_and_isolates_slots",
             "Proofs.MicrokernelIpc.ipc_send_sync_wrong_owner_denied_unchanged",
             "Proofs.MicrokernelIpc.ipc_synchronous_rendezvous_delivers_payload_and_badge",
+            "Proofs.Sv39MmuGrown.satp_csr_pack_unpack_roundtrip",
+            "Proofs.Sv39MmuGrown.sv39_leaf_ppn_update_preserves_wx_and_perms",
+            "Proofs.Sv39MmuGrown.register_address_space_correct_and_isolated",
+            "Proofs.Sv39MmuGrown.record_tlb_shootdown_increments_and_isolates",
+            "Proofs.RiscvTrapKernel.boot_satp_encodes_mode8_and_recovers_root_pa",
+            "Proofs.RiscvTrapKernel.trap_ecall_umode_resumes_and_isolates_counter",
+            "Proofs.RiscvTrapKernel.trap_timer_irq_ticks_and_isolates_counter",
+            "Proofs.RiscvTrapKernel.trap_page_fault_kills_task_and_isolates_counter",
             "Proofs.SecdedEcc.secded_roundtrip_exact",
             "Proofs.SecdedEcc.secded_heals_any_1bit_flip",
             "Proofs.SecdedEcc.secded_detects_any_2bit_flip",

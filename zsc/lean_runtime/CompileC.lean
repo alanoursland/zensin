@@ -2410,4 +2410,442 @@ theorem anf_c_left_to_right_sound
   have hcEv := compileExpr_correct mod sANF' (anfExpr ctr se).2.1 v hEvANF
   exact ⟨sANF', hSim, hcEv, hSame'⟩
 
+/- =========================================================================
+   Extended Compiler-Core Theorems:
+   - Total Valid-Expression Compilation (`compileExpr_never_invalid_on_eval`)
+   - Zero-Cost `must` Proof Erasure (`compileMust_erases_when_not_false`)
+   - Call-Free Surface Lowering Soundness (`lowerPureSurfaceExpr_sound`)
+   - Optimizing ANF Lowerer Soundness (`anfExprOpt_sound` & `anfExprOpt_c_left_to_right_sound`)
+   ========================================================================= -/
+
+/-- Total Valid-Expression Compilation Theorem: any `Zs-0` expression `e` that evaluates to
+    `some v` in `evalExpr` NEVER lowers to `.invalidExpr` in `compileExpr` (in particular,
+    every acyclic `pred` call expands cleanly within `mod.preds.length + 1` fuel). -/
+theorem compileExpr_never_invalid_on_eval (mod : ModuleIR) (s : State) (e : Expr) (v : Val)
+    (hEv : evalExpr mod s e = some v) :
+    compileExpr mod e ≠ .invalidExpr := by
+  intro hInv
+  have hc := compileExpr_correct mod s e v hEv
+  rw [hInv] at hc
+  simp [evalCExpr] at hc
+
+/-- Zero-Cost Proof Erasure Theorem: every non-contradictory `must(c)` assertion (`c ≠ false`)
+    compiles to `.cSkip` (zero runtime instructions in Freestanding C11). -/
+theorem compileMust_erases_when_not_false (mod : ModuleIR) (c : Expr)
+    (hNotFalse : c ≠ .boolLit false) :
+    compileStmt mod (.must c) = .cSkip := by
+  cases c with
+  | boolLit b => cases b <;> simp [compileStmt] at hNotFalse ⊢
+  | _ => simp [compileStmt]
+
+mutual
+/-- Call-Free Direct Lowering Soundness Theorem (`0` `sorry`):
+    When `se.hasCall = false`, `evalSurfaceExpr` is observationally pure (`sSurf' = sSurf`)
+    and `lowerPureSurfaceExpr se` evaluates directly in `evalExpr` to the exact same value
+    without allocating any intermediate ANF temporary slots. -/
+theorem lowerPureSurfaceExpr_sound (mod : ModuleIR) (ext : ExtOracle) (fuel : Nat) :
+    ∀ (se : SurfaceExpr) (sSurf sANF : State) (v : Val) (sSurf' : State),
+      se.hasCall = false →
+      sSurf.predVars = none →
+      SameUserState sSurf sANF →
+      evalSurfaceExpr mod ext fuel sSurf se = some (v, sSurf') →
+      sSurf' = sSurf ∧ evalExpr mod sANF (lowerPureSurfaceExpr se) = some v
+  | .wordLit w, sSurf, sANF, v, sSurf', _, _, _, hEv => by
+      simp [evalSurfaceExpr] at hEv
+      rcases hEv with ⟨rfl, rfl⟩
+      exact ⟨rfl, by simp [lowerPureSurfaceExpr, evalExpr, evalExprAux]⟩
+  | .boolLit b, sSurf, sANF, v, sSurf', _, _, _, hEv => by
+      simp [evalSurfaceExpr] at hEv
+      rcases hEv with ⟨rfl, rfl⟩
+      exact ⟨rfl, by simp [lowerPureSurfaceExpr, evalExpr, evalExprAux]⟩
+  | .var x _, sSurf, sANF, v, sSurf', _, hPV, hSame, hEv => by
+      simp only [evalSurfaceExpr] at hEv
+      cases hL : sSurf.frames sSurf.curFrame x with
+      | none => simp [hL] at hEv
+      | some vx =>
+          simp [hL] at hEv
+          rcases hEv with ⟨rfl, rfl⟩
+          have hPV2 : sANF.predVars = none := hSame.predVars.symm.trans hPV
+          have hL2 : sANF.frames sANF.curFrame x = some vx := by
+            rw [← hSame.frames, ← hSame.curFrame]; exact hL
+          exact ⟨rfl, by simp [lowerPureSurfaceExpr, evalExpr, evalExprAux, hPV2, hL2]⟩
+  | .constVar c _, sSurf, sANF, v, sSurf', _, _, hSame, hEv => by
+      simp only [evalSurfaceExpr] at hEv
+      cases hC : sSurf.consts c with
+      | none => simp [hC] at hEv
+      | some vc =>
+          simp [hC] at hEv
+          rcases hEv with ⟨rfl, rfl⟩
+          exact ⟨rfl, by simp [lowerPureSurfaceExpr, evalExpr, evalExprAux, ← hSame.consts, hC]⟩
+  | .memLoad r idx _, sSurf, sANF, v, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.hasCall] at hPure
+      unfold evalSurfaceExpr at hEv
+      cases hI : evalSurfaceExpr mod ext fuel sSurf idx with
+      | none => simp [hI] at hEv
+      | some pair =>
+          rcases pair with ⟨iv, s1⟩
+          cases iv with
+          | word i =>
+              simp only [hI] at hEv
+              by_cases hLt : i < s1.memCap r
+              · simp [hLt] at hEv
+                rcases hEv with ⟨rfl, rfl⟩
+                rcases lowerPureSurfaceExpr_sound mod ext fuel idx sSurf sANF (.word i) s1
+                    hPure hPV hSame hI with ⟨rfl, hEvI⟩
+                refine ⟨rfl, ?_⟩
+                simp only [lowerPureSurfaceExpr, evalExpr] at hEvI ⊢
+                rw [evalExprAux]
+                simp [hEvI, ← hSame.memCap, ← hSame.mem, hLt]
+              · simp [hLt] at hEv
+          | _ => simp [hI] at hEv
+  | .refVar x _, sSurf, sANF, v, sSurf', _, hPV, hSame, hEv => by
+      simp only [evalSurfaceExpr] at hEv
+      by_cases hSome : (sSurf.frames sSurf.curFrame x).isSome = true
+      · simp [hSome] at hEv
+        rcases hEv with ⟨rfl, rfl⟩
+        have hPV2 : sANF.predVars = none := hSame.predVars.symm.trans hPV
+        have hSome2 : (sANF.frames sANF.curFrame x).isSome = true := by
+          rw [← hSame.frames, ← hSame.curFrame]; exact hSome
+        exact ⟨rfl, by simp [lowerPureSurfaceExpr, evalExpr, evalExprAux, hPV2, hSome2, hSame.curFrame]⟩
+      · simp [hSome] at hEv
+  | .refMem r idx _, sSurf, sANF, v, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.hasCall] at hPure
+      unfold evalSurfaceExpr at hEv
+      cases hI : evalSurfaceExpr mod ext fuel sSurf idx with
+      | none => simp [hI] at hEv
+      | some pair =>
+          rcases pair with ⟨iv, s1⟩
+          cases iv with
+          | word i =>
+              simp only [hI] at hEv
+              by_cases hLt : i < s1.memCap r
+              · simp [hLt] at hEv
+                rcases hEv with ⟨rfl, rfl⟩
+                rcases lowerPureSurfaceExpr_sound mod ext fuel idx sSurf sANF (.word i) s1
+                    hPure hPV hSame hI with ⟨rfl, hEvI⟩
+                refine ⟨rfl, ?_⟩
+                simp only [lowerPureSurfaceExpr, evalExpr] at hEvI ⊢
+                rw [evalExprAux]
+                simp [hEvI, ← hSame.memCap, hLt]
+              · simp [hLt] at hEv
+          | _ => simp [hI] at hEv
+  | .fnRef f _ _, sSurf, sANF, v, sSurf', _, _, _, hEv => by
+      simp only [evalSurfaceExpr] at hEv
+      by_cases hF : ((mod.findFn f).isSome || (mod.findExtFn f).isSome) = true
+      · simp [hF] at hEv
+        rcases hEv with ⟨rfl, rfl⟩
+        exact ⟨rfl, by simp [lowerPureSurfaceExpr, evalExpr, evalExprAux, hF]⟩
+      · simp [hF] at hEv
+  | .deref ptr _, sSurf, sANF, v, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.hasCall] at hPure
+      unfold evalSurfaceExpr at hEv
+      cases hP : evalSurfaceExpr mod ext fuel sSurf ptr with
+      | none => simp [hP] at hEv
+      | some pair =>
+          rcases pair with ⟨pv, s1⟩
+          cases pv with
+          | ref r =>
+              simp only [hP] at hEv
+              cases hRd : s1.readRef r with
+              | none => simp [hRd] at hEv
+              | some rv =>
+                  simp [hRd] at hEv
+                  rcases hEv with ⟨rfl, rfl⟩
+                  rcases lowerPureSurfaceExpr_sound mod ext fuel ptr sSurf sANF (.ref r) s1
+                      hPure hPV hSame hP with ⟨rfl, hEvP⟩
+                  refine ⟨rfl, ?_⟩
+                  simp only [lowerPureSurfaceExpr, evalExpr] at hEvP ⊢
+                  rw [evalExprAux]
+                  simp [hEvP, ← hSame.readRef_eq, hRd]
+          | _ => simp [hP] at hEv
+  | .unary op arg, sSurf, sANF, v, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.hasCall] at hPure
+      unfold evalSurfaceExpr at hEv
+      cases hA : evalSurfaceExpr mod ext fuel sSurf arg with
+      | none => simp [hA] at hEv
+      | some pair =>
+          rcases pair with ⟨vA, s1⟩
+          simp only [hA] at hEv
+          rcases lowerPureSurfaceExpr_sound mod ext fuel arg sSurf sANF vA s1
+              hPure hPV hSame hA with ⟨hS1, hEvA⟩
+          subst s1
+          simp only [lowerPureSurfaceExpr, evalExpr] at hEvA ⊢
+          unfold evalExprAux
+          rw [hEvA]
+          cases op <;> cases vA <;> simp at hEv ⊢
+          · exact ⟨hEv.2.symm, hEv.1⟩
+          · exact ⟨hEv.2.symm, hEv.1⟩
+          · exact ⟨hEv.2.symm, hEv.1⟩
+  | .binary op lhs rhs, sSurf, sANF, v, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.hasCall, Bool.or_eq_false_iff] at hPure
+      rcases hPure with ⟨hPureL, hPureR⟩
+      by_cases hAnd : op = .logAnd
+      · subst hAnd
+        unfold evalSurfaceExpr at hEv
+        cases hL : evalSurfaceExpr mod ext fuel sSurf lhs with
+        | none => simp [hL] at hEv
+        | some pairL =>
+            rcases pairL with ⟨vL, s1⟩
+            cases vL with
+            | bool lb =>
+                simp only [hL] at hEv
+                rcases lowerPureSurfaceExpr_sound mod ext fuel lhs sSurf sANF (.bool lb) s1
+                    hPureL hPV hSame hL with ⟨hS1, hEvL⟩
+                subst s1
+                cases lb
+                · simp at hEv
+                  rcases hEv with ⟨rfl, rfl⟩
+                  refine ⟨rfl, ?_⟩
+                  simp only [lowerPureSurfaceExpr, evalExpr] at hEvL ⊢
+                  simp [evalExprAux, hEvL]
+                · cases hR : evalSurfaceExpr mod ext fuel sSurf rhs with
+                  | none => simp [hR] at hEv
+                  | some pairR =>
+                      rcases pairR with ⟨vR, s2⟩
+                      cases vR with
+                      | bool rb =>
+                          simp [hR] at hEv
+                          rcases hEv with ⟨rfl, rfl⟩
+                          rcases lowerPureSurfaceExpr_sound mod ext fuel rhs sSurf sANF (.bool rb) s2
+                              hPureR hPV hSame hR with ⟨hS2, hEvR⟩
+                          subst s2
+                          refine ⟨rfl, ?_⟩
+                          simp only [lowerPureSurfaceExpr, evalExpr] at hEvL hEvR ⊢
+                          simp [evalExprAux, hEvL, hEvR]
+                      | _ => simp [hR] at hEv
+            | _ => simp [hL] at hEv
+      · by_cases hOr : op = .logOr
+        · subst hOr
+          unfold evalSurfaceExpr at hEv
+          cases hL : evalSurfaceExpr mod ext fuel sSurf lhs with
+          | none => simp [hL] at hEv
+          | some pairL =>
+              rcases pairL with ⟨vL, s1⟩
+              cases vL with
+              | bool lb =>
+                  simp only [hL] at hEv
+                  rcases lowerPureSurfaceExpr_sound mod ext fuel lhs sSurf sANF (.bool lb) s1
+                      hPureL hPV hSame hL with ⟨hS1, hEvL⟩
+                  subst s1
+                  cases lb
+                  · cases hR : evalSurfaceExpr mod ext fuel sSurf rhs with
+                    | none => simp [hR] at hEv
+                    | some pairR =>
+                        rcases pairR with ⟨vR, s2⟩
+                        cases vR with
+                        | bool rb =>
+                            simp [hR] at hEv
+                            rcases hEv with ⟨rfl, rfl⟩
+                            rcases lowerPureSurfaceExpr_sound mod ext fuel rhs sSurf sANF (.bool rb) s2
+                                hPureR hPV hSame hR with ⟨hS2, hEvR⟩
+                            subst s2
+                            refine ⟨rfl, ?_⟩
+                            simp only [lowerPureSurfaceExpr, evalExpr] at hEvL hEvR ⊢
+                            simp [evalExprAux, hEvL, hEvR]
+                        | _ => simp [hR] at hEv
+                  · simp at hEv
+                    rcases hEv with ⟨rfl, rfl⟩
+                    refine ⟨rfl, ?_⟩
+                    simp only [lowerPureSurfaceExpr, evalExpr] at hEvL ⊢
+                    simp [evalExprAux, hEvL]
+              | _ => simp [hL] at hEv
+        · have hBody :
+              evalSurfaceExpr mod ext fuel sSurf (.binary op lhs rhs) =
+              match evalSurfaceExpr mod ext fuel sSurf lhs with
+              | some (vL, s1) =>
+                  match evalSurfaceExpr mod ext fuel s1 rhs with
+                  | some (vR, s2) =>
+                      match evalBinOpVals op vL vR with
+                      | some vRes => some (vRes, s2)
+                      | none      => none
+                  | none => none
+              | none => none := by
+            cases op <;> try contradiction
+            all_goals simp [evalSurfaceExpr]
+          rw [hBody] at hEv
+          cases hL : evalSurfaceExpr mod ext fuel sSurf lhs with
+          | none => simp [hL] at hEv
+          | some pairL =>
+              rcases pairL with ⟨vL, s1⟩
+              simp only [hL] at hEv
+              rcases lowerPureSurfaceExpr_sound mod ext fuel lhs sSurf sANF vL s1
+                  hPureL hPV hSame hL with ⟨hS1, hEvL⟩
+              subst s1
+              cases hR : evalSurfaceExpr mod ext fuel sSurf rhs with
+              | none => simp [hR] at hEv
+              | some pairR =>
+                  rcases pairR with ⟨vR, s2⟩
+                  simp only [hR] at hEv
+                  rcases lowerPureSurfaceExpr_sound mod ext fuel rhs sSurf sANF vR s2
+                      hPureR hPV hSame hR with ⟨hS2, hEvR⟩
+                  subst s2
+                  cases hOp : evalBinOpVals op vL vR with
+                  | none => simp [hOp] at hEv
+                  | some vRes =>
+                      simp [hOp] at hEv
+                      rcases hEv with ⟨rfl, rfl⟩
+                      refine ⟨rfl, ?_⟩
+                      simp only [lowerPureSurfaceExpr]
+                      rw [evalExpr_binOpVals mod sANF op _ _ vL vR hAnd hOr hEvL hEvR]
+                      exact hOp
+  | .predCall pName args, sSurf, sANF, v, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.hasCall] at hPure
+      unfold evalSurfaceExpr at hEv
+      cases hArgs : evalSurfaceExprList mod ext fuel sSurf args with
+      | none => simp [hArgs] at hEv
+      | some pairA =>
+          rcases pairA with ⟨vs, s1⟩
+          simp only [hArgs] at hEv
+          rcases lowerPureSurfaceExprList_sound mod ext fuel args sSurf sANF vs s1
+              hPure hPV hSame hArgs with ⟨hS1, hEvA⟩
+          subst s1
+          cases hPred : mod.findPred pName with
+          | none => simp [hPred] at hEv
+          | some pDecl =>
+              simp only [hPred] at hEv
+              by_cases hLen : (pDecl.params.length == vs.length) = true
+              · simp only [hLen, ↓reduceIte] at hEv
+                cases hBody : evalExprAux mod.preds.length mod
+                    (sSurf.forPred (pDecl.params.map (·.name)) vs) pDecl.body with
+                | none => simp [hBody] at hEv
+                | some bv =>
+                    cases bv with
+                    | bool b =>
+                        simp [hBody] at hEv
+                        rcases hEv with ⟨rfl, rfl⟩
+                        have hSamePred : SameUserState
+                            (sSurf.forPred (pDecl.params.map (·.name)) vs)
+                            (sANF.forPred (pDecl.params.map (·.name)) vs) :=
+                          ⟨hSame.curFrame, hSame.frames, hSame.mem, hSame.memCap, hSame.consts, rfl⟩
+                        have hBodyA : evalExprAux mod.preds.length mod
+                            (sANF.forPred (pDecl.params.map (·.name)) vs) pDecl.body = some (.bool b) := by
+                          rw [← evalExprAux_pred_sameUser mod.preds.length mod _ _
+                            (bindParamList (pDecl.params.map (·.name)) vs) pDecl.body rfl hSamePred]
+                          exact hBody
+                        refine ⟨rfl, ?_⟩
+                        simp only [evalExprList] at hEvA
+                        simp only [lowerPureSurfaceExpr, evalExpr]
+                        unfold evalExprAux
+                        rw [hEvA, hPred]
+                        dsimp only
+                        simp [hLen, hBodyA]
+                    | _ => simp [hBody] at hEv
+              · simp [hLen] at hEv
+  | .call _ _ _, _, _, _, _, hPure, _, _, _ => by
+      simp [SurfaceExpr.hasCall] at hPure
+termination_by se _ _ _ _ => sizeOf se
+
+theorem lowerPureSurfaceExprList_sound (mod : ModuleIR) (ext : ExtOracle) (fuel : Nat) :
+    ∀ (ses : List SurfaceExpr) (sSurf sANF : State) (vs : List Val) (sSurf' : State),
+      SurfaceExpr.listHasCall ses = false →
+      sSurf.predVars = none →
+      SameUserState sSurf sANF →
+      evalSurfaceExprList mod ext fuel sSurf ses = some (vs, sSurf') →
+      sSurf' = sSurf ∧ evalExprList mod sANF (lowerPureSurfaceExprList ses) = some vs
+  | [], sSurf, sANF, vs, sSurf', _, _, _, hEv => by
+      simp [evalSurfaceExprList] at hEv
+      rcases hEv with ⟨rfl, rfl⟩
+      exact ⟨rfl, by simp [lowerPureSurfaceExprList, evalExprList, evalExprListAux]⟩
+  | a :: as, sSurf, sANF, vs, sSurf', hPure, hPV, hSame, hEv => by
+      simp only [SurfaceExpr.listHasCall, Bool.or_eq_false_iff] at hPure
+      rcases hPure with ⟨hPureA, hPureAs⟩
+      unfold evalSurfaceExprList at hEv
+      cases hA : evalSurfaceExpr mod ext fuel sSurf a with
+      | none => simp [hA] at hEv
+      | some pairA =>
+          rcases pairA with ⟨vA, s1⟩
+          simp only [hA] at hEv
+          rcases lowerPureSurfaceExpr_sound mod ext fuel a sSurf sANF vA s1
+              hPureA hPV hSame hA with ⟨hS1, hEvA⟩
+          subst s1
+          cases hAs : evalSurfaceExprList mod ext fuel sSurf as with
+          | none => simp [hAs] at hEv
+          | some pairAs =>
+              rcases pairAs with ⟨vsRest, s2⟩
+              simp [hAs] at hEv
+              rcases hEv with ⟨rfl, rfl⟩
+              rcases lowerPureSurfaceExprList_sound mod ext fuel as sSurf sANF vsRest s2
+                  hPureAs hPV hSame hAs with ⟨hS2, hEvAs⟩
+              subst s2
+              refine ⟨rfl, ?_⟩
+              simp only [evalExpr] at hEvA
+              simp only [evalExprList] at hEvAs ⊢
+              simp [lowerPureSurfaceExprList, evalExprListAux, hEvA, hEvAs]
+termination_by as _ _ _ _ => sizeOf as
+end
+
+theorem lowerPureSurfaceCallee_sound (mod : ModuleIR) (ext : ExtOracle) (fuel : Nat)
+    (sc : SurfaceCallee) (sSurf sANF : State) (fnName : String) (sSurf' : State)
+    (hPure : sc.hasCall = false)
+    (hPV : sSurf.predVars = none)
+    (hSame : SameUserState sSurf sANF)
+    (hEv : evalSurfaceCallee mod ext fuel sSurf sc = some (fnName, sSurf')) :
+    sSurf' = sSurf ∧ resolveCallee mod sANF (lowerPureSurfaceCallee sc) = some fnName := by
+  cases sc with
+  | direct f =>
+      simp [evalSurfaceCallee] at hEv
+      rcases hEv with ⟨rfl, rfl⟩
+      exact ⟨rfl, by simp [lowerPureSurfaceCallee, resolveCallee]⟩
+  | indirect ptr _ =>
+      simp only [SurfaceCallee.hasCall] at hPure
+      unfold evalSurfaceCallee at hEv
+      cases hP : evalSurfaceExpr mod ext fuel sSurf ptr with
+      | none => simp [hP] at hEv
+      | some pair =>
+          rcases pair with ⟨pv, s1⟩
+          cases pv with
+          | fnRef f =>
+              simp [hP] at hEv
+              rcases hEv with ⟨rfl, rfl⟩
+              rcases lowerPureSurfaceExpr_sound mod ext fuel ptr sSurf sANF (.fnRef f) s1
+                  hPure hPV hSame hP with ⟨rfl, hEvP⟩
+              exact ⟨rfl, by simp [lowerPureSurfaceCallee, resolveCallee, hEvP]⟩
+          | _ => simp [hP] at hEv
+
+/-- Optimizing ANF Expression Lowerer Soundness Theorem (`0` `sorry`):
+    Proves that `Zensin.Sema`'s production expression lowerer `anfExprOpt` (which keeps
+    call-free expression trees flat via `lowerPureSurfaceExpr` and hoists nested stateful
+    calls left-to-right via `anfExpr`) preserves exact `Zs-0` surface value and state semantics. -/
+theorem anfExprOpt_sound (mod : ModuleIR) (ext : ExtOracle) (fuel ctr : Nat)
+    (se : SurfaceExpr) (sSurf sANF : State) (v : Val) (sSurf' : State)
+    (hPV : sSurf.predVars = none)
+    (hSame : SameUserState sSurf sANF)
+    (hEv : evalSurfaceExpr mod ext fuel sSurf se = some (v, sSurf')) :
+    ∃ sANF',
+      execStmt mod ext fuel sANF (anfExprOpt ctr se).1 = .next sANF' ∧
+      evalExpr mod sANF' (anfExprOpt ctr se).2.1 = some v ∧
+      sANF'.predVars = none ∧
+      SameUserState sSurf' sANF' ∧
+      (∀ k, k < ctr → sANF'.temps sANF'.curFrame k = sANF.temps sANF.curFrame k) := by
+  unfold anfExprOpt
+  by_cases hC : se.hasCall = true
+  · simp only [hC, ↓reduceIte]
+    exact anfExpr_sound mod ext fuel ctr se sSurf sANF v sSurf' hPV hSame hEv
+  · have hPure : se.hasCall = false := Bool.eq_false_iff.mpr hC
+    simp only [hPure, Bool.false_eq_true, ↓reduceIte]
+    rcases lowerPureSurfaceExpr_sound mod ext fuel se sSurf sANF v sSurf' hPure hPV hSame hEv with
+      ⟨rfl, hEvPure⟩
+    exact ⟨sANF, by simp [execStmt], hEvPure, hSame.predVars.symm.trans hPV, hSame, fun _ _ => rfl⟩
+
+/-- End-to-End Optimizing ANF Lowering to Freestanding C11 Theorem (`0` `sorry`):
+    Compiling any `SurfaceExpr` through `anfExprOpt` -> `compileStmt` / `compileExpr`
+    executes in Freestanding C11 (`execCStmt`) in deterministic left-to-right `Zs-0`
+    evaluation order with zero C Undefined Behavior and identical user-visible state. -/
+theorem anfExprOpt_c_left_to_right_sound
+    (mod : ModuleIR) (ext : ExtOracle) (fuel ctr : Nat)
+    (se : SurfaceExpr) (sSurf sANF : State) (v : Val) (sSurf' : State)
+    (hPV : sSurf.predVars = none)
+    (hSame : SameUserState sSurf sANF)
+    (hEv : evalSurfaceExpr mod ext fuel sSurf se = some (v, sSurf')) :
+    ∃ sC',
+      execCStmt (compileModule mod) ext fuel sANF (compileStmt mod (anfExprOpt ctr se).1) = .next sC' ∧
+      evalCExpr (compileModule mod) sC' (compileExpr mod (anfExprOpt ctr se).2.1) = some v ∧
+      SameUserState sSurf' sC' := by
+  rcases anfExprOpt_sound mod ext fuel ctr se sSurf sANF v sSurf' hPV hSame hEv with
+    ⟨sANF', hExANF, hEvANF, _, hSame', _⟩
+  have hSim := compileStmt_simulation mod ext fuel (anfExprOpt ctr se).1 sANF
+  rw [hExANF, SimulatesOutcome] at hSim
+  have hcEv := compileExpr_correct mod sANF' (anfExprOpt ctr se).2.1 v hEvANF
+  exact ⟨sANF', hSim, hcEv, hSame'⟩
+
 end Zensin

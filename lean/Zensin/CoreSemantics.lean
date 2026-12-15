@@ -170,6 +170,47 @@ theorem State.readRef_writeRef_other (s s' : State) (r1 r2 : MemRef) (v : Val)
             simp [State.readRef, State.setMem, hI]
           · simp [State.readRef, State.setMem, hR]
 
+/-- Stack-Frame Lifetime Safety Law: popping a callee stack frame (`sCaller.curFrame + 1`)
+    guarantees that any escaping reference `.frameLocal (sCaller.curFrame + 1) x` to a dead
+    callee local variable deterministically traps on both load and store (`readRef = none`
+    and `writeRef = none`). -/
+theorem State.popCallFrame_traps_dangling_callee_ref (sAfter sCaller : State) (x : String) :
+    (sAfter.popCallFrame sCaller).readRef (.frameLocal (sCaller.curFrame + 1) x) = none ∧
+    ∀ v, (sAfter.popCallFrame sCaller).writeRef (.frameLocal (sCaller.curFrame + 1) x) v = none := by
+  have hNotLe : ¬ (sCaller.curFrame + 1 ≤ sCaller.curFrame) := by omega
+  constructor
+  · simp [State.popCallFrame, State.readRef, hNotLe]
+  · intro v
+    simp [State.popCallFrame, State.writeRef, hNotLe]
+
+/-- Stack-Frame Isolation Law: pushing a callee frame (`pushCallFrame`) and mutating local
+    variables (`setVar`) inside the callee never perturbs any caller or ancestor stack frame
+    (`fid ≤ sCaller.curFrame`). -/
+theorem State.callee_setVar_preserves_caller_frames
+    (sCaller : State) (ps : List String) (vs : List Val)
+    (y : String) (v : Val) (fid : Nat) (x : String)
+    (hFid : fid ≤ sCaller.curFrame) :
+    ((sCaller.pushCallFrame ps vs).setVar y v).readRef (.frameLocal fid x) =
+    sCaller.readRef (.frameLocal fid x) := by
+  have hNe : fid ≠ sCaller.curFrame + 1 := by omega
+  have hLeCallee : fid ≤ sCaller.curFrame + 1 := by omega
+  simp [State.pushCallFrame, State.setVar, State.setFrameVar, State.readRef,
+    hFid, hLeCallee, hNe]
+
+/-- Frame-Pop Restoration Law: popping a callee frame preserves every global `mem` cell and
+    every caller/ancestor stack slot (`fid ≤ sCaller.curFrame`) updated through passed `#x`
+    `MemRef` pointers during the call. -/
+theorem State.popCallFrame_preserves_caller_frames_and_mem
+    (sAfter sCaller : State) (fid : Nat) (x : String) (hFid : fid ≤ sCaller.curFrame)
+    (reg : String) (idx : Word) :
+    (sAfter.popCallFrame sCaller).frames fid x = sAfter.frames fid x ∧
+    (sAfter.popCallFrame sCaller).readRef (.memCell reg idx) =
+      sAfter.readRef (.memCell reg idx) := by
+  have hNe : fid ≠ sCaller.curFrame + 1 := by omega
+  constructor
+  · simp [State.popCallFrame, hNe]
+  · simp [State.popCallFrame, State.readRef]
+
 /- =========================================================================
    Total Left-to-Right Pure Expression & `pred` Evaluator
    ========================================================================= -/

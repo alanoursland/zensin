@@ -241,7 +241,7 @@ def jsonOptStr : Option String → String
    Lean Proof Source Comment Stripping, Header Import Parsing & Inspection
    ========================================================================= -/
 
-/-- Strips `--` and nested `/- ... -/` Lean comments while preserving string literals and `\n` line numbers. -/
+/-- Strips `--` and nested `/- ... -/` Lean comments while preserving string/char literals and `\n` line numbers. -/
 partial def stripLeanComments (source : String) : String :=
   Id.run do
     let chars := source.toList.toArray
@@ -250,7 +250,18 @@ partial def stripLeanComments (source : String) : String :=
     let mut i : Nat := 0
     while i < n do
       let ch := chars[i]!
-      if ch == '"' then
+      if ch == '\'' then
+        let prevIsIdent := i > 0 && (isAlnumChar chars[i - 1]! || chars[i - 1]! == '_' || chars[i - 1]! == '\'')
+        if !prevIsIdent && i + 3 < n && chars[i + 1]! == '\\' && chars[i + 3]! == '\'' then
+          out := out ++ [chars[i]!, chars[i + 1]!, chars[i + 2]!, chars[i + 3]!]
+          i := i + 4
+        else if !prevIsIdent && i + 2 < n && chars[i + 1]! != '\n' && chars[i + 2]! == '\'' then
+          out := out ++ [chars[i]!, chars[i + 1]!, chars[i + 2]!]
+          i := i + 3
+        else
+          out := out ++ [ch]
+          i := i + 1
+      else if ch == '"' then
         out := out ++ [ch]
         i := i + 1
         while i < n do
@@ -515,9 +526,10 @@ partial def discoverTransitiveProofDeps
         depForbidden := depForbidden ++ findForbiddenTokens clean
       let (imps, _) := stripLeanImportDecls raw
       for imp in imps do
-        let topPkg := (imp.splitOn ".").headD ""
+        let cleanImp := (imp.replace "«" "").replace "»" ""
+        let topPkg := (cleanImp.splitOn ".").headD ""
         if !skipPkgs.contains topPkg then
-          let segs := imp.splitOn "."
+          let segs := cleanImp.splitOn "."
           let relFile : FilePath :=
             match segs with
             | [] => FilePath.mk (imp ++ ".lean")
@@ -794,6 +806,16 @@ private def recordLakeFailure (prep : PreparedModule) (lakeOut : String) : IO Cl
     failedObligations := failedObs
     errorMessage := some s!"Lean 4 kernel / AxiomAudit rejected {r0.gateModule}:\n{lakeOut}" }
 
+private def canonicalSourceIdentity (sp : FilePath) : IO String := do
+  if ← sp.pathExists then
+    try
+      let rp ← IO.FS.realPath sp
+      return (rp.toString.replace "\\" "/").toLower
+    catch _ =>
+      return (sp.toString.replace "\\" "/").toLower
+  else
+    return (sp.toString.replace "\\" "/").toLower
+
 def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
   if opts.sources.isEmpty then
     IO.eprintln "zensin build: no .zs source files specified."
@@ -802,6 +824,63 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
   let genDir := opts.buildDir / "lean" / "Gen"
   let gateDir := opts.buildDir / "lean" / "Gate"
   let lakeDir := opts.buildDir / "lean" / ".lake"
+
+  -- 0. Reject normalized module-name & C output stem collisions BEFORE writing any Gen/Gate/C files!
+  let mut uniqueSources : List (FilePath × String) := []
+  let mut seenByMod : AssocList (FilePath × String) := []
+  let mut seenByStemLower : AssocList (FilePath × String) := []
+  let mut origIdx : Nat := 0
+  for sp in opts.sources do
+    let lbl :=
+      if origIdx < opts.sourceLabels.length then
+        opts.sourceLabels[origIdx]!.replace "\\" "/"
+      else
+        relPosixPath sp opts.projectRoot
+    origIdx := origIdx + 1
+    let canonId ← canonicalSourceIdentity sp
+    let stem := sp.fileStem.getD "zs_module"
+    let stemKey := stem.toLower
+    let modName := toLeanModuleName stem
+
+    if let some (prevSp, prevCanon) := assocFind? seenByMod modName then
+      if prevCanon == canonId then
+        -- Exact same physical file passed twice on CLI: skip duplicate
+        continue
+      let errMsg :=
+        s!"Module name collision '{modName}' between '{prevSp}' and '{sp}' (generated specifications and gates would overwrite one another)."
+      let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{prevSp.fileStem.getD "zs_module"}.c")
+      let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{stem}.c")
+      if let some jPath := opts.jsonOut then
+        let failEntries := [prevSp, sp].map fun csp =>
+          let cStem := csp.fileStem.getD "zs_module"
+          let cMod := toLeanModuleName cStem
+          ({ moduleName := cMod
+             stem := cStem
+             sourcePath := csp.toString
+             sourceSha256 := ""
+             genLeanPath := (genDir / s!"{cMod}.lean").toString
+             gateLeanPath := (gateDir / s!"{cMod}Gate.lean").toString
+             gateModule := s!"Gate.{cMod}Gate"
+             verified := false
+             quarantined := true
+             errorMessage := some errMsg } : CliModuleResult)
+        writeIfChanged jPath (encodeBuildResultsJson failEntries)
+      IO.eprintln s!"zensin build error: {errMsg}"
+      return 1
+
+    if let some (prevSp, prevCanon) := assocFind? seenByStemLower stemKey then
+      if prevCanon != canonId then
+        let errMsg :=
+          s!"Output stem collision '{stem}' between '{prevSp}' and '{sp}'."
+        let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{prevSp.fileStem.getD "zs_module"}.c")
+        let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{stem}.c")
+        IO.eprintln s!"zensin build error: {errMsg}"
+        return 1
+
+    seenByMod := assocSet seenByMod modName (sp, canonId)
+    seenByStemLower := assocSet seenByStemLower stemKey (sp, canonId)
+    uniqueSources := uniqueSources ++ [(sp, lbl)]
+
   IO.FS.createDirAll genDir
   IO.FS.createDirAll gateDir
 
@@ -810,9 +889,8 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
 
   let mut resultsMap : AssocList CliModuleResult := []
   let mut dirtyPreps : List PreparedModule := []
-  let mut srcIdx : Nat := 0
 
-  for sp in opts.sources do
+  for (sp, relLabel) in uniqueSources do
     let stem := sp.fileStem.getD "zs_module"
     let modName := toLeanModuleName stem
     let gateMod := s!"Gate.{modName}Gate"
@@ -821,12 +899,6 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
     let gatePath := gateDir / s!"{modName}Gate.lean"
     let cDest := opts.buildDir / "c" / s!"{stem}.c"
     let proofCand := opts.proofsDir / s!"{modName}.lean"
-    let relLabel :=
-      if srcIdx < opts.sourceLabels.length then
-        opts.sourceLabels[srcIdx]!.replace "\\" "/"
-      else
-        relPosixPath sp opts.projectRoot
-    srcIdx := srcIdx + 1
 
     -- Hard quarantine: unlink stale C output before parsing or gate verification
     let wasUnlinked ← unlinkIfExists cDest
@@ -943,7 +1015,7 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
         resultsMap := assocSet resultsMap prep.res.moduleName rOne
 
   let orderedResults : List CliModuleResult :=
-    opts.sources.filterMap fun sp =>
+    uniqueSources.filterMap fun (sp, _) =>
       let m := toLeanModuleName (sp.fileStem.getD "zs_module")
       assocFind? resultsMap m
 

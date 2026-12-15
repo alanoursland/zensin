@@ -871,11 +871,30 @@ private def collectTopDecls (prog : ZsProgram) : SemaM Unit := do
     | .extFnDecl name _ _ _ _ | .fnDecl name _ _ _ _ _ =>
         modify fun s => { s with fns := assocSet s.fns name d }
 
+private partial def exprReadsMem : ZsExpr → Bool
+  | .index _ _ _ => true
+  | .unary _ op _ => exprReadsMem op
+  | .binary _ l r _ => exprReadsMem l || exprReadsMem r
+  | .call callee args _ => exprReadsMem callee || args.any exprReadsMem
+  | _ => false
+
+private partial def exprCalledIdents : ZsExpr → List String
+  | .intLit _ _ _ | .boolLit _ _ | .ident _ _ => []
+  | .unary _ op _ => exprCalledIdents op
+  | .binary _ l r _ => strSetUnion (exprCalledIdents l) (exprCalledIdents r)
+  | .index b i _ => strSetUnion (exprCalledIdents b) (exprCalledIdents i)
+  | .call (.ident cname _) args _ =>
+      args.foldl (fun acc a => strSetUnion acc (exprCalledIdents a)) [cname]
+  | .call callee args _ =>
+      args.foldl (fun acc a => strSetUnion acc (exprCalledIdents a)) (exprCalledIdents callee)
+
 private def checkConsts (prog : ZsProgram) : SemaM Unit := do
   let mut env : AssocList ZsTypeExpr := []
   for d in prog.decls do
     match d with
     | .constDecl name typeAnn val sp =>
+        if exprReadsMem val then
+          semaFail sp s!"Constant '{name}' initializer cannot read runtime 'mem' arrays"
         let (valT, _) ← inferExprType val env (assocKeys env) none [] false false
         if let some tAnn := typeAnn then
           let expected ← resolvePhysType (some tAnn) sp true
@@ -886,6 +905,7 @@ private def checkConsts (prog : ZsProgram) : SemaM Unit := do
     | _ => pure ()
 
 private def checkPreds (prog : ZsProgram) : SemaM Unit := do
+  let mut checkedPredNames : List String := []
   for d in prog.decls do
     match d with
     | .predDecl name params body sp =>
@@ -901,6 +921,10 @@ private def checkPreds (prog : ZsProgram) : SemaM Unit := do
         let (bodyT, _) ← inferExprType body env (assocKeys env) none [] false false
         if bodyT != boolZsType then
           semaFail sp s!"Predicate '{name}' body must evaluate to 'bool', got '{formatZsType bodyT}'"
+        for cal in exprCalledIdents body do
+          if assocContains st.preds cal && !checkedPredNames.contains cal then
+            semaFail sp s!"Cyclic or forward predicate dependency: pred '{name}' calls '{cal}' (predicates must form a strict top-down DAG)"
+        checkedPredNames := strSetAdd checkedPredNames name
     | _ => pure ()
 
 private def buildFnHeaders (prog : ZsProgram) : SemaM Unit := do
