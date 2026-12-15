@@ -867,11 +867,22 @@ def discover_default_sources(root_dir: Path) -> List[Path]:
     return sorted(resolved.glob("*.zs"))
 
 
+def _canonical_source_id(p: Path) -> str:
+    """Case-preserving physical file identity (`os.path.realpath` / `GetFinalPathNameByHandleW`).
+    Never lowercases file or directory components (only normalizes a Windows drive letter prefix)
+    so distinct files on case-sensitive filesystems (`foo.zs` vs `Foo.zs`) never collide in dedup.
+    """
+    rp = str(p.resolve()).replace("\\", "/")
+    if os.name == "nt" and len(rp) >= 3 and rp[1:3] == ":/" and "a" <= rp[0] <= "z":
+        return rp[0].upper() + rp[1:]
+    return rp
+
+
 def expand_source_inputs(inputs: Sequence[Path], cwd: Path) -> List[Path]:
     if not inputs:
         return discover_default_sources(cwd)
     out: List[Path] = []
-    seen: Set[Path] = set()
+    seen: Set[str] = set()
     for p in inputs:
         rp = p.resolve()
         if rp.is_dir():
@@ -880,12 +891,14 @@ def expand_source_inputs(inputs: Sequence[Path], cwd: Path) -> List[Path]:
                 cands = sorted(rp.rglob("*.zs"))
             for c in cands:
                 rc = c.resolve()
-                if rc not in seen:
-                    seen.add(rc)
+                cid = _canonical_source_id(rc)
+                if cid not in seen:
+                    seen.add(cid)
                     out.append(rc)
         else:
-            if rp not in seen:
-                seen.add(rp)
+            cid = _canonical_source_id(rp)
+            if cid not in seen:
+                seen.add(cid)
                 out.append(rp)
     return out
 
@@ -937,19 +950,21 @@ def build_project(
     if not sources:
         raise ValueError("No `.zs` source files found to build.")
 
-    resolved_sources = [p.resolve() for p in sources]
-    groups: Dict[Path, Tuple[ProjectLayout, List[Path]]] = {}
-    for sp in resolved_sources:
+    all_resolved = [p.resolve() for p in sources]
+    groups: Dict[Path, Tuple[ProjectLayout, List[Path], Set[str]]] = {}
+    for sp in all_resolved:
         sp_layout = resolve_project_layout(sp, workspace_hint=workspace_hint)
         root_key = sp_layout.project_root
         if root_key not in groups:
-            groups[root_key] = (sp_layout, [])
-        if sp not in groups[root_key][1]:
+            groups[root_key] = (sp_layout, [], set())
+        cid = _canonical_source_id(sp)
+        if cid not in groups[root_key][2]:
+            groups[root_key][2].add(cid)
             groups[root_key][1].append(sp)
 
-    results_by_path: Dict[Path, ModuleBuildResult] = {}
+    results_by_cid: Dict[str, ModuleBuildResult] = {}
     ordered_layouts: List[ProjectLayout] = []
-    for _root_key, (grp_layout, grp_sources) in groups.items():
+    for _root_key, (grp_layout, grp_sources, _grp_cids) in groups.items():
         ordered_layouts.append(grp_layout)
         grp_results = _build_single_layout_group(
             grp_layout,
@@ -960,9 +975,9 @@ def build_project(
             force=force,
         )
         for sp, mres in zip(grp_sources, grp_results):
-            results_by_path[sp] = mres
+            results_by_cid[_canonical_source_id(sp)] = mres
 
-    ordered_results = [results_by_path[sp] for sp in resolved_sources]
+    ordered_results = [results_by_cid[_canonical_source_id(sp)] for sp in all_resolved]
     return BuildSummary(
         layout=ordered_layouts[0],
         results=ordered_results,
@@ -1003,25 +1018,36 @@ def _build_single_layout_group(
     if stale_compiler_invalidated:
         save_manifest(layout.manifest_path, manifest)
 
-    # Detect duplicate module names or case-insensitive stem collisions within the same project build
+    # Detect duplicate module names or case-insensitive stem/module collisions within the same project build
     seen_mods: Dict[str, Path] = {}
+    seen_mods_lower: Dict[str, Tuple[str, Path]] = {}
     seen_stems: Dict[str, Path] = {}
     for sp in resolved_sources:
+        sp_cid = _canonical_source_id(sp)
         mname = to_lean_module_name(sp.stem)
-        if mname in seen_mods and seen_mods[mname] != sp:
+        if mname in seen_mods and _canonical_source_id(seen_mods[mname]) != sp_cid:
             _unlink_verified_outputs(layout, seen_mods[mname].stem)
             _unlink_verified_outputs(layout, sp.stem)
             raise ValueError(
                 f"Module name collision '{mname}' between '{seen_mods[mname]}' and '{sp}'."
             )
         low_stem = sp.stem.lower()
-        if low_stem in seen_stems and seen_stems[low_stem] != sp:
+        if low_stem in seen_stems and _canonical_source_id(seen_stems[low_stem]) != sp_cid:
             _unlink_verified_outputs(layout, seen_stems[low_stem].stem)
             _unlink_verified_outputs(layout, sp.stem)
             raise ValueError(
-                f"Case-insensitive output stem collision '{sp.stem}' between '{seen_stems[low_stem]}' and '{sp}'."
+                f"Output stem collision '{sp.stem}' between '{seen_stems[low_stem]}' and '{sp}'."
+            )
+        low_mod = mname.lower()
+        if low_mod in seen_mods_lower and _canonical_source_id(seen_mods_lower[low_mod][1]) != sp_cid:
+            prev_mod, prev_sp = seen_mods_lower[low_mod]
+            _unlink_verified_outputs(layout, prev_sp.stem)
+            _unlink_verified_outputs(layout, sp.stem)
+            raise ValueError(
+                f"Case-insensitive module name collision ('{prev_mod}' vs '{mname}') between '{prev_sp}' and '{sp}'."
             )
         seen_mods[mname] = sp
+        seen_mods_lower[low_mod] = (mname, sp)
         seen_stems[low_stem] = sp
 
     results_by_mod: Dict[str, ModuleBuildResult] = {}
@@ -1116,7 +1142,12 @@ def _build_single_layout_group(
                 continue
 
         # 2. HARD QUARANTINE: immediately unlink `build/c/<stem>.c` and `build/rs/<stem>.rs`
+        #    (plus any previous stem recorded under `mod_name` if a colliding file replaced it!)
         was_unlinked = _unlink_verified_outputs(layout, stem)
+        if isinstance(prev, dict) and prev.get("source_path"):
+            prev_stem = Path(str(prev["source_path"])).stem
+            if prev_stem and prev_stem != stem:
+                was_unlinked = _unlink_verified_outputs(layout, prev_stem) or was_unlinked
         manifest.setdefault("modules", {})[mod_name] = {
             "source_path": _rel_posix(sp, layout.project_root),
             "source_sha256": src_sha,

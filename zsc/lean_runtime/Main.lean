@@ -806,15 +806,124 @@ private def recordLakeFailure (prep : PreparedModule) (lakeOut : String) : IO Cl
     failedObligations := failedObs
     errorMessage := some s!"Lean 4 kernel / AxiomAudit rejected {r0.gateModule}:\n{lakeOut}" }
 
-private def canonicalSourceIdentity (sp : FilePath) : IO String := do
+private def normalizeWinDrivePrefix (p : String) : String :=
+  if System.Platform.isWindows then
+    match p.toList with
+    | d :: ':' :: '/' :: rest =>
+        if 'a' ≤ d && d ≤ 'z' then String.ofList (d.toUpper :: ':' :: '/' :: rest) else p
+    | _ => p
+  else
+    p
+
+/-- Resolves a case-preserving canonical physical file identity via `IO.FS.realPath`
+    (`realpath(3)` on POSIX, `GetFinalPathNameByHandleW` on Windows). Never lowercases
+    file or directory names so distinct files on case-sensitive filesystems (such as
+    `foo.zs` vs `Foo.zs` on Linux) are never conflated or silently skipped. -/
+def canonicalSourceIdentity (sp : FilePath) : IO String := do
   if ← sp.pathExists then
     try
       let rp ← IO.FS.realPath sp
-      return (rp.toString.replace "\\" "/").toLower
+      return normalizeWinDrivePrefix (rp.toString.replace "\\" "/")
     catch _ =>
-      return (sp.toString.replace "\\" "/").toLower
+      return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
   else
-    return (sp.toString.replace "\\" "/").toLower
+    match sp.parent, sp.fileName with
+    | some par, some fname =>
+        if ← par.pathExists then
+          try
+            let rpar ← IO.FS.realPath par
+            return normalizeWinDrivePrefix ((rpar / fname).toString.replace "\\" "/")
+          catch _ =>
+            return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+        else
+          return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+    | _, _ =>
+        return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+
+structure ResolvedSourceInput where
+  path    : FilePath
+  label   : String
+  canonId : String
+
+structure SourceCollision where
+  prevPath : FilePath
+  currPath : FilePath
+  message  : String
+
+/-- Deduplicates identical physical files (`canonId`) while rejecting normalized Lean module-name,
+    case-insensitive module-name, and case-insensitive output-stem collisions across distinct files. -/
+def partitionBuildSources (inputs : List ResolvedSourceInput) :
+    Except SourceCollision (List (FilePath × String)) := Id.run do
+  let mut uniqueSources : List (FilePath × String) := []
+  let mut seenCanonIds : List String := []
+  let mut seenByMod : AssocList FilePath := []
+  let mut seenByModLower : AssocList (String × FilePath) := []
+  let mut seenByStemLower : AssocList FilePath := []
+
+  for inp in inputs do
+    if seenCanonIds.contains inp.canonId then
+      continue
+    let sp := inp.path
+    let stem := sp.fileStem.getD "zs_module"
+    let stemKey := stem.toLower
+    let modName := toLeanModuleName stem
+    let modLower := modName.toLower
+
+    if let some prevSp := assocFind? seenByMod modName then
+      return .error {
+        prevPath := prevSp
+        currPath := sp
+        message := s!"Module name collision '{modName}' between '{prevSp}' and '{sp}' (generated specifications and gates would overwrite one another)."
+      }
+
+    if let some prevSp := assocFind? seenByStemLower stemKey then
+      return .error {
+        prevPath := prevSp
+        currPath := sp
+        message := s!"Output stem collision '{stem}' between '{prevSp}' and '{sp}'."
+      }
+
+    if let some (prevMod, prevSp) := assocFind? seenByModLower modLower then
+      return .error {
+        prevPath := prevSp
+        currPath := sp
+        message := s!"Case-insensitive module name collision ('{prevMod}' vs '{modName}') between '{prevSp}' and '{sp}'."
+      }
+
+    seenCanonIds := seenCanonIds ++ [inp.canonId]
+    seenByMod := assocSet seenByMod modName sp
+    seenByModLower := assocSet seenByModLower modLower (modName, sp)
+    seenByStemLower := assocSet seenByStemLower stemKey sp
+    uniqueSources := uniqueSources ++ [(sp, inp.label)]
+
+  return .ok uniqueSources
+
+private def reportBuildCollision
+    (opts : BuildCliOpts) (genDir gateDir : FilePath)
+    (prevSp sp : FilePath) (errMsg : String) : IO UInt32 := do
+  let mut affected : List FilePath := []
+  for s in [prevSp, sp] ++ opts.sources do
+    if !affected.any (fun x => x.toString == s.toString) then
+      affected := affected ++ [s]
+  for csp in affected do
+    let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{csp.fileStem.getD "zs_module"}.c")
+  if let some jPath := opts.jsonOut then
+    let failEntries := affected.map fun csp =>
+      let cStem := csp.fileStem.getD "zs_module"
+      let cMod := toLeanModuleName cStem
+      ({ moduleName := cMod
+         stem := cStem
+         sourcePath := csp.toString
+         sourceSha256 := ""
+         genLeanPath := (genDir / s!"{cMod}.lean").toString
+         gateLeanPath := (gateDir / s!"{cMod}Gate.lean").toString
+         gateModule := s!"Gate.{cMod}Gate"
+         verified := false
+         quarantined := true
+         errorMessage := some errMsg } : CliModuleResult)
+    writeIfChanged jPath (encodeBuildResultsJson failEntries)
+  IO.eprintln s!"zensin build error: {errMsg}"
+  return 1
 
 def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
   if opts.sources.isEmpty then
@@ -826,9 +935,7 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
   let lakeDir := opts.buildDir / "lean" / ".lake"
 
   -- 0. Reject normalized module-name & C output stem collisions BEFORE writing any Gen/Gate/C files!
-  let mut uniqueSources : List (FilePath × String) := []
-  let mut seenByMod : AssocList (FilePath × String) := []
-  let mut seenByStemLower : AssocList (FilePath × String) := []
+  let mut resolvedInputs : List ResolvedSourceInput := []
   let mut origIdx : Nat := 0
   for sp in opts.sources do
     let lbl :=
@@ -838,48 +945,13 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
         relPosixPath sp opts.projectRoot
     origIdx := origIdx + 1
     let canonId ← canonicalSourceIdentity sp
-    let stem := sp.fileStem.getD "zs_module"
-    let stemKey := stem.toLower
-    let modName := toLeanModuleName stem
+    resolvedInputs := resolvedInputs ++ [{ path := sp, label := lbl, canonId := canonId }]
 
-    if let some (prevSp, prevCanon) := assocFind? seenByMod modName then
-      if prevCanon == canonId then
-        -- Exact same physical file passed twice on CLI: skip duplicate
-        continue
-      let errMsg :=
-        s!"Module name collision '{modName}' between '{prevSp}' and '{sp}' (generated specifications and gates would overwrite one another)."
-      let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{prevSp.fileStem.getD "zs_module"}.c")
-      let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{stem}.c")
-      if let some jPath := opts.jsonOut then
-        let failEntries := [prevSp, sp].map fun csp =>
-          let cStem := csp.fileStem.getD "zs_module"
-          let cMod := toLeanModuleName cStem
-          ({ moduleName := cMod
-             stem := cStem
-             sourcePath := csp.toString
-             sourceSha256 := ""
-             genLeanPath := (genDir / s!"{cMod}.lean").toString
-             gateLeanPath := (gateDir / s!"{cMod}Gate.lean").toString
-             gateModule := s!"Gate.{cMod}Gate"
-             verified := false
-             quarantined := true
-             errorMessage := some errMsg } : CliModuleResult)
-        writeIfChanged jPath (encodeBuildResultsJson failEntries)
-      IO.eprintln s!"zensin build error: {errMsg}"
-      return 1
-
-    if let some (prevSp, prevCanon) := assocFind? seenByStemLower stemKey then
-      if prevCanon != canonId then
-        let errMsg :=
-          s!"Output stem collision '{stem}' between '{prevSp}' and '{sp}'."
-        let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{prevSp.fileStem.getD "zs_module"}.c")
-        let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{stem}.c")
-        IO.eprintln s!"zensin build error: {errMsg}"
-        return 1
-
-    seenByMod := assocSet seenByMod modName (sp, canonId)
-    seenByStemLower := assocSet seenByStemLower stemKey (sp, canonId)
-    uniqueSources := uniqueSources ++ [(sp, lbl)]
+  let uniqueSources ←
+    match partitionBuildSources resolvedInputs with
+    | .ok uniq => pure uniq
+    | .error coll =>
+        return (← reportBuildCollision opts genDir gateDir coll.prevPath coll.currPath coll.message)
 
   IO.FS.createDirAll genDir
   IO.FS.createDirAll gateDir

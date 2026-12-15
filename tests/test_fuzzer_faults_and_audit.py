@@ -3,6 +3,7 @@ fault-injection coverage, Audit Surface spec-gaming detection, Lean proof gates,
 and `zsc build` Hard Quarantine + `zs_discharge_or` custom overrides.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -752,6 +753,144 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
             self.assertIn("Module name collision", proc.stderr)
             self.assertFalse(pre_c.exists(), "Colliding build failed to quarantine pre-existing C output!")
             self.assertFalse((proj / "build" / "c" / "foo-bar.c").exists())
+            self.assertTrue(json_out.is_file(), "Module-name collision did not write `--json-out`!")
+            mod_coll_payload = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(len(mod_coll_payload.get("results", [])) >= 2)
+            self.assertTrue(all(not r["verified"] and r["quarantined"] for r in mod_coll_payload["results"]))
+
+            # 2b. Review Round 7 Finding #2: output-stem collisions (`a/fooBar.zs` -> `FooBar` vs
+            #     `b/foobar.zs` -> `Foobar`, distinct `toLeanModuleName`!) AND case-insensitive
+            #     module-name collisions (`a/foo_bar.zs` -> `FooBar` vs `b/foobar.zs` -> `Foobar`)
+            #     MUST ALSO write structured `--json-out` failure reports and quarantine C outputs!
+            zs_camel = proj / "src" / "a" / "fooBar.zs"
+            zs_lower = proj / "src" / "b" / "foobar.zs"
+            zs_camel.write_text("fn ok_camel(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            zs_lower.write_text("fn ok_lower(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+
+            r_camel = build_single_module(zs_camel)
+            self.assertTrue(r_camel.verified, r_camel.error_message)
+            camel_c = proj / "build" / "c" / "fooBar.c"
+            self.assertTrue(camel_c.is_file())
+
+            stem_json_out = proj / "build" / "lean" / "stem_collision_out.json"
+            stem_proc = subprocess.run(
+                [
+                    str(zensin_exe),
+                    "build",
+                    str(zs_camel),
+                    str(zs_lower),
+                    "--project-root",
+                    str(layout.project_root),
+                    "--workspace",
+                    str(layout.lake_workspace_dir),
+                    "--build-dir",
+                    str(layout.build_dir),
+                    "--proofs-dir",
+                    str(layout.proofs_dir),
+                    "--lake",
+                    str(lake_bin),
+                    "--json-out",
+                    str(stem_json_out),
+                ],
+                cwd=str(layout.lake_workspace_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(stem_proc.returncode, 0)
+            self.assertIn("Output stem collision", stem_proc.stderr)
+            self.assertFalse(camel_c.exists(), "Output-stem collision failed to quarantine pre-existing C!")
+            self.assertTrue(
+                stem_json_out.is_file(),
+                "Output-stem collision failed to write requested `--json-out` failure report!",
+            )
+            stem_payload = json.loads(stem_json_out.read_text(encoding="utf-8"))
+            self.assertEqual(len(stem_payload.get("results", [])), 2)
+            for entry in stem_payload["results"]:
+                self.assertFalse(entry["verified"])
+                self.assertTrue(entry["quarantined"])
+                self.assertIn("Output stem collision", entry.get("error_message") or "")
+
+            ci_mod_json_out = proj / "build" / "lean" / "ci_mod_collision_out.json"
+            ci_mod_proc = subprocess.run(
+                [
+                    str(zensin_exe),
+                    "build",
+                    str(zs_good),
+                    str(zs_lower),
+                    "--project-root",
+                    str(layout.project_root),
+                    "--workspace",
+                    str(layout.lake_workspace_dir),
+                    "--build-dir",
+                    str(layout.build_dir),
+                    "--proofs-dir",
+                    str(layout.proofs_dir),
+                    "--lake",
+                    str(lake_bin),
+                    "--json-out",
+                    str(ci_mod_json_out),
+                ],
+                cwd=str(layout.lake_workspace_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(ci_mod_proc.returncode, 0)
+            self.assertTrue(ci_mod_json_out.is_file())
+            ci_payload = json.loads(ci_mod_json_out.read_text(encoding="utf-8"))
+            self.assertEqual(len(ci_payload.get("results", [])), 2)
+            self.assertTrue(all(not r["verified"] and r["quarantined"] for r in ci_payload["results"]))
+
+            # 2c. Review Round 7 Finding #1: `canonicalSourceIdentity` and `partitionBuildSources`
+            #     must NEVER lowercase file or directory names (so on Linux/case-sensitive FS,
+            #     distinct files `foo.zs` and `Foo.zs` are rejected as a collision rather than
+            #     falsely deduplicated and silently skipped!).
+            case_a = proj / "src" / "a" / "CaseCheck.zs"
+            case_a.write_text("fn f_case(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            _, lean_bin = toolchain
+            lean_case_harness = (
+                "import Zensin.Main\n"
+                "open System Zensin.CLI\n"
+                "#eval show IO Unit from do\n"
+                f"  let cid ← canonicalSourceIdentity (FilePath.mk {json.dumps(case_a.as_posix())})\n"
+                "  if !cid.endsWith \"/CaseCheck.zs\" then\n"
+                "    throw (IO.userError s!\"canonicalSourceIdentity lost filename casing: {cid}\")\n"
+                "  let linuxDistinct : List ResolvedSourceInput := [\n"
+                "    { path := FilePath.mk \"/srv/kernel/foo.zs\", label := \"foo.zs\", canonId := \"/srv/kernel/foo.zs\" },\n"
+                "    { path := FilePath.mk \"/srv/kernel/Foo.zs\", label := \"Foo.zs\", canonId := \"/srv/kernel/Foo.zs\" }\n"
+                "  ]\n"
+                "  match partitionBuildSources linuxDistinct with\n"
+                "  | .ok _ => throw (IO.userError \"Linux case-sensitive foo.zs vs Foo.zs was falsely deduplicated!\")\n"
+                "  | .error c =>\n"
+                "      if !(c.message.splitOn \"collision\").tail!.isEmpty then pure ()\n"
+                "      else throw (IO.userError s!\"Unexpected collision message: {c.message}\")\n"
+                "  let samePhysical : List ResolvedSourceInput := [\n"
+                "    { path := FilePath.mk \"src/foo.zs\", label := \"src/foo.zs\", canonId := \"/srv/kernel/src/foo.zs\" },\n"
+                "    { path := FilePath.mk \"src/../src/foo.zs\", label := \"src/foo.zs\", canonId := \"/srv/kernel/src/foo.zs\" }\n"
+                "  ]\n"
+                "  match partitionBuildSources samePhysical with\n"
+                "  | .ok [(_, _)] => IO.println \"CASE_DEDUP_OK\"\n"
+                "  | _ => throw (IO.userError \"Failed to deduplicate identical physical canonId!\")\n"
+            )
+            case_res = subprocess.run(
+                [str(lake_bin), "env", str(lean_bin), "--stdin"],
+                cwd=str(ROOT_DIR),
+                input=lean_case_harness,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(
+                case_res.returncode,
+                0,
+                f"Case-sensitive canonicalSourceIdentity / partitionBuildSources check failed:\n"
+                f"{case_res.stdout}\n{case_res.stderr}",
+            )
+            self.assertIn("CASE_DEDUP_OK", case_res.stdout)
 
             # 3. `build_project` in Python also rejects colliding module names and unlinks outputs
             r_re = build_single_module(zs_good)
