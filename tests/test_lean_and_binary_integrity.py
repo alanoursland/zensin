@@ -52,6 +52,7 @@ GENERATED_MAPPING = (
     ("examples/secded_ecc.zs", "SecdedEcc"),
     ("examples/cfi_glitch_guard.zs", "CfiGlitchGuard"),
     ("examples/microkernel_boot.zs", "MicrokernelBoot"),
+    ("examples/rv64_kernel.zs", "Rv64Kernel"),
     ("editors/vscode-zensin/lsp_tokens.zs", "LspTokens"),
 )
 
@@ -506,7 +507,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
                     self.assertEqual(nm_rs, "", f"Unexpected undefined Rust runtime/panic symbols in {zs_name}:\n{nm_rs}")
 
     def test_real_lean_kernel_lake_build_and_axiom_audit(self) -> None:
-        """Runs the actual Lean 4 kernel (`lake build`) across `Zensin`, `Proofs`, and all 11
+        """Runs the actual Lean 4 kernel (`lake build`) across `Zensin`, `Proofs`, and all
         `Gate.*Gate` targets and semantically audits axioms + LRAT certificates via `Zensin.AxiomAudit`.
         """
         toolchain = find_lean_toolchain()
@@ -529,6 +530,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "SecdedEcc",
             "CfiGlitchGuard",
             "MicrokernelBoot",
+            "Rv64Kernel",
         ]
         build_targets = ["Zensin", *[f"+{m}" for m in proof_mods], *[f"+{g}" for g in gate_mods]]
 
@@ -625,6 +627,8 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Proofs.MicrokernelBoot.dispatch_syscall_page_fault_fails_closed",
             "Proofs.MicrokernelBoot.dispatch_syscall_seu_corrupt_cap_traps_before_ipc",
             "Proofs.MicrokernelBoot.end_to_end_verified_syscall_ipc_rendezvous",
+            "Proofs.Rv64Kernel.dispatch_after_single_flip",
+            "Proofs.Rv64Kernel.dispatch_double_flip_fails_closed",
         )
         module_gates = tuple(f"{g}.verified_module" for g in gate_mods)
         all_targets = core_pure_theorems + authored_theorems + module_gates

@@ -1,103 +1,92 @@
-/* Minimal RISC-V 64 Supervisor Bare-Metal Entry & CSR/UART Stubs for Zensin (`Zs-0`)
- * Target: QEMU `qemu-system-riscv64 -machine virt -bios default -nographic -kernel kernel.elf`
- * Bridges physical RISC-V CSRs & NS16550A UART (`0x10000000`) to `examples/riscv_trap_kernel.zs`.
- */
-
-.section .text.boot
+/* QEMU virt, one hart, -bios none. Reserve allocator frame zero for reset. */
+.option norelax
+.section .text.reset, "ax"
 .global _start
 _start:
-    /* Set up 16KB initial supervisor boot stack */
-    la      sp, __stack_top
+    la      t0, fatal
+    csrw    mtvec, t0
+    csrw    mie, zero
+    csrw    satp, zero
+    li      t0, -1
+    csrw    pmpaddr0, t0
+    li      t0, 15                  /* TOR, RWX. Sv39 restricts U-mode. */
+    csrw    pmpcfg0, t0
+    li      t0, 0xb100              /* U ecall and instruction/load/store page faults */
+    csrw    medeleg, t0
+    li      t0, 0x800               /* MPP = supervisor */
+    csrw    mstatus, t0
+    la      t0, supervisor_start
+    csrw    mepc, t0
+    mret
 
-    /* Zero .bss so Zensin `mem` regions start deterministically at 0 */
+.section .text.boot, "ax"
+supervisor_start:
+    csrw    sscratch, zero
+    la      sp, __stack_top
     la      t0, __bss_start
     la      t1, __bss_end
-1:
-    bgeu    t0, t1, 2f
+1:  bgeu    t0, t1, 2f
     sd      zero, 0(t0)
     addi    t0, t0, 8
     j       1b
-2:
-    /* Call Zensin `kernel_boot_init(s_trap_entry, __root_page_table)` */
-    la      a0, s_trap_entry
-    la      a1, __root_page_table
-    call    kernel_boot_init
-
-3:
-    wfi
+2:  call    boot
+.balign 4
+fatal:
+    li      t0, 0x100000
+    li      t1, 0x13333
+    sw      t1, 0(t0)
+3:  wfi
     j       3b
 
-/* 4-byte aligned Supervisor Trap Entry (`stvec` Direct Mode -> low 2 bits == 0) */
+/* x2 is exchanged through sscratch. All other integer registers use their
+ * architectural index in the supervisor-owned frame, including gp and tp. */
+.macro regs op
+    \op ra, 8(sp)
+    .irp n,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        \op x\n, (8 * \n)(sp)
+    .endr
+.endm
+
 .balign 4
 .global s_trap_entry
 s_trap_entry:
-    addi    sp, sp, -128
-    sd      ra,  0(sp)
-    sd      t0,  8(sp)
-    sd      t1, 16(sp)
-    sd      t2, 24(sp)
-    sd      a0, 32(sp)
-    sd      a1, 40(sp)
-    sd      a2, 48(sp)
-    sd      a3, 56(sp)
-    sd      a4, 64(sp)
-    sd      a5, 72(sp)
-    sd      a6, 80(sp)
-    sd      a7, 88(sp)
+    csrrw   sp, sscratch, sp
+    beqz    sp, fatal              /* nested supervisor fault */
+    regs    sd
+    csrrw   t0, sscratch, zero
+    sd      t0, 16(sp)
+    mv      a0, sp
+    la      sp, __stack_top
+    call    handle_trap
+    j       fatal
 
-    call    kernel_trap_handler
-
-    ld      ra,  0(sp)
-    ld      t0,  8(sp)
-    ld      t1, 16(sp)
-    ld      t2, 24(sp)
-    ld      a0, 32(sp)
-    ld      a1, 40(sp)
-    ld      a2, 48(sp)
-    ld      a3, 56(sp)
-    ld      a4, 64(sp)
-    ld      a5, 72(sp)
-    ld      a6, 80(sp)
-    ld      a7, 88(sp)
-    addi    sp, sp, 128
+.global enter_user
+enter_user:
+    mv      sp, a0
+    csrw    sstatus, zero          /* SPP=U, no SUM, no interrupts */
+    csrw    sscratch, sp
+    regs    ld
+    ld      sp, 16(sp)
     sret
-
-/* =========================================================================
- * `ext fn` Hardware Hooks Audited by `zsc audit examples/riscv_trap_kernel.zs`
- * ========================================================================= */
 
 .global hw_uart_putc
 hw_uart_putc:
-    li      t0, 0x10000000      /* QEMU `virt` NS16550A THR register */
+    li      t0, 0x10000000
+1:  lbu     t1, 5(t0)
+    andi    t1, t1, 32
+    beqz    t1, 1b
     sb      a0, 0(t0)
     ret
 
-.global hw_write_stvec
-hw_write_stvec:
-    csrw    stvec, a0
+.macro csr_hook name, op
+.global hw_\name
+hw_\name:
+    \op
     ret
-
-.global hw_write_satp
-hw_write_satp:
-    csrw    satp, a0
-    ret
-
-.global hw_sfence_vma
-hw_sfence_vma:
-    sfence.vma zero, zero
-    ret
-
-.global hw_read_scause
-hw_read_scause:
-    csrr    a0, scause
-    ret
-
-.global hw_read_sepc
-hw_read_sepc:
-    csrr    a0, sepc
-    ret
-
-.global hw_write_sepc
-hw_write_sepc:
-    csrw    sepc, a0
-    ret
+.endm
+csr_hook write_stvec, "csrw stvec, a0"
+csr_hook write_satp,  "csrw satp, a0"
+csr_hook write_sepc,  "csrw sepc, a0"
+csr_hook read_scause, "csrr a0, scause"
+csr_hook read_sepc,   "csrr a0, sepc"
+csr_hook sfence_vma,  "sfence.vma zero, zero"

@@ -63,7 +63,7 @@ Our target architecture eliminates unverified translation gaps by hosting Zensin
 | **Multi-Module Core IR, `MemRef` Lenses, WP VCGen & C11 Lowering** (`lean/Zensin/{AST,CLowering,CoreSemantics,VCGen,CompileC}.lean`) | **Mechanized in Lean 4 (`0` `sorry`)** | **Yes (Verified)** | Multi-module `ModuleIR` & `ModuleIR.link` (`const`, `mem`, `pred`, `ext fn`, direct & `#fn`/`@fp` indirect calls, `#local`/`#mem[i]` `MemRef` lenses, stack-frame lifetime & isolation laws, CompCert-style ANF left-to-right call sequencing), `vc_soundness`, `compositional_module_verified`, `extConforms_link`, `compileStmt_simulation`, `verified_c_compilation_sound`, and `compositional_c_compilation_sound` proven in core Lean 4. |
 | **Lean-Hosted `.zs` Parser, `import` Graph Loader, Gate Driver & `lake exe zensin` CLI** (`lean/Zensin/{Parser,Sema,EmitLean,Main}.lean`) | **Hosted in Lean 4 (`lean_exe «zensin»`)** | **Yes (Lean 4 TCB)** | Lean 4 itself tokenizes & parses `.zs` (including multi-file `import` DAGs with cycle/collision checks), checks types, acyclic `pred` DAGs & definite assignment, extracts obligations, generates compositional `build/lean/Gen/*.lean` + `Gate/*Gate.lean`, runs the Lean 4 kernel + `Zensin.AxiomAudit`, and emits `build/c/*.c` (with per-file `#line` DWARF maps) via `Zensin.CompileC.emitVerifiedC11`. |
 | **Proof-Gate Tactic & Transitive LRAT Axiom Auditor** (`lean/Zensin/{Tactics,AxiomAudit}.lean`) | **Mechanized in Lean 4** | **Yes (Kernel-Checked)** | `zs_abstract_mem` / `zs_discharge_or` produce kernel-checked proof terms; `AxiomAudit.lean` walks `Lean.collectAxioms` transitively across every loaded non-stdlib module and **independently re-executes `Std.Tactic.BVDecide.Reflect.verifyBVExpr`** to reject `sorryAx`, `unsafe`, or forged metaprogram axioms. |
-| **13 Freestanding `.zs` Modules & 10 Authored Proof Suites** (`examples/`, `proofs/`, `editors/vscode-zensin/lsp_tokens.zs`) | **422 / 422 Obligations + 65 Authored Theorems Kernel-Verified** | **Yes (Lean 4 Kernel Gate)** | Includes byte-slice isolation and short transfers (`examples/byte_io.zs`, `proofs/ByteIo.lean`), composed 5-subsystem RISC-V microkernel integration with transactional OOM rollback, SEU containment & end-to-end badged syscall-IPC rendezvous (`examples/microkernel_boot.zs`, `proofs/MicrokernelBoot.lean`), SV39 MMU `satp`/PTE bitfield orthogonality & ASID spatial isolation (`proofs/Sv39MmuGrown.lean`), RISC-V S-mode hardware `ext fn` trap containment (`proofs/RiscvTrapKernel.lean`), frame-allocator non-interference & roundtrip restoration (`proofs/FrameAllocator.lean`), capability slot isolation & 1-bit SEU trapping (`proofs/CapabilityVault.lean`), indirect `#fn` syscall dispatch (`proofs/TrapDispatch.lean`), microkernel IPC badge non-forgery & rendezvous (`proofs/MicrokernelIpc.lean`), universal 64-bit Hamming(64,57) SECDED 1-bit healing & $\binom{64}{2}=2,016$-pair double-bit fault trapping (`proofs/SecdedEcc.lean`), triple-branch-skip CFI bijection (`proofs/CfiGlitchGuard.lean`), and Zensin's own LSP semantic tokenizer (`lsp_tokens.zs`). |
+| **14 Freestanding `.zs` Modules & 11 Authored Proof Suites** (`examples/`, `proofs/`, `editors/vscode-zensin/lsp_tokens.zs`) | **435 / 435 Obligations + 67 Authored Theorems Kernel-Verified** | **Yes (Lean 4 Kernel Gate)** | Includes [sealed IPC dispatch after a capability fault](proofs/Rv64Kernel.lean), byte-slice isolation and short transfers (`examples/byte_io.zs`, `proofs/ByteIo.lean`), composed 5-subsystem RISC-V microkernel integration with transactional OOM rollback, SEU containment & end-to-end badged syscall-IPC rendezvous (`examples/microkernel_boot.zs`, `proofs/MicrokernelBoot.lean`), SV39 MMU `satp`/PTE bitfield orthogonality & ASID spatial isolation (`proofs/Sv39MmuGrown.lean`), RISC-V S-mode hardware `ext fn` trap containment (`proofs/RiscvTrapKernel.lean`), frame-allocator non-interference & roundtrip restoration (`proofs/FrameAllocator.lean`), capability slot isolation & 1-bit SEU trapping (`proofs/CapabilityVault.lean`), indirect `#fn` syscall dispatch (`proofs/TrapDispatch.lean`), microkernel IPC badge non-forgery & rendezvous (`proofs/MicrokernelIpc.lean`), universal 64-bit Hamming(64,57) SECDED 1-bit healing & $\binom{64}{2}=2,016$-pair double-bit fault trapping (`proofs/SecdedEcc.lean`), triple-branch-skip CFI bijection (`proofs/CfiGlitchGuard.lean`), and Zensin's own LSP semantic tokenizer (`lsp_tokens.zs`). |
 | **Differential Fuzzing, Fault-Injection & Auxiliary Targets** (`zsc/*.py`) | **Retired From C11/Lean TCB** | **Outside TCB** | Demoted outside the C11/Lean compilation TCB to serve as the 4-way Csmith differential oracle (`Lean C11 == Python == Bootstrap C11 == rustc #![no_std]`), 64-bit counterexample shrinker, SEU/CFI hardware fault-injection harness, and `.zsg` macro expander. |
 | **Two-Speed Proving IDE & LSP** (`zsc/lsp.py`, `editors/vscode-zensin/`) | **Working VS Code Extension** | **Outside TCB** | `< 30 ms` diagnostics, obligation hovers, `< 50 ms` 64-bit counterexample shrinking, `Alt+P` `.zs` $\leftrightarrow$ `proofs/*.lean` jumping, Audit Surface anti-spec-gaming sidebar, and `lake exe zensin` kernel verification gate. |
 
@@ -75,6 +75,16 @@ lake exe zensin build examples/frame_allocator.zs
 python -m zsc build
 python -m unittest discover -s tests -v
 ```
+
+### Boot the RV64 microkernel
+
+With Clang, LLD and `qemu-system-riscv64` installed, run the [headless boot test](baremetal/riscv64/README.md).
+
+```sh
+python3 baremetal/riscv64/run.py --cc clang
+```
+
+The [CI workflow](.github/workflows/rv64.yml) checks the proof gate, capability ownership, a badged request and reply across two U-mode address spaces, and recovery from a flipped send right. QEMU's CPU trace must show five U-mode ecalls and two page faults at the peer pages.
 
 ### Fixed layouts and byte I/O
 
@@ -138,8 +148,8 @@ A microkernel is the ideal forcing function for Zensin:
 - Implemented explicit multi-file `import` and compositional cross-module contract verification.
 
 ### Phase 3: The Microkernel Crucible (`rv64` Bare-Metal Boot)
-- Unify Zensin's physical frame allocator, Sv39 page-table walker, SECDED capability vault, synchronous IPC endpoints, and RISC-V trap handler into a single bootable microkernel image.
-- Prove end-to-end kernel invariants (frame disjointness, capability unforgeability, partition non-interference) in `proofs/` and boot on `qemu-system-riscv64`.
+- [The unified RV64 image](examples/rv64_kernel.zs) boots on QEMU virt. Two partitions exchange authenticated IPC and exercise Sv39 isolation and SECDED recovery.
+- The current proofs cover the Zensin subsystems and dispatch. General non-interference and machine-level proofs for the platform glue remain open.
 
 ### Phase 4: Native Verified Codegen & Compiler-Inserted Fault Hardening
 - Lower Zensin Core IR directly to verified machine code (starting with `RV64I`/`RV64GC`), removing external C compilers (`gcc`/`clang`) from the TCB.
