@@ -39,6 +39,7 @@ from .ast_nodes import (
 from .audit import AuditReport, LeanProofAudit, generate_audit_report
 from .builder import (
     ProjectLayout,
+    QuarantineError,
     _rel_posix,
     _write_if_changed,
     build_single_module,
@@ -440,16 +441,43 @@ class ZensinLanguageServer:
         # Quarantine stale `build/c/<stem>.c` immediately if buffer diverges from verified manifest!
         zs_disk = uri_to_path(uri)
         if zs_disk is not None and zs_disk.is_file():
-            quarantine_if_dirty(
+            self._quarantine_with_lsp_diagnostic(
                 zs_disk,
+                state,
                 source_text_override=text,
-                workspace_hint=self.workspace_root,
             )
 
         if run_fast_falsify and checked is not None and not is_grow:
             self._run_stage_a_falsification(state)
         else:
             self._publish_diagnostics(state)
+
+    def _quarantine_with_lsp_diagnostic(
+        self,
+        zs_disk: Path,
+        state: Optional[DocumentState],
+        *,
+        source_text_override: Optional[str] = None,
+        force_quarantine: bool = False,
+    ) -> None:
+        try:
+            quarantine_if_dirty(
+                zs_disk,
+                source_text_override=source_text_override,
+                force_quarantine=force_quarantine,
+                workspace_hint=self.workspace_root,
+            )
+        except QuarantineError as qerr:
+            msg = str(qerr)
+            sys.stderr.write(f"[zensin-lsp] {msg}\n")
+            self._send_notification("window/showMessage", {"type": 1, "message": msg})
+            if state is not None:
+                with self._lock:
+                    state.lean_audit = None
+                    state.verification_diagnostics.append(
+                        self._make_diag(state.text, Span(1, 1), msg, severity=1, code="zensin.quarantineError")
+                    )
+                self._publish_diagnostics(state)
 
     def _publish_diagnostics(self, state: DocumentState) -> None:
         combined = list(state.syntax_diagnostics) + list(state.verification_diagnostics)
@@ -550,10 +578,10 @@ class ZensinLanguageServer:
             return
         zs_disk = uri_to_path(uri)
         if zs_disk is not None and zs_disk.is_file():
-            quarantine_if_dirty(
+            self._quarantine_with_lsp_diagnostic(
                 zs_disk,
+                state,
                 source_text_override=state.text,
-                workspace_hint=self.workspace_root,
             )
         if state.checked is None or self.verify_on_save_mode == "off":
             return
@@ -562,10 +590,10 @@ class ZensinLanguageServer:
         clean_stage_a = self._run_stage_a_falsification(state)
         if not clean_stage_a:
             if zs_disk is not None and zs_disk.is_file():
-                quarantine_if_dirty(
+                self._quarantine_with_lsp_diagnostic(
                     zs_disk,
+                    state,
                     force_quarantine=True,
-                    workspace_hint=self.workspace_root,
                 )
             return
         if self.verify_on_save_mode == "fast-falsify":
@@ -1028,10 +1056,10 @@ class ZensinLanguageServer:
 
         def _invalidate_and_quarantine() -> Tuple[bool, Optional[str]]:
             if zs_disk is not None and zs_disk.is_file():
-                quarantine_if_dirty(
+                self._quarantine_with_lsp_diagnostic(
                     zs_disk,
+                    state,
                     force_quarantine=True,
-                    workspace_hint=self.workspace_root,
                 )
             with self._lock:
                 state.lean_audit = None
@@ -1055,15 +1083,18 @@ class ZensinLanguageServer:
         entry = manifest.get("modules", {}).get(mod_name)
         if not isinstance(entry, dict):
             return _invalidate_and_quarantine()
+        rel_src = _rel_posix(zs_disk, layout.project_root)
         c_info = (entry.get("emitted_targets") or {}).get("c")
         built_c = layout.build_dir / "c" / f"{zs_disk.stem}.c"
         if (
             entry.get("verified") is not True
             or entry.get("tcb_engine") != "lean4-zensin"
             or entry.get("compiler_hash") != compute_compiler_hash()
+            or entry.get("source_path") != rel_src
             or entry.get("source_sha256") != buf_sha
             or entry.get("proof_sha256") != cur_proof_sha
             or not isinstance(c_info, dict)
+            or c_info.get("path") != _rel_posix(built_c, layout.project_root)
             or not built_c.is_file()
             or sha256_file(built_c) != c_info.get("sha256")
         ):

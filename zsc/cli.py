@@ -139,7 +139,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_stdio_server()
 
     if args.cmd == "build":
-        from .builder import build_project, expand_source_inputs
+        from .builder import QuarantineError, build_project, expand_source_inputs
 
         sources = expand_source_inputs(args.sources, Path.cwd())
         if not sources:
@@ -154,7 +154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ffi_c_rust=args.ffi_c,
                 force=args.force,
             )
-        except ValueError as err:
+        except (ValueError, QuarantineError) as err:
             print(f"zsc build error: {err}", file=sys.stderr)
             return 1
 
@@ -272,14 +272,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             lean_verified_c_text: Optional[str] = None
             if not args.unverified:
                 if getattr(args, "auto_gate", False) or (total_obs == 0 and args.proofs is None):
-                    from .builder import build_single_module
+                    from .builder import QuarantineError, build_single_module
 
-                    bres = build_single_module(
-                        args.source,
-                        targets=("c",) if args.cmd == "emit-c" else ("rs",),
-                        line_directives=getattr(args, "line_directives", False),
-                        ffi_c_rust=getattr(args, "ffi_c", False),
-                    )
+                    try:
+                        bres = build_single_module(
+                            args.source,
+                            targets=("c",) if args.cmd == "emit-c" else ("rs",),
+                            line_directives=getattr(args, "line_directives", False),
+                            ffi_c_rust=getattr(args, "ffi_c", False),
+                        )
+                    except (ValueError, QuarantineError) as qerr:
+                        _safe_write(sys.stderr, f"zsc build error: {qerr}\n")
+                        return 2
                     if not bres.verified:
                         _safe_write(sys.stderr, (bres.error_message or "Lean 4 Gate failed.") + "\n")
                         return 2

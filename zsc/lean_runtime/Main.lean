@@ -171,24 +171,43 @@ def writeIfChanged (path : FilePath) (content : String) : IO Unit := do
       IO.FS.createDirAll parent
     IO.FS.writeBinFile path norm.toUTF8
 
-def unlinkIfExists (path : FilePath) : IO Bool := do
+/-- Removes a stale build artifact during quarantine, returning `.error` with an explicit
+    diagnostic if removal fails and the file still survives on disk. -/
+def quarantineUnlink (path : FilePath) : IO (Except String Bool) := do
   if ← path.pathExists then
     try
       IO.FS.removeFile path
-      return true
-    catch _ => return false
-  return false
+      return .ok true
+    catch e =>
+      if ← path.pathExists then
+        return .error s!"Quarantine failed: unable to delete stale artifact '{path}': {e}"
+      else
+        return .ok false
+  return .ok false
 
-def removeGateOleans (lakeDir : FilePath) (modName : String) : IO Unit := do
+def unlinkTempBestEffort (path : FilePath) : IO Unit := do
+  if ← path.pathExists then
+    try
+      IO.FS.removeFile path
+    catch _ => pure ()
+
+def removeGateOleans (lakeDir : FilePath) (modName : String) : IO (Except String Unit) := do
   let bases : List FilePath :=
     [ lakeDir / "lib" / "lean" / "Gate"
     , lakeDir / "lib" / "Gate"
     , lakeDir / "build" / "lib" / "lean" / "Gate"
     , lakeDir / "build" / "lib" / "Gate" ]
   let exts := [".olean", ".olean.server", ".olean.private", ".ilean", ".trace"]
+  let mut errs : List String := []
   for b in bases do
     for ext in exts do
-      let _ ← unlinkIfExists (b / s!"{modName}Gate{ext}")
+      match ← quarantineUnlink (b / s!"{modName}Gate{ext}") with
+      | .ok _ => pure ()
+      | .error msg => errs := errs ++ [msg]
+  if errs.isEmpty then
+    return .ok ()
+  else
+    return .error (String.intercalate "\n" errs)
 
 private def isWsChar (c : Char) : Bool :=
   c == ' ' || c == '\t' || c == '\r' || c == '\n'
@@ -208,8 +227,8 @@ private def strContainsSub (s needle : String) : Bool :=
   if needle.isEmpty then true else (s.splitOn needle).length > 1
 
 def relPosixPath (path root : FilePath) : String :=
-  let pS := path.toString.replace "\\" "/"
-  let rS := strDropRightSlashes (root.toString.replace "\\" "/")
+  let pS := if System.Platform.isWindows then path.toString.replace "\\" "/" else path.toString
+  let rS := strDropRightSlashes (if System.Platform.isWindows then root.toString.replace "\\" "/" else root.toString)
   let pref := rS ++ "/"
   if pS.startsWith pref then
     String.ofList (pS.toList.drop pref.toList.length)
@@ -749,24 +768,28 @@ private def finalizeAfterLake (prep : PreparedModule) (lakeOut : String)
   let verifiedSym := s!"{r0.gateModule}.verified_module"
   let parsedAxioms := parseSemanticAxiomOk lakeOut verifiedSym
   if parsedAxioms.isNone || !r0.forbiddenTokens.isEmpty then
-    let _ ← unlinkIfExists prep.cDestPath
+    let qRes ← quarantineUnlink prep.cDestPath
     let mut unauth := extractUnauthorizedAxioms lakeOut
     if r0.forbiddenTokens.any (fun (_, t) => t == "sorry" || t == "sorryAx") then
       if !unauth.contains "sorryAx" then
         unauth := unauth ++ ["sorryAx"]
     let gateFname := (FilePath.mk r0.gateLeanPath).fileName.getD s!"{r0.moduleName}Gate.lean"
     let failedObs := mapGateErrorsToObligations prep.gateText gateFname lakeOut
-    let msg :=
+    let baseMsg :=
       if parsedAxioms.isNone then
         s!"Lean 4 kernel exited 0 but Zensin.AxiomAudit confirmation was missing for '{verifiedSym}'.\n{lakeOut}"
       else
         s!"Lean 4 kernel / AxiomAudit rejected {r0.gateModule}:\n{lakeOut}"
+    let (qOk, fullMsg) :=
+      match qRes with
+      | .ok _ => (true, baseMsg)
+      | .error qErr => (false, s!"{baseMsg}\n{qErr}")
     return { r0 with
       verified := false
-      quarantined := true
+      quarantined := qOk
       unauthorizedAxioms := unauth
       failedObligations := failedObs
-      errorMessage := some msg }
+      errorMessage := some fullMsg }
 
   let axs := parsedAxioms.getD []
   let mut cPathStr : Option String := none
@@ -792,53 +815,60 @@ private def finalizeAfterLake (prep : PreparedModule) (lakeOut : String)
 
 private def recordLakeFailure (prep : PreparedModule) (lakeOut : String) : IO CliModuleResult := do
   let r0 := prep.res
-  let _ ← unlinkIfExists prep.cDestPath
+  let qRes ← quarantineUnlink prep.cDestPath
   let mut unauth := extractUnauthorizedAxioms lakeOut
   if r0.forbiddenTokens.any (fun (_, t) => t == "sorry" || t == "sorryAx") then
     if !unauth.contains "sorryAx" then
       unauth := unauth ++ ["sorryAx"]
   let gateFname := (FilePath.mk r0.gateLeanPath).fileName.getD s!"{r0.moduleName}Gate.lean"
   let failedObs := mapGateErrorsToObligations prep.gateText gateFname lakeOut
+  let baseMsg := s!"Lean 4 kernel / AxiomAudit rejected {r0.gateModule}:\n{lakeOut}"
+  let (qOk, fullMsg) :=
+    match qRes with
+    | .ok _ => (true, baseMsg)
+    | .error qErr => (false, s!"{baseMsg}\n{qErr}")
   return { r0 with
     verified := false
-    quarantined := true
+    quarantined := qOk
     unauthorizedAxioms := unauth
     failedObligations := failedObs
-    errorMessage := some s!"Lean 4 kernel / AxiomAudit rejected {r0.gateModule}:\n{lakeOut}" }
+    errorMessage := some fullMsg }
 
-private def normalizeWinDrivePrefix (p : String) : String :=
-  if System.Platform.isWindows then
-    match p.toList with
+/-- Normalizes path separators and drive-letter casing ONLY on Windows (`isWin = true`).
+    On POSIX (`isWin = false`), literal backslashes in filenames are valid and preserved verbatim. -/
+def normalizePlatformPath (p : String) (isWin : Bool := System.Platform.isWindows) : String :=
+  if isWin then
+    let s := p.replace "\\" "/"
+    match s.toList with
     | d :: ':' :: '/' :: rest =>
-        if 'a' ≤ d && d ≤ 'z' then String.ofList (d.toUpper :: ':' :: '/' :: rest) else p
-    | _ => p
+        if 'a' ≤ d && d ≤ 'z' then String.ofList (d.toUpper :: ':' :: '/' :: rest) else s
+    | _ => s
   else
     p
 
 /-- Resolves a case-preserving canonical physical file identity via `IO.FS.realPath`
     (`realpath(3)` on POSIX, `GetFinalPathNameByHandleW` on Windows). Never lowercases
-    file or directory names so distinct files on case-sensitive filesystems (such as
-    `foo.zs` vs `Foo.zs` on Linux) are never conflated or silently skipped. -/
+    file or directory names and never rewrites backslashes on POSIX. -/
 def canonicalSourceIdentity (sp : FilePath) : IO String := do
   if ← sp.pathExists then
     try
       let rp ← IO.FS.realPath sp
-      return normalizeWinDrivePrefix (rp.toString.replace "\\" "/")
+      return normalizePlatformPath rp.toString
     catch _ =>
-      return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+      return normalizePlatformPath sp.toString
   else
     match sp.parent, sp.fileName with
     | some par, some fname =>
         if ← par.pathExists then
           try
             let rpar ← IO.FS.realPath par
-            return normalizeWinDrivePrefix ((rpar / fname).toString.replace "\\" "/")
+            return normalizePlatformPath (rpar / fname).toString
           catch _ =>
-            return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+            return normalizePlatformPath sp.toString
         else
-          return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+          return normalizePlatformPath sp.toString
     | _, _ =>
-        return normalizeWinDrivePrefix (sp.toString.replace "\\" "/")
+        return normalizePlatformPath sp.toString
 
 structure ResolvedSourceInput where
   path    : FilePath
@@ -901,12 +931,28 @@ def partitionBuildSources (inputs : List ResolvedSourceInput) :
 private def reportBuildCollision
     (opts : BuildCliOpts) (genDir gateDir : FilePath)
     (prevSp sp : FilePath) (errMsg : String) : IO UInt32 := do
+  -- Scope quarantine strictly to the colliding sources (never delete unrelated modules' C outputs!)
+  let prevStem := prevSp.fileStem.getD "zs_module"
+  let currStem := sp.fileStem.getD "zs_module"
+  let targetStemLowers := [prevStem.toLower, currStem.toLower]
+  let targetModLowers := [(toLeanModuleName prevStem).toLower, (toLeanModuleName currStem).toLower]
   let mut affected : List FilePath := []
   for s in [prevSp, sp] ++ opts.sources do
-    if !affected.any (fun x => x.toString == s.toString) then
+    let sStem := s.fileStem.getD "zs_module"
+    let sModLow := (toLeanModuleName sStem).toLower
+    let isColliding :=
+      targetStemLowers.contains sStem.toLower || targetModLowers.contains sModLow
+    if isColliding && !affected.any (fun x => x.toString == s.toString) then
       affected := affected ++ [s]
+  let mut unlinkErrs : List String := []
   for csp in affected do
-    let _ ← unlinkIfExists (opts.buildDir / "c" / s!"{csp.fileStem.getD "zs_module"}.c")
+    match ← quarantineUnlink (opts.buildDir / "c" / s!"{csp.fileStem.getD "zs_module"}.c") with
+    | .ok _ => pure ()
+    | .error qErr => unlinkErrs := unlinkErrs ++ [qErr]
+  let combinedErr :=
+    if unlinkErrs.isEmpty then errMsg
+    else errMsg ++ "\n" ++ String.intercalate "\n" unlinkErrs
+  let qOk := unlinkErrs.isEmpty
   if let some jPath := opts.jsonOut then
     let failEntries := affected.map fun csp =>
       let cStem := csp.fileStem.getD "zs_module"
@@ -919,10 +965,10 @@ private def reportBuildCollision
          gateLeanPath := (gateDir / s!"{cMod}Gate.lean").toString
          gateModule := s!"Gate.{cMod}Gate"
          verified := false
-         quarantined := true
-         errorMessage := some errMsg } : CliModuleResult)
+         quarantined := qOk
+         errorMessage := some combinedErr } : CliModuleResult)
     writeIfChanged jPath (encodeBuildResultsJson failEntries)
-  IO.eprintln s!"zensin build error: {errMsg}"
+  IO.eprintln s!"zensin build error: {combinedErr}"
   return 1
 
 def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
@@ -940,7 +986,8 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
   for sp in opts.sources do
     let lbl :=
       if origIdx < opts.sourceLabels.length then
-        opts.sourceLabels[origIdx]!.replace "\\" "/"
+        if System.Platform.isWindows then opts.sourceLabels[origIdx]!.replace "\\" "/"
+        else opts.sourceLabels[origIdx]!
       else
         relPosixPath sp opts.projectRoot
     origIdx := origIdx + 1
@@ -973,97 +1020,128 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
     let proofCand := opts.proofsDir / s!"{modName}.lean"
 
     -- Hard quarantine: unlink stale C output before parsing or gate verification
-    let wasUnlinked ← unlinkIfExists cDest
+    match ← quarantineUnlink cDest with
+    | .error qErr =>
+        let errRes : CliModuleResult :=
+          { moduleName := modName
+            stem := stem
+            sourcePath := sp.toString
+            sourceSha256 := ""
+            genLeanPath := genPath.toString
+            gateLeanPath := gatePath.toString
+            gateModule := gateMod
+            verified := false
+            quarantined := false
+            errorMessage := some qErr }
+        resultsMap := assocSet resultsMap modName errRes
+    | .ok wasUnlinked =>
+      if !(← sp.pathExists) then
+        let errRes : CliModuleResult :=
+          { moduleName := modName
+            stem := stem
+            sourcePath := sp.toString
+            sourceSha256 := ""
+            genLeanPath := genPath.toString
+            gateLeanPath := gatePath.toString
+            gateModule := gateMod
+            verified := false
+            quarantined := true
+            errorMessage := some s!"Source file not found: {sp}" }
+        resultsMap := assocSet resultsMap modName errRes
+      else
+        let rawSrc ← IO.FS.readFile sp
+        let srcSha := sha256Text rawSrc
+        match parseAndAnalyze rawSrc with
+        | .error errMsg =>
+            let errRes : CliModuleResult :=
+              { moduleName := modName
+                stem := stem
+                sourcePath := sp.toString
+                sourceSha256 := srcSha
+                genLeanPath := genPath.toString
+                gateLeanPath := gatePath.toString
+                gateModule := gateMod
+                verified := false
+                quarantined := true
+                errorMessage := some errMsg }
+            resultsMap := assocSet resultsMap modName errRes
+        | .ok checked =>
+            let modIR := lowerToModuleIR checked
+            let allObs := checked.fnContracts.foldl (fun acc (_, c) => acc ++ c.obligations) []
+            let knownObIds := allObs.map (·.id)
+            let hasProof ← proofCand.pathExists
+            let mut authoredNs : List String := []
+            let mut customOverrides : List String := []
+            let mut authoredTheorems : List String := []
+            let mut forbiddenTokens : List (Nat × String) := []
+            let mut proofDepMods : List String := []
 
-    if !(← sp.pathExists) then
-      let errRes : CliModuleResult :=
-        { moduleName := modName
-          stem := stem
-          sourcePath := sp.toString
-          sourceSha256 := ""
-          genLeanPath := genPath.toString
-          gateLeanPath := gatePath.toString
-          gateModule := gateMod
-          verified := false
-          quarantined := true
-          errorMessage := some s!"Source file not found: {sp}" }
-      resultsMap := assocSet resultsMap modName errRes
-    else
-      let rawSrc ← IO.FS.readFile sp
-      let srcSha := sha256Text rawSrc
-      match parseAndAnalyze rawSrc with
-      | .error errMsg =>
-          let errRes : CliModuleResult :=
-            { moduleName := modName
-              stem := stem
-              sourcePath := sp.toString
-              sourceSha256 := srcSha
-              genLeanPath := genPath.toString
-              gateLeanPath := gatePath.toString
-              gateModule := gateMod
-              verified := false
-              quarantined := true
-              errorMessage := some errMsg }
-          resultsMap := assocSet resultsMap modName errRes
-      | .ok checked =>
-          let modIR := lowerToModuleIR checked
-          let allObs := checked.fnContracts.foldl (fun acc (_, c) => acc ++ c.obligations) []
-          let knownObIds := allObs.map (·.id)
-          let hasProof ← proofCand.pathExists
-          let mut authoredNs : List String := []
-          let mut customOverrides : List String := []
-          let mut authoredTheorems : List String := []
-          let mut forbiddenTokens : List (Nat × String) := []
-          let mut proofDepMods : List String := []
+            if hasProof then
+              let rawProof ← IO.FS.readFile proofCand
+              let insp := inspectAuthoredProofText rawProof knownObIds
+              authoredNs := insp.namespaces
+              customOverrides := insp.customOverrides
+              authoredTheorems := insp.authoredTheorems
+              forbiddenTokens := insp.forbiddenTokens
+              let (depM, depForb) ← discoverTransitiveProofDeps proofCand searchBases
+              proofDepMods := depM
+              forbiddenTokens := forbiddenTokens ++ depForb
 
-          if hasProof then
-            let rawProof ← IO.FS.readFile proofCand
-            let insp := inspectAuthoredProofText rawProof knownObIds
-            authoredNs := insp.namespaces
-            customOverrides := insp.customOverrides
-            authoredTheorems := insp.authoredTheorems
-            forbiddenTokens := insp.forbiddenTokens
-            let (depM, depForb) ← discoverTransitiveProofDeps proofCand searchBases
-            proofDepMods := depM
-            forbiddenTokens := forbiddenTokens ++ depForb
-
-          let genText := emitLeanSpec checked specMod (some relLabel) (some srcSha)
-          let gateText := emitLeanGate checked modName {
-            specModule := some specMod
-            gateModule := some gateMod
-            authoredProofImport := if hasProof then some modName else none
-            authoredProofNamespaces := authoredNs
-            extraProofModules := proofDepMods
-            sourceLabel := some relLabel
-            sourceSha256 := some srcSha
-          }
-          writeIfChanged genPath genText
-          writeIfChanged gatePath gateText
-          removeGateOleans lakeDir modName
-
-          let initRes : CliModuleResult :=
-            { moduleName := modName
-              stem := stem
-              sourcePath := sp.toString
-              sourceSha256 := srcSha
-              genLeanPath := genPath.toString
-              genLeanSha256 := sha256Text genText
-              gateLeanPath := gatePath.toString
-              gateModule := gateMod
-              verified := false
-              quarantined := wasUnlinked
-              obligationsTotal := allObs.length
-              customOverrides := customOverrides
-              authoredTheorems := authoredTheorems
-              forbiddenTokens := forbiddenTokens }
-          dirtyPreps := dirtyPreps ++ [{
-            res := initRes
-            checked := checked
-            modIR := modIR
-            gateText := gateText
-            relLabel := relLabel
-            cDestPath := cDest
-          }]
+            let genText := emitLeanSpec checked specMod (some relLabel) (some srcSha)
+            let gateText := emitLeanGate checked modName {
+              specModule := some specMod
+              gateModule := some gateMod
+              authoredProofImport := if hasProof then some modName else none
+              authoredProofNamespaces := authoredNs
+              extraProofModules := proofDepMods
+              sourceLabel := some relLabel
+              sourceSha256 := some srcSha
+            }
+            writeIfChanged genPath genText
+            writeIfChanged gatePath gateText
+            match ← removeGateOleans lakeDir modName with
+            | .error oleanErr =>
+                let errRes : CliModuleResult :=
+                  { moduleName := modName
+                    stem := stem
+                    sourcePath := sp.toString
+                    sourceSha256 := srcSha
+                    genLeanPath := genPath.toString
+                    genLeanSha256 := sha256Text genText
+                    gateLeanPath := gatePath.toString
+                    gateModule := gateMod
+                    verified := false
+                    quarantined := false
+                    obligationsTotal := allObs.length
+                    customOverrides := customOverrides
+                    authoredTheorems := authoredTheorems
+                    forbiddenTokens := forbiddenTokens
+                    errorMessage := some oleanErr }
+                resultsMap := assocSet resultsMap modName errRes
+            | .ok () =>
+                let initRes : CliModuleResult :=
+                  { moduleName := modName
+                    stem := stem
+                    sourcePath := sp.toString
+                    sourceSha256 := srcSha
+                    genLeanPath := genPath.toString
+                    genLeanSha256 := sha256Text genText
+                    gateLeanPath := gatePath.toString
+                    gateModule := gateMod
+                    verified := false
+                    quarantined := wasUnlinked
+                    obligationsTotal := allObs.length
+                    customOverrides := customOverrides
+                    authoredTheorems := authoredTheorems
+                    forbiddenTokens := forbiddenTokens }
+                dirtyPreps := dirtyPreps ++ [{
+                  res := initRes
+                  checked := checked
+                  modIR := modIR
+                  gateText := gateText
+                  relLabel := relLabel
+                  cDestPath := cDest
+                }]
 
   if !dirtyPreps.isEmpty then
     let batchTargets := dirtyPreps.map (fun p => s!"+{p.res.gateModule}")
@@ -1079,12 +1157,16 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
       resultsMap := assocSet resultsMap singlePrep.res.moduleName failRes
     else
       for prep in dirtyPreps do
-        removeGateOleans lakeDir prep.res.moduleName
-        let (okOne, outOne) ← invokeSubprocess opts.lakeBin #["build", s!"+{prep.res.gateModule}"] (some opts.workspaceDir)
-        let rOne ←
-          if okOne then finalizeAfterLake prep outOne opts
-          else recordLakeFailure prep outOne
-        resultsMap := assocSet resultsMap prep.res.moduleName rOne
+        match ← removeGateOleans lakeDir prep.res.moduleName with
+        | .error oleanErr =>
+            let rErr ← recordLakeFailure prep oleanErr
+            resultsMap := assocSet resultsMap prep.res.moduleName { rErr with quarantined := false }
+        | .ok () =>
+            let (okOne, outOne) ← invokeSubprocess opts.lakeBin #["build", s!"+{prep.res.gateModule}"] (some opts.workspaceDir)
+            let rOne ←
+              if okOne then finalizeAfterLake prep outOne opts
+              else recordLakeFailure prep outOne
+            resultsMap := assocSet resultsMap prep.res.moduleName rOne
 
   let orderedResults : List CliModuleResult :=
     uniqueSources.filterMap fun (sp, _) =>
@@ -1259,7 +1341,7 @@ def runVerifyStdinCmd (opts : VerifyStdinOpts) : IO UInt32 := do
       writeIfChanged tmpHarnessPath harness
       let (rcOk, leanOut) ←
         invokeSubprocess opts.lakeBin #["env", opts.leanBin, tmpHarnessPath.toString] (some opts.workspaceDir)
-      let _ ← unlinkIfExists tmpHarnessPath
+      unlinkTempBestEffort tmpHarnessPath
 
       let verifiedSym := s!"{gateMod}.verified_module"
       let parsedAxs := parseSemanticAxiomOk leanOut verifiedSym

@@ -1058,6 +1058,275 @@ class TestFuzzerFaultsAndAuditGate(unittest.TestCase):
                     )
                     self.assertNotEqual(res.returncode, 0, f"Lean `zensin check` accepted:\n{src}")
 
+    def test_frozen_review_items_1_to_5_rename_cache_manifest_scope_quarantine_and_posix_paths(self) -> None:
+        """Regression suite covering all 5 frozen review items:
+        1. High: Source renames (`foo_bar.zs` -> `foo-bar.zs`) miss cache, remove `foo_bar.c`, and emit `foo-bar.c`.
+        2. High: Collision quarantine updates `manifest.json` (`verified: False`, `status: "quarantined"`).
+        3. Medium: Lean `zensin build` collision handling preserves unrelated modules' `build/c/*.c` outputs.
+        4. Medium: Artifact deletion failures during quarantine raise/report explicit `QuarantineError` diagnostics.
+        5. Low: Backslash separator normalization is restricted to Windows so POSIX `a\\b.zs` != `a/b.zs`.
+        """
+        import io
+        from zsc.audit import find_lean_toolchain
+        from zsc.builder import (
+            QuarantineError,
+            _normalize_platform_path_str,
+            build_project,
+            build_single_module,
+            ensure_lake_workspace,
+            ensure_zensin_exe,
+            load_manifest,
+            quarantine_if_dirty,
+            resolve_project_layout,
+        )
+
+        # --- Item 5 (Python): POSIX backslashes preserved; Windows backslashes & drive normalized ---
+        self.assertEqual(_normalize_platform_path_str("/tmp/a\\b.zs", is_windows=False), "/tmp/a\\b.zs")
+        self.assertNotEqual(
+            _normalize_platform_path_str("/tmp/a\\b.zs", is_windows=False),
+            _normalize_platform_path_str("/tmp/a/b.zs", is_windows=False),
+        )
+        self.assertEqual(
+            _normalize_platform_path_str("c:\\proj\\src\\a.zs", is_windows=True),
+            "C:/proj/src/a.zs",
+        )
+
+        toolchain = find_lean_toolchain()
+        if toolchain is None:
+            self.skipTest("Lean 4 toolchain unavailable")
+        lake_bin, lean_bin = toolchain
+
+        # --- Item 5 (Lean): `Zensin.CLI.normalizePlatformPath` preserves POSIX backslashes ---
+        posix_harness = (
+            "import Zensin.Main\n"
+            "open Zensin.CLI\n"
+            "#eval show IO Unit from do\n"
+            "  let p1 := normalizePlatformPath \"/tmp/a\\\\b.zs\" false\n"
+            "  let p2 := normalizePlatformPath \"/tmp/a/b.zs\" false\n"
+            "  if p1 != \"/tmp/a\\\\b.zs\" || p1 == p2 then\n"
+            "    throw (IO.userError s!\"POSIX backslash conflated: {p1} vs {p2}\")\n"
+            "  let w1 := normalizePlatformPath \"e:\\\\proj\\\\a.zs\" true\n"
+            "  if w1 != \"E:/proj/a.zs\" then\n"
+            "    throw (IO.userError s!\"Windows normalization failed: {w1}\")\n"
+            "  IO.println \"POSIX_PATH_OK\"\n"
+        )
+        p_res = subprocess.run(
+            [str(lake_bin), "env", str(lean_bin), "--stdin"],
+            cwd=str(ROOT_DIR),
+            input=posix_harness,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(p_res.returncode, 0, f"{p_res.stdout}\n{p_res.stderr}")
+        self.assertIn("POSIX_PATH_OK", p_res.stdout)
+
+        # --- Item 1: Renaming `foo_bar.zs` -> `foo-bar.zs` must NOT reuse cached `foo_bar.c` ---
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj1 = Path(tmpdir) / "rename_proj"
+            (proj1 / "src").mkdir(parents=True)
+            (proj1 / "proofs").mkdir(parents=True)
+
+            zs_orig = proj1 / "src" / "foo_bar.zs"
+            zs_orig.write_text("fn id_val(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            r_orig = build_single_module(zs_orig)
+            self.assertTrue(r_orig.verified, r_orig.error_message)
+            self.assertFalse(r_orig.cache_hit)
+            old_c = proj1 / "build" / "c" / "foo_bar.c"
+            self.assertTrue(old_c.is_file())
+
+            zs_renamed = proj1 / "src" / "foo-bar.zs"
+            zs_orig.rename(zs_renamed)
+
+            r_ren = build_single_module(zs_renamed)
+            self.assertTrue(r_ren.verified, r_ren.error_message)
+            self.assertFalse(r_ren.cache_hit, "Renamed source falsely hit stale manifest cache!")
+            new_c = proj1 / "build" / "c" / "foo-bar.c"
+            self.assertTrue(new_c.is_file(), "Renamed source failed to generate `foo-bar.c`!")
+            self.assertEqual(r_ren.emitted_targets["c"].resolve(), new_c.resolve())
+            self.assertFalse(old_c.exists(), "Old `foo_bar.c` survived after source rename!")
+
+            m1 = load_manifest(proj1 / "build" / "manifest.json")
+            self.assertEqual(m1["modules"]["FooBar"]["source_path"], "src/foo-bar.zs")
+            self.assertEqual(
+                m1["modules"]["FooBar"]["emitted_targets"]["c"]["path"],
+                "build/c/foo-bar.c",
+            )
+            r_ren_cached = build_single_module(zs_renamed)
+            self.assertTrue(r_ren_cached.verified)
+            self.assertTrue(r_ren_cached.cache_hit)
+
+        # --- Items 2 & 3: Manifest invalidation on collision + preserving unrelated C artifacts ---
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj2 = Path(tmpdir) / "coll_manifest_proj"
+            (proj2 / "src" / "a").mkdir(parents=True)
+            (proj2 / "src" / "b").mkdir(parents=True)
+            (proj2 / "proofs").mkdir(parents=True)
+
+            zs_unrel = proj2 / "src" / "unrelated_ok.zs"
+            zs_a = proj2 / "src" / "a" / "foo_bar.zs"
+            zs_b = proj2 / "src" / "b" / "foo-bar.zs"
+            zs_unrel.write_text("fn keep_me(x: u64) -> u64 {\n    return x + 1\n}\n", encoding="utf-8")
+            zs_a.write_text("fn fa(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            zs_b.write_text("fn fb(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+
+            s_init = build_project([zs_unrel, zs_a])
+            self.assertTrue(s_init.all_verified)
+            unrel_c = proj2 / "build" / "c" / "unrelated_ok.c"
+            a_c = proj2 / "build" / "c" / "foo_bar.c"
+            self.assertTrue(unrel_c.is_file())
+            self.assertTrue(a_c.is_file())
+
+            # Item 2 (Python): collision deletes `foo_bar.c`, marks `FooBar` unverified in manifest,
+            # AND leaves `UnrelatedOk` verified with `unrelated_ok.c` intact!
+            with self.assertRaises(ValueError):
+                build_project([zs_unrel, zs_a, zs_b])
+            self.assertFalse(a_c.exists())
+            self.assertTrue(unrel_c.is_file(), "Python collision deleted unrelated module C artifact!")
+            m2 = load_manifest(proj2 / "build" / "manifest.json")
+            self.assertFalse(
+                m2["modules"]["FooBar"]["verified"],
+                "Manifest retained `verified: true` after collision deleted `foo_bar.c`!",
+            )
+            self.assertEqual(m2["modules"]["FooBar"]["status"], "quarantined")
+            self.assertEqual(m2["modules"]["FooBar"]["emitted_targets"], {})
+            self.assertTrue(m2["modules"]["UnrelatedOk"]["verified"])
+
+            # Item 3 (Lean CLI): rebuild `zs_a`, then run `zensin build unrelated_ok.zs foo_bar.zs foo-bar.zs`
+            self.assertTrue(build_single_module(zs_a).verified)
+            self.assertTrue(a_c.is_file())
+            self.assertTrue(unrel_c.is_file())
+
+            layout2 = resolve_project_layout(zs_a)
+            ensure_lake_workspace(layout2)
+            zensin_exe, err = ensure_zensin_exe(lake_bin, layout2)
+            self.assertIsNotNone(zensin_exe, err)
+            assert zensin_exe is not None
+
+            j_coll = proj2 / "build" / "lean" / "scoped_coll.json"
+            c_proc = subprocess.run(
+                [
+                    str(zensin_exe),
+                    "build",
+                    str(zs_unrel),
+                    str(zs_a),
+                    str(zs_b),
+                    "--project-root",
+                    str(layout2.project_root),
+                    "--workspace",
+                    str(layout2.lake_workspace_dir),
+                    "--build-dir",
+                    str(layout2.build_dir),
+                    "--proofs-dir",
+                    str(layout2.proofs_dir),
+                    "--lake",
+                    str(lake_bin),
+                    "--json-out",
+                    str(j_coll),
+                ],
+                cwd=str(layout2.lake_workspace_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertNotEqual(c_proc.returncode, 0)
+            self.assertFalse(a_c.exists(), "Lean collision did not quarantine colliding `foo_bar.c`!")
+            self.assertTrue(
+                unrel_c.is_file(),
+                "Lean collision deleted unrelated `unrelated_ok.c`!",
+            )
+
+        # --- Item 4: Artifact deletion failures during quarantine raise/report explicit diagnostics ---
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proj4 = Path(tmpdir) / "quarantine_err_proj"
+            (proj4 / "src").mkdir(parents=True)
+            (proj4 / "proofs").mkdir(parents=True)
+
+            zs_q = proj4 / "src" / "locked_mod.zs"
+            zs_q.write_text("fn lfn(x: u64) -> u64 {\n    return x\n}\n", encoding="utf-8")
+            rq = build_single_module(zs_q)
+            self.assertTrue(rq.verified, rq.error_message)
+            locked_c = proj4 / "build" / "c" / "locked_mod.c"
+            self.assertTrue(locked_c.is_file())
+
+            # Python path: simulate locked/protected `locked_mod.c` failing `Path.unlink`
+            orig_unlink = Path.unlink
+
+            def _deny_locked_c(self_path: Path, *a: object, **kw: object) -> None:
+                if self_path.name == "locked_mod.c":
+                    raise PermissionError("simulated file lock on locked_mod.c")
+                return orig_unlink(self_path, *a, **kw)  # type: ignore[arg-type]
+
+            with patch.object(Path, "unlink", _deny_locked_c):
+                with self.assertRaises(QuarantineError) as qctx:
+                    quarantine_if_dirty(zs_q, force_quarantine=True)
+                self.assertIn("Quarantine failed", str(qctx.exception))
+                self.assertIn("locked_mod.c", str(qctx.exception))
+
+                # Manifest MUST already be marked unverified/quarantined even though unlink failed!
+                m4 = load_manifest(proj4 / "build" / "manifest.json")
+                self.assertFalse(m4["modules"]["LockedMod"]["verified"])
+                self.assertEqual(m4["modules"]["LockedMod"]["status"], "quarantined")
+
+                # CLI `zsc build` also reports the quarantine failure explicitly and exits 1
+                err_io = io.StringIO()
+                with patch("sys.stderr", err_io):
+                    rc_cli = cli_main(["build", str(zs_q), "--force"])
+                self.assertEqual(rc_cli, 1)
+                self.assertIn("Quarantine failed", err_io.getvalue())
+
+            # Lean CLI path: replace `build/c/locked_mod.c` with a non-empty directory so
+            # `IO.FS.removeFile` fails deterministically cross-platform while `pathExists` stays true
+            locked_c.unlink()
+            locked_c.mkdir(parents=True)
+            (locked_c / "pin").write_text("keep", encoding="utf-8")
+            try:
+                layout4 = resolve_project_layout(zs_q)
+                ensure_lake_workspace(layout4)
+                zensin_exe4, err4 = ensure_zensin_exe(lake_bin, layout4)
+                self.assertIsNotNone(zensin_exe4, err4)
+                assert zensin_exe4 is not None
+
+                q_json = proj4 / "build" / "lean" / "qfail.json"
+                q_proc = subprocess.run(
+                    [
+                        str(zensin_exe4),
+                        "build",
+                        str(zs_q),
+                        "--project-root",
+                        str(layout4.project_root),
+                        "--workspace",
+                        str(layout4.lake_workspace_dir),
+                        "--build-dir",
+                        str(layout4.build_dir),
+                        "--proofs-dir",
+                        str(layout4.proofs_dir),
+                        "--lake",
+                        str(lake_bin),
+                        "--json-out",
+                        str(q_json),
+                    ],
+                    cwd=str(layout4.lake_workspace_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertNotEqual(q_proc.returncode, 0)
+                self.assertIn("Quarantine failed", q_proc.stderr)
+                self.assertTrue(q_json.is_file())
+                q_payload = json.loads(q_json.read_text(encoding="utf-8"))
+                self.assertFalse(q_payload["results"][0]["verified"])
+                self.assertFalse(q_payload["results"][0]["quarantined"])
+                self.assertIn("Quarantine failed", q_payload["results"][0].get("error_message") or "")
+            finally:
+                if (locked_c / "pin").is_file():
+                    (locked_c / "pin").unlink()
+                if locked_c.is_dir():
+                    locked_c.rmdir()
+
 
 if __name__ == "__main__":
     unittest.main()

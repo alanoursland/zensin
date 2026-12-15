@@ -517,7 +517,8 @@ def emit_c_via_lean_checked(
         if line_directives:
             cmd.append("--line-directives")
         if source_label:
-            cmd.extend(["--source-label", source_label.replace("\\", "/")])
+            norm_lbl = source_label.replace("\\", "/") if os.name == "nt" else source_label
+            cmd.extend(["--source-label", norm_lbl])
         proc = subprocess.run(
             cmd,
             cwd=str(layout.lake_workspace_dir),
@@ -595,28 +596,58 @@ def _gate_olean_exists(layout: ProjectLayout, module_name: str) -> bool:
     return any(p.is_file() for p in _gate_olean_candidates(layout, module_name))
 
 
+class QuarantineError(RuntimeError, OSError):
+    """Raised when a stale or unverified native artifact cannot be deleted during quarantine."""
+
+
+def _expected_target_rel_path(target_key: str, stem: str) -> Path:
+    if target_key == "c":
+        return Path("build") / "c" / f"{stem}.c"
+    if target_key == "rs":
+        return Path("build") / "rs" / f"{stem}.rs"
+    if target_key == "py":
+        return Path("build") / "py" / f"{stem}.py"
+    if target_key == "audit":
+        return Path("build") / "audit" / f"{stem}.audit.md"
+    return Path("build") / target_key / f"{stem}.{target_key}"
+
+
 def _remove_gate_oleans(layout: ProjectLayout, module_name: str) -> None:
+    errors: List[str] = []
     for p in _gate_olean_candidates(layout, module_name):
         for ext in (".olean", ".olean.server", ".olean.private", ".ilean", ".trace"):
             cand = p.with_name(f"{module_name}Gate{ext}")
-            if cand.is_file():
+            if cand.exists() or cand.is_symlink():
                 try:
                     cand.unlink()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if cand.exists() or cand.is_symlink():
+                        errors.append(
+                            f"Quarantine failed: unable to delete stale gate artifact '{cand}': {exc}"
+                        )
+    if errors:
+        raise QuarantineError("\n".join(errors))
 
 
 def _unlink_verified_outputs(layout: ProjectLayout, stem: str) -> bool:
-    """Deletes `build/c/<stem>.c` and `build/rs/<stem>.rs` immediately. Returns True if any existed."""
+    """Deletes `build/c/<stem>.c` and `build/rs/<stem>.rs` immediately.
+    Raises `QuarantineError` if any native artifact exists and cannot be removed.
+    """
     removed = False
+    errors: List[str] = []
     for rel in (Path("c") / f"{stem}.c", Path("rs") / f"{stem}.rs"):
         target = layout.build_dir / rel
-        if target.is_file():
+        if target.exists() or target.is_symlink():
             try:
                 target.unlink()
                 removed = True
-            except OSError:
-                pass
+            except OSError as exc:
+                if target.exists() or target.is_symlink():
+                    errors.append(
+                        f"Quarantine failed: unable to delete stale native artifact '{target}': {exc}"
+                    )
+    if errors:
+        raise QuarantineError("\n".join(errors))
     return removed
 
 
@@ -726,37 +757,59 @@ def quarantine_if_dirty(
         else None
     )
     comp_hash = compute_compiler_hash()
+    rel_src = _rel_posix(resolved_src, layout.project_root)
 
     dirty = (
         force_quarantine
         or entry is None
         or not entry.get("verified", False)
         or entry.get("compiler_hash") != comp_hash
+        or entry.get("source_path") != rel_src
         or entry.get("source_sha256") != src_sha
         or entry.get("proof_sha256") != proof_sha
     )
 
     if not dirty and entry is not None:
-        # Also verify emitted `.c` / `.rs` on disk were not hand-edited!
+        # Also verify emitted `.c` / `.rs` on disk match expected stem paths and were not hand-edited!
         for tkey in ("c", "rs"):
             tinfo = entry.get("emitted_targets", {}).get(tkey)
             if tinfo:
+                expected_rel = _expected_target_rel_path(tkey, stem).as_posix()
                 tpath = layout.project_root / tinfo["path"]
-                if tpath.is_file() and sha256_file(tpath) != tinfo.get("sha256"):
+                if (
+                    tinfo.get("path") != expected_rel
+                    or (tpath.is_file() and sha256_file(tpath) != tinfo.get("sha256"))
+                ):
                     dirty = True
                     break
 
     if not dirty:
         return False
 
-    unlinked = _unlink_verified_outputs(layout, stem)
-    if entry is not None and (entry.get("verified") or unlinked):
+    stems_to_unlink: List[str] = [stem]
+    if isinstance(entry, dict) and entry.get("source_path"):
+        prev_stem = Path(str(entry["source_path"])).stem
+        if prev_stem and prev_stem not in stems_to_unlink:
+            stems_to_unlink.append(prev_stem)
+
+    unlink_errors: List[str] = []
+    unlinked = False
+    for st in stems_to_unlink:
+        try:
+            unlinked = _unlink_verified_outputs(layout, st) or unlinked
+        except QuarantineError as exc:
+            unlink_errors.append(str(exc))
+
+    if entry is not None and (entry.get("verified") or unlinked or unlink_errors):
         entry["verified"] = False
         entry["status"] = "quarantined"
         entry["emitted_targets"] = {
             k: v for k, v in entry.get("emitted_targets", {}).items() if k not in ("c", "rs")
         }
         save_manifest(layout.manifest_path, manifest)
+
+    if unlink_errors:
+        raise QuarantineError("\n".join(unlink_errors))
     return True
 
 
@@ -867,15 +920,25 @@ def discover_default_sources(root_dir: Path) -> List[Path]:
     return sorted(resolved.glob("*.zs"))
 
 
-def _canonical_source_id(p: Path) -> str:
-    """Case-preserving physical file identity (`os.path.realpath` / `GetFinalPathNameByHandleW`).
-    Never lowercases file or directory components (only normalizes a Windows drive letter prefix)
-    so distinct files on case-sensitive filesystems (`foo.zs` vs `Foo.zs`) never collide in dedup.
+def _normalize_platform_path_str(raw_path: str, *, is_windows: Optional[bool] = None) -> str:
+    """Normalizes path separators and drive-letter casing ONLY on Windows (`is_windows=True`).
+    On POSIX (`is_windows=False`), literal backslashes are valid filename characters and are
+    preserved verbatim without conflating `a\\b.zs` and `a/b.zs`.
     """
-    rp = str(p.resolve()).replace("\\", "/")
-    if os.name == "nt" and len(rp) >= 3 and rp[1:3] == ":/" and "a" <= rp[0] <= "z":
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if not win:
+        return raw_path
+    rp = raw_path.replace("\\", "/")
+    if len(rp) >= 3 and rp[1:3] == ":/" and "a" <= rp[0] <= "z":
         return rp[0].upper() + rp[1:]
     return rp
+
+
+def _canonical_source_id(p: Path) -> str:
+    """Case-preserving physical file identity (`os.path.realpath` / `GetFinalPathNameByHandleW`).
+    Never lowercases file or directory components and only normalizes `\\` separators on Windows.
+    """
+    return _normalize_platform_path_str(str(p.resolve()))
 
 
 def expand_source_inputs(inputs: Sequence[Path], cwd: Path) -> List[Path]:
@@ -985,6 +1048,60 @@ def build_project(
     )
 
 
+def _quarantine_colliding_sources_in_manifest(
+    layout: ProjectLayout,
+    manifest: Dict[str, Any],
+    colliding_paths: Sequence[Path],
+) -> None:
+    """Unlinks native outputs AND invalidates `manifest.json` entries (`verified = False`,
+    `status = "quarantined"`, `emitted_targets = {}`) for all colliding source files before
+    raising a collision error, ensuring `manifest.json` never retains `verified: true` for
+    deleted artifacts.
+    """
+    stems_to_unlink: List[str] = []
+    target_mod_lowers = {to_lean_module_name(cp.stem).lower() for cp in colliding_paths}
+    target_stem_lowers = {cp.stem.lower() for cp in colliding_paths}
+    for cp in colliding_paths:
+        if cp.stem not in stems_to_unlink:
+            stems_to_unlink.append(cp.stem)
+
+    manifest_dirty = False
+    modules_map = manifest.setdefault("modules", {})
+    for existing_mod, existing_entry in list(modules_map.items()):
+        if not isinstance(existing_entry, dict):
+            continue
+        rec_src = str(existing_entry.get("source_path") or "")
+        rec_stem = Path(rec_src).stem if rec_src else ""
+        if (
+            existing_mod.lower() in target_mod_lowers
+            or (rec_stem and rec_stem.lower() in target_stem_lowers)
+        ):
+            if rec_stem and rec_stem not in stems_to_unlink:
+                stems_to_unlink.append(rec_stem)
+            if (
+                existing_entry.get("verified")
+                or existing_entry.get("status") != "quarantined"
+                or existing_entry.get("emitted_targets")
+            ):
+                existing_entry["verified"] = False
+                existing_entry["status"] = "quarantined"
+                existing_entry["emitted_targets"] = {}
+                manifest_dirty = True
+
+    unlink_errors: List[str] = []
+    for st in stems_to_unlink:
+        try:
+            _unlink_verified_outputs(layout, st)
+        except QuarantineError as exc:
+            unlink_errors.append(str(exc))
+
+    if manifest_dirty or layout.manifest_path.is_file():
+        save_manifest(layout.manifest_path, manifest)
+
+    if unlink_errors:
+        raise QuarantineError("\n".join(unlink_errors))
+
+
 def _build_single_layout_group(
     layout: ProjectLayout,
     resolved_sources: Sequence[Path],
@@ -1005,18 +1122,25 @@ def _build_single_layout_group(
     # Invalidate & quarantine ANY module in `manifest.json` built with an older `compiler_hash`,
     # even during partial `zsc build <single_file.zs>` invocations!
     stale_compiler_invalidated = False
+    stale_unlink_errors: List[str] = []
     for existing_mod, existing_entry in list(manifest.get("modules", {}).items()):
         if isinstance(existing_entry, dict) and existing_entry.get("compiler_hash") != comp_hash:
             src_rel = existing_entry.get("source_path") or existing_mod
             existing_stem = Path(src_rel).stem
-            _unlink_verified_outputs(layout, existing_stem)
             if existing_entry.get("verified") or existing_entry.get("emitted_targets"):
                 existing_entry["verified"] = False
                 existing_entry["status"] = "quarantined"
                 existing_entry["emitted_targets"] = {}
                 stale_compiler_invalidated = True
+            try:
+                _unlink_verified_outputs(layout, existing_stem)
+            except QuarantineError as qexc:
+                stale_unlink_errors.append(str(qexc))
+                stale_compiler_invalidated = True
     if stale_compiler_invalidated:
         save_manifest(layout.manifest_path, manifest)
+    if stale_unlink_errors:
+        raise QuarantineError("\n".join(stale_unlink_errors))
 
     # Detect duplicate module names or case-insensitive stem/module collisions within the same project build
     seen_mods: Dict[str, Path] = {}
@@ -1026,23 +1150,20 @@ def _build_single_layout_group(
         sp_cid = _canonical_source_id(sp)
         mname = to_lean_module_name(sp.stem)
         if mname in seen_mods and _canonical_source_id(seen_mods[mname]) != sp_cid:
-            _unlink_verified_outputs(layout, seen_mods[mname].stem)
-            _unlink_verified_outputs(layout, sp.stem)
+            _quarantine_colliding_sources_in_manifest(layout, manifest, [seen_mods[mname], sp])
             raise ValueError(
                 f"Module name collision '{mname}' between '{seen_mods[mname]}' and '{sp}'."
             )
         low_stem = sp.stem.lower()
         if low_stem in seen_stems and _canonical_source_id(seen_stems[low_stem]) != sp_cid:
-            _unlink_verified_outputs(layout, seen_stems[low_stem].stem)
-            _unlink_verified_outputs(layout, sp.stem)
+            _quarantine_colliding_sources_in_manifest(layout, manifest, [seen_stems[low_stem], sp])
             raise ValueError(
                 f"Output stem collision '{sp.stem}' between '{seen_stems[low_stem]}' and '{sp}'."
             )
         low_mod = mname.lower()
         if low_mod in seen_mods_lower and _canonical_source_id(seen_mods_lower[low_mod][1]) != sp_cid:
             prev_mod, prev_sp = seen_mods_lower[low_mod]
-            _unlink_verified_outputs(layout, prev_sp.stem)
-            _unlink_verified_outputs(layout, sp.stem)
+            _quarantine_colliding_sources_in_manifest(layout, manifest, [prev_sp, sp])
             raise ValueError(
                 f"Case-insensitive module name collision ('{prev_mod}' vs '{mname}') between '{prev_sp}' and '{sp}'."
             )
@@ -1062,9 +1183,26 @@ def _build_single_layout_group(
         proof_cand = layout.proofs_dir / f"{mod_name}.lean"
         has_proof = proof_cand.is_file()
         proof_path = proof_cand if has_proof else None
+        rel_src = _rel_posix(sp, layout.project_root)
+        prev = manifest.get("modules", {}).get(mod_name)
 
         if not sp.is_file():
+            manifest.setdefault("modules", {})[mod_name] = {
+                "source_path": rel_src,
+                "source_sha256": "",
+                "proof_path": _rel_posix(proof_cand, layout.project_root) if has_proof else None,
+                "proof_sha256": None,
+                "gate_module": gate_mod,
+                "verified": False,
+                "status": "quarantined",
+                "emitted_targets": {},
+            }
+            save_manifest(layout.manifest_path, manifest)
             _unlink_verified_outputs(layout, stem)
+            if isinstance(prev, dict) and prev.get("source_path"):
+                prev_stem = Path(str(prev["source_path"])).stem
+                if prev_stem and prev_stem != stem:
+                    _unlink_verified_outputs(layout, prev_stem)
             results_by_mod[mod_name] = ModuleBuildResult(
                 module_name=mod_name,
                 stem=stem,
@@ -1091,14 +1229,14 @@ def _build_single_layout_group(
             )
         else:
             proof_sha = None
-        prev = manifest.get("modules", {}).get(mod_name)
 
-        # 1. Check cache hit BEFORE touching outputs (strictly per-module compiler_hash & ABI flags!)
+        # 1. Check cache hit BEFORE touching outputs (strictly binding source_path, per-module compiler_hash & ABI flags!)
         is_cached = (
             not force
             and prev is not None
             and prev.get("verified") is True
             and prev.get("compiler_hash") == comp_hash
+            and prev.get("source_path") == rel_src
             and prev.get("source_sha256") == src_sha
             and prev.get("proof_sha256") == proof_sha
             and prev.get("line_directives") == line_directives
@@ -1112,7 +1250,8 @@ def _build_single_layout_group(
             cached_paths: Dict[str, Path] = {}
             for tk in target_set:
                 tinfo = emitted_prev.get(tk)
-                if not tinfo:
+                expected_rel = _expected_target_rel_path(tk, stem).as_posix()
+                if not tinfo or tinfo.get("path") != expected_rel:
                     is_cached = False
                     break
                 tp = layout.project_root / tinfo["path"]
@@ -1141,15 +1280,10 @@ def _build_single_layout_group(
                 )
                 continue
 
-        # 2. HARD QUARANTINE: immediately unlink `build/c/<stem>.c` and `build/rs/<stem>.rs`
-        #    (plus any previous stem recorded under `mod_name` if a colliding file replaced it!)
-        was_unlinked = _unlink_verified_outputs(layout, stem)
-        if isinstance(prev, dict) and prev.get("source_path"):
-            prev_stem = Path(str(prev["source_path"])).stem
-            if prev_stem and prev_stem != stem:
-                was_unlinked = _unlink_verified_outputs(layout, prev_stem) or was_unlinked
+        # 2. HARD QUARANTINE: persist quarantined manifest entry FIRST, then delete `build/c/<stem>.c`
+        #    and `build/rs/<stem>.rs` (plus any previous stem recorded under `mod_name` on rename/collision!)
         manifest.setdefault("modules", {})[mod_name] = {
-            "source_path": _rel_posix(sp, layout.project_root),
+            "source_path": rel_src,
             "source_sha256": src_sha,
             "proof_path": _rel_posix(proof_cand, layout.project_root) if has_proof else None,
             "proof_sha256": proof_sha,
@@ -1160,8 +1294,13 @@ def _build_single_layout_group(
         }
         save_manifest(layout.manifest_path, manifest)
 
+        was_unlinked = _unlink_verified_outputs(layout, stem)
+        if isinstance(prev, dict) and prev.get("source_path"):
+            prev_stem = Path(str(prev["source_path"])).stem
+            if prev_stem and prev_stem != stem:
+                was_unlinked = _unlink_verified_outputs(layout, prev_stem) or was_unlinked
+
         # 3. Stage `.zs` input for Lean-hosted `lake exe zensin build` (expanding `.zsg` macros if needed)
-        rel_src = _rel_posix(sp, layout.project_root)
         stage_input_path = sp
         if sp.suffix.lower() == ".zsg":
             try:
@@ -1328,7 +1467,7 @@ def _build_single_layout_group(
                     if not bool(item.get("verified", False)):
                         _unlink_verified_outputs(layout, res.stem)
                         res.verified = False
-                        res.quarantined = True
+                        res.quarantined = bool(item.get("quarantined", True))
                         res.error_message = str(item.get("error_message") or cli_out)
                         continue
 
