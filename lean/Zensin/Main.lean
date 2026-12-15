@@ -1119,12 +1119,15 @@ partial def loadZsModuleRec
             | .error depErr => return .error depErr
             | .ok (depNode, stNext) =>
                 curSt := stNext
-                -- Append all transitive ancestors of `depNode` in topological order, then `depNode`
-                for ancCid in curSt.topoOrder do
-                  if let some ancNode := assocFind? curSt.loaded ancCid then
-                    if depNode.depModuleNames.contains ancNode.moduleName &&
-                       !transDeps.any (fun n => n.canonId == ancNode.canonId) then
-                      transDeps := transDeps ++ [ancNode]
+                -- Preserve this dependency's own import order. The graph-wide
+                -- order depends on which other roots were built in this batch.
+                for ancName in depNode.depModuleNames do
+                  let some (ancCid, _) := assocFind? curSt.seenByMod ancName
+                    | return .error s!"Missing transitive import {ancName} of {depNode.moduleName}"
+                  let some ancNode := assocFind? curSt.loaded ancCid
+                    | return .error s!"Unloaded transitive import {ancName} of {depNode.moduleName}"
+                  if !transDeps.any (fun n => n.canonId == ancCid) then
+                    transDeps := transDeps ++ [ancNode]
                 if !transDeps.any (fun n => n.canonId == depNode.canonId) then
                   transDeps := transDeps ++ [depNode]
 

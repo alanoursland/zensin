@@ -1,0 +1,43 @@
+name: Compiled Zensin LSP
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  stdio:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Set up elan
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-pc-windows-msvc.zip'
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/elan.zip"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/elan.zip" -DestinationPath "$env:RUNNER_TEMP/elan"
+          & "$env:RUNNER_TEMP/elan/elan-init.exe" -y --default-toolchain none
+          "$env:USERPROFILE\.elan\bin" >> $env:GITHUB_PATH
+      - name: Build and test the native and WASI servers
+        shell: pwsh
+        run: |
+          elan toolchain install (Get-Content -Raw lean-toolchain).Trim()
+          lake --version
+          gcc --version
+          python -X utf8 -m unittest discover -s tests -p test_compiled_lsp.py -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zensin-lsp
+          path: |
+            build/lsp/zensin-lsp.exe
+            build/lsp/zensin-lsp.wasm
+            build/lsp/verified.json
+            editors/vscode-zensin/scripts/wasm_stdio.cjs
+          if-no-files-found: error

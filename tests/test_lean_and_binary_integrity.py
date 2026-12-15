@@ -54,6 +54,11 @@ GENERATED_MAPPING = (
     ("examples/microkernel_boot.zs", "MicrokernelBoot"),
     ("examples/rv64_kernel.zs", "Rv64Kernel"),
     ("editors/vscode-zensin/lsp_tokens.zs", "LspTokens"),
+    ("editors/vscode-zensin/lsp_literals.zs", "LspLiterals"),
+    ("editors/vscode-zensin/lsp_wire.zs", "LspWire"),
+    ("editors/vscode-zensin/lsp_json.zs", "LspJson"),
+    ("editors/vscode-zensin/lsp_documents.zs", "LspDocuments"),
+    ("editors/vscode-zensin/lsp_server.zs", "LspServer"),
 )
 
 LEAN_BUILTINS = {
@@ -531,6 +536,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "CfiGlitchGuard",
             "MicrokernelBoot",
             "Rv64Kernel",
+            "LspServer",
         ]
         build_targets = ["Zensin", *[f"+{m}" for m in proof_mods], *[f"+{g}" for g in gate_mods]]
 
@@ -629,6 +635,15 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Proofs.MicrokernelBoot.end_to_end_verified_syscall_ipc_rendezvous",
             "Proofs.Rv64Kernel.dispatch_after_single_flip",
             "Proofs.Rv64Kernel.dispatch_double_flip_fails_closed",
+            "Proofs.LspServer.tick_decreases",
+            "Proofs.LspServer.step_decreases",
+            "Proofs.LspServer.well_founded",
+            "Proofs.LspServer.bounded_trace",
+            "Proofs.LspServer.retry_consumes_input",
+            "Proofs.LspServer.stream_bound",
+            "Proofs.LspServer.writer_safe",
+            "Proofs.LspServer.packet_read_total",
+            "Proofs.LspServer.decoded_write_isolated",
         )
         module_gates = tuple(f"{g}.verified_module" for g in gate_mods)
         all_targets = core_pure_theorems + authored_theorems + module_gates

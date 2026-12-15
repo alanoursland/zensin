@@ -192,7 +192,7 @@ export async function hasUsableLeanToolchain(
 async function resolveServerCommand(
   extensionPath: string,
   workspaceRoot: string | undefined
-): Promise<{ command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; pythonMissing: boolean }> {
+): Promise<{ command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; pythonMissing: boolean; standalone?: boolean }> {
   const cfg = vscode.workspace.getConfiguration("zensin");
   const custom = cfg.get<string[]>("server.command", []);
 
@@ -213,7 +213,18 @@ async function resolveServerCommand(
   };
 
   if (custom.length > 0) {
-    return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot, env, pythonMissing: false };
+    const standalone = /^zensin-lsp(\.exe)?$/i.test(path.basename(custom[0])) ||
+      custom.some(arg => path.basename(arg) === "wasm_stdio.cjs");
+    return { command: custom[0], args: custom.slice(1), cwd: workspaceRoot, env, pythonMissing: false, standalone };
+  }
+  if (cfg.get<string>("server.mode", "proving") === "standalone") {
+    const wasm = path.join(bundledDir, "zensin-lsp.wasm");
+    const host = path.join(bundledDir, "wasm_stdio.cjs");
+    if (!fs.existsSync(wasm) || !fs.existsSync(host)) {
+      throw new Error("Standalone server missing. Run scripts/build_lsp.py before packaging.");
+    }
+    return { command: process.execPath, args: ["--no-warnings", host, wasm],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, pythonMissing: false, standalone: true };
   }
   const pyCmd = await findPythonExecutable();
   if (!pyCmd) {
@@ -265,7 +276,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }
 
   // Non-blocking async background check for a usable Lean 4 toolchain:
-  void checkAndPromptLeanToolchain(cfg, wsFolder, context.extensionPath);
+  if (!srv.standalone) void checkAndPromptLeanToolchain(cfg, wsFolder, context.extensionPath);
 
   const serverOptions: ServerOptions = {
     command: srv.command,
@@ -286,6 +297,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   };
 
   client = new LanguageClient("zensinLsp", "Zensin Proving Language Server", serverOptions, clientOptions);
+
+  if (srv.standalone) {
+    // This mode has no filesystem, compiler service or proof-writing commands.
+    await client.start();
+    return;
+  }
 
   const auditTree = new ZensinAuditTreeProvider(() => client);
   const cPreview = new VerifiedCPreviewProvider();

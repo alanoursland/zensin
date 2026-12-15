@@ -192,13 +192,19 @@
     "configuration": {
       "title": "Zensin",
       "properties": {
+        "zensin.server.mode": {
+          "type": "string",
+          "enum": ["proving", "standalone"],
+          "default": "proving",
+          "description": "Use the Python and Lean proving tools or the standalone Zensin WASI editor server. Reload after changing."
+        },
         "zensin.server.command": {
           "type": "array",
           "items": {
             "type": "string"
           },
           "default": [],
-          "description": "Command array to start the Zensin stdio LSP server. Empty auto-selects `py -m zsc lsp --stdio` / `python3 -m zsc lsp --stdio` (swappable to `[\"lake\", \"exe\", \"zsc-lsp\", \"--stdio\"]`)."
+          "description": "Override the selected server with a command array, for example the absolute path to zensin-lsp.exe."
         },
         "zensin.lean.workspacePath": {
           "type": "string",

@@ -1,6 +1,6 @@
 // Verified Zensin LSP 3.17 Semantic-Token & Authority-Boundary Engine (`lsp_tokens.zs`)
 // Dogfoods Zensin inside its own VS Code / LSP plugin:
-//   - Proven 100% UB-free and bounds-safe by the Lean 4 kernel (`LspTokensProofs.lean`)
+//   - Proven 100% UB-free and bounds-safe by the Lean 4 kernel (`Gate.LspTokensGate`)
 //   - Classifies contract gates (`must`, `where`, `invariant`, `pred`), hardware trust
 //     boundaries (`ext`, `mem`), `#`/`@` reference sigils, `UpperCamel` refinement types,
 //     `ALL_CAPS` constants, function call sites, numbers, and comments
@@ -167,6 +167,13 @@ fn emit_lsp_token(
     }
 }
 
+// The server supplies UTF-16 code units. Guard every load, including
+// lookahead and repeated loop tests, independently of the caller's cursor.
+fn lsp_unit(pos: u64) -> u64 {
+    if pos < LSP_SRC_CAP { return lsp_src[pos] }
+    return 0
+}
+
 fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
     let i: u64 = 0
     let line: u64 = 0
@@ -177,9 +184,11 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
     // Tracks whether the previous keyword introduces a declaration name (`fn`, `pred`, `const`, `mem`, `let`)
     let expect_decl_name: u64 = 0
 
-    while i < src_len invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
-        must(i < LSP_SRC_CAP)
-        let ch = lsp_src[i]
+    let ticks1 = 65536
+    while (ticks1 > 0) && (i < src_len) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+        ticks1 = ticks1 - 1
+        if i >= LSP_SRC_CAP { return tok_count * 5 }
+        let ch = lsp_src[i & 65535]
 
         if ch == 10 {
             line = line + 1
@@ -187,10 +196,10 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
             i = i + 1
         } else if ch == 13 {
             i = i + 1
-        } else if (ch == 32) || (ch == 9) {
+        } else if (ch == 32) || (ch == 9) || (ch >= 128) {
             col = col + 1
             i = i + 1
-        } else if (ch == 47) && ((i + 1) < src_len) && (lsp_src[i + 1] == 47) {
+        } else if (ch == 47) && ((i + 1) < src_len) && (lsp_src[(i + 1) & 65535] == 47) {
             // Single-line comment `// ...`
             let start_col = col
             let start_i = i
@@ -198,14 +207,16 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
             must(after_slashes <= src_len)
             i = after_slashes
             col = col + 2
-            while (i < src_len) && (lsp_src[i] != 10) && (lsp_src[i] != 13) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+            let ticks2 = 65536
+            while (ticks2 > 0) && ((i < src_len) && (lsp_src[i & 65535] != 10) && (lsp_src[i & 65535] != 13)) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                ticks2 = ticks2 - 1
                 i = i + 1
                 col = col + 1
             }
             if i >= start_i {
                 emit_lsp_token(#tok_count, #prev_line, #prev_col, line, start_col, i - start_i, ST_COMMENT, MOD_NONE)
             }
-        } else if (ch == 47) && ((i + 1) < src_len) && (lsp_src[i + 1] == 42) {
+        } else if (ch == 47) && ((i + 1) < src_len) && (lsp_src[(i + 1) & 65535] == 42) {
             // Nestable block comment `/* ... */` (emitted as per-line ST_COMMENT spans!)
             let depth: u64 = 1
             let seg_col = col
@@ -214,8 +225,10 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
             must(after_open <= src_len)
             i = after_open
             col = col + 2
-            while (i < src_len) && (depth > 0) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
-                let bc = lsp_src[i]
+            let ticks3 = 65536
+            while (ticks3 > 0) && ((i < src_len) && (depth > 0)) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                ticks3 = ticks3 - 1
+                let bc = lsp_src[i & 65535]
                 if bc == 10 {
                     if seg_len > 0 {
                         emit_lsp_token(#tok_count, #prev_line, #prev_col, line, seg_col, seg_len, ST_COMMENT, MOD_NONE)
@@ -227,14 +240,14 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
                     i = i + 1
                 } else if bc == 13 {
                     i = i + 1
-                } else if (bc == 47) && ((i + 1) < src_len) && (lsp_src[i + 1] == 42) {
+                } else if (bc == 47) && ((i + 1) < src_len) && (lsp_src[(i + 1) & 65535] == 42) {
                     depth = depth + 1
                     let next_open = i + 2
                     must(next_open <= src_len)
                     i = next_open
                     col = col + 2
                     seg_len = seg_len + 2
-                } else if (bc == 42) && ((i + 1) < src_len) && (lsp_src[i + 1] == 47) {
+                } else if (bc == 42) && ((i + 1) < src_len) && (lsp_src[(i + 1) & 65535] == 47) {
                     depth = depth - 1
                     let next_close = i + 2
                     must(next_close <= src_len)
@@ -254,26 +267,32 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
             // Numeric literal (`0x...`, `0b...`, or decimal)
             let start_col = col
             let start_i = i
-            if (ch == 48) && ((i + 1) < src_len) && ((lsp_src[i + 1] == 120) || (lsp_src[i + 1] == 88)) {
+            if (ch == 48) && ((i + 1) < src_len) && ((lsp_src[(i + 1) & 65535] == 120) || (lsp_src[(i + 1) & 65535] == 88)) {
                 let hex_i = i + 2
                 must(hex_i <= src_len)
                 i = hex_i
                 col = col + 2
-                while (i < src_len) && is_hex_or_underscore(lsp_src[i]) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                let ticks4 = 65536
+                while (ticks4 > 0) && ((i < src_len) && is_hex_or_underscore(lsp_src[i & 65535])) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                    ticks4 = ticks4 - 1
                     i = i + 1
                     col = col + 1
                 }
-            } else if (ch == 48) && ((i + 1) < src_len) && ((lsp_src[i + 1] == 98) || (lsp_src[i + 1] == 66)) {
+            } else if (ch == 48) && ((i + 1) < src_len) && ((lsp_src[(i + 1) & 65535] == 98) || (lsp_src[(i + 1) & 65535] == 66)) {
                 let bin_i = i + 2
                 must(bin_i <= src_len)
                 i = bin_i
                 col = col + 2
-                while (i < src_len) && is_bin_or_underscore(lsp_src[i]) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                let ticks5 = 65536
+                while (ticks5 > 0) && ((i < src_len) && is_bin_or_underscore(lsp_src[i & 65535])) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                    ticks5 = ticks5 - 1
                     i = i + 1
                     col = col + 1
                 }
             } else {
-                while (i < src_len) && (is_digit(lsp_src[i]) || (lsp_src[i] == 95)) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                let ticks6 = 65536
+                while (ticks6 > 0) && ((i < src_len) && (is_digit(lsp_src[i & 65535]) || (lsp_src[i & 65535] == 95))) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                    ticks6 = ticks6 - 1
                     i = i + 1
                     col = col + 1
                 }
@@ -291,8 +310,10 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
             let has_lower: bool = false
             let last_ch: u64 = ch
 
-            while (i < src_len) && is_alnum_or_underscore(lsp_src[i]) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
-                let ic = lsp_src[i]
+            let ticks7 = 65536
+            while (ticks7 > 0) && ((i < src_len) && is_alnum_or_underscore(lsp_src[i & 65535])) invariant (i <= src_len, src_len <= LSP_SRC_CAP) {
+                ticks7 = ticks7 - 1
+                let ic = lsp_src[i & 65535]
                 if is_lower(ic) {
                     has_lower = true
                 }
@@ -344,7 +365,7 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
                     // `ALL_CAPS` constant (e.g. `RAM_BASE`, `CAP_MAGIC`)
                     tok_type = ST_VARIABLE
                     tok_mods = tok_mods | MOD_READONLY
-                } else if (i < src_len) && (lsp_src[i] == 40) {
+                } else if (i < src_len) && (lsp_src[i & 65535] == 40) {
                     // Followed immediately by '(' -> function declaration or direct call!
                     tok_type = ST_FUNCTION
                 }
@@ -356,7 +377,7 @@ fn scan_semantic_tokens(src_len: ValidLspSrcLen) -> (data_words: u64) {
             // Operators, `#`/`@` reference sigils, or structural delimiters
             expect_decl_name = 0
             if (i + 1) < src_len {
-                if is_two_char_op(ch, lsp_src[i + 1]) {
+                if is_two_char_op(ch, lsp_src[(i + 1) & 65535]) {
                     emit_lsp_token(#tok_count, #prev_line, #prev_col, line, col, 2, ST_OPERATOR, MOD_NONE)
                     i = i + 2
                     col = col + 2

@@ -1080,9 +1080,8 @@ def discover_default_sources(root_dir: Path) -> List[Path]:
             for p in sorted((resolved / "examples").glob("*.zs"))
             if p.name != "cve_wraparound_demo.zs"
         ]
-        dogfood = resolved / "editors" / "vscode-zensin" / "lsp_tokens.zs"
-        if dogfood.is_file():
-            sources.append(dogfood)
+        editor = resolved / "editors" / "vscode-zensin"
+        sources.extend(sorted(editor.glob("lsp_*.zs")))
         return sources
 
     src_dir = resolved / "src"
