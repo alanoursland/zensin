@@ -24,6 +24,7 @@ from .ast_nodes import (
     FnType,
     Ident,
     IfStmt,
+    ImportDecl,
     IndexExpr,
     IntLit,
     LetStmt,
@@ -198,8 +199,17 @@ def format_decl(d: TopDecl) -> str:
     raise TypeError(f"Unknown TopDecl: {d!r}")
 
 
+def format_import(imp: ImportDecl) -> str:
+    return f"import {imp.module_name}"
+
+
 def print_program(prog: Program) -> str:
-    return "\n\n".join(format_decl(d) for d in prog.decls) + ("\n" if prog.decls else "")
+    sections: List[str] = []
+    if prog.imports:
+        sections.append("\n".join(format_import(imp) for imp in prog.imports))
+    for d in prog.decls:
+        sections.append(format_decl(d))
+    return ("\n\n".join(sections) + "\n") if sections else ""
 
 
 # ---------------------------------------------------------------------------
@@ -398,10 +408,24 @@ class _CommentWeavingPrinter:
 
     def render(self) -> str:
         out: List[str] = []
+        for idx, imp in enumerate(self.prog.imports):
+            self._flush_standalone_up_to(
+                imp.span.line,
+                indent=0,
+                out=out,
+                allow_leading_blank=(idx > 0 or bool(out)),
+            )
+            out.append(f"import {imp.module_name}{self._take_eol(imp.span.line)}")
+
         for idx, d in enumerate(self.prog.decls):
-            if idx > 0 and out and out[-1] != "":
+            if (idx > 0 or self.prog.imports) and out and out[-1] != "":
                 out.append("")
-            self._flush_standalone_up_to(d.span.line, indent=0, out=out, allow_leading_blank=(idx > 0 or bool(out)))
+            self._flush_standalone_up_to(
+                d.span.line,
+                indent=0,
+                out=out,
+                allow_leading_blank=(idx > 0 or bool(out)),
+            )
             self._emit_decl(d, out)
 
         # Flush any trailing EOF comments

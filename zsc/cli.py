@@ -195,7 +195,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stdout.write(format_source_preserving_comments(src_text))
             return 0
 
-        checked = analyze(prog)
+        checked = analyze(prog, source_path=args.source.resolve())
 
         if args.cmd == "check":
             total_obs = sum(len(c.obligations) for c in checked.fn_contracts.values())

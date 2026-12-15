@@ -85,15 +85,17 @@ class CEmitter:
         self.gate_module = gate_module
         self.fn_ptr_typedefs: Dict[FnType, str] = {}
         self.type_ids: Dict[str, int] = {"u64": 1, "Word": 1, "bool": 2}
+        self._active_source_label: Optional[str] = self.source_label
         self._tmp_counter = 0
         next_tid = 3
         for p_name in checked.preds:
             self.type_ids[p_name] = next_tid
             next_tid += 1
 
-    def _line_dir(self, line: int) -> Optional[str]:
-        if self.line_directives and self.source_label and line > 0:
-            escaped = self.source_label.replace('"', '\\"')
+    def _line_dir(self, line: int, label_override: Optional[str] = None) -> Optional[str]:
+        lbl = label_override or self._active_source_label or self.source_label
+        if self.line_directives and lbl and line > 0:
+            escaped = lbl.replace("\\", "/").replace('"', '\\"')
             return f'#line {line} "{escaped}"'
         return None
 
@@ -130,13 +132,13 @@ class CEmitter:
         # Constants & contiguous memory regions
         for d in self.checked.program.decls:
             if isinstance(d, ConstDecl):
-                ld = self._line_dir(d.span.line)
+                ld = self._line_dir(d.span.line, self.checked.decl_source_files.get(d.name))
                 if ld:
                     parts.append(ld)
                 ct = self._c_type(self.checked.consts[d.name][0])
                 parts.append(f"static const {ct} ZS_UNUSED {d.name} = {self._emit_expr(d.value)};")
             elif isinstance(d, MemDecl):
-                ld = self._line_dir(d.span.line)
+                ld = self._line_dir(d.span.line, self.checked.decl_source_files.get(d.name))
                 if ld:
                     parts.append(ld)
                 et = self._c_type(d.elem_type)
@@ -212,14 +214,20 @@ class CEmitter:
     def _emit_fn(self, fn: FnDecl) -> str:
         self._tmp_counter = 0
         c = self.checked.fn_contracts[fn.name]
-        lines: List[str] = []
-        ld = self._line_dir(fn.span.line)
-        if ld:
-            lines.append(ld)
-        lines.append(f"{self._fn_proto(c)} {{")
-        lines.extend(self._emit_stmts(fn.body, c, indent=1))
-        lines.append("}")
-        return "\n".join(lines)
+        prev_lbl = self._active_source_label
+        if c.source_file:
+            self._active_source_label = c.source_file.replace("\\", "/")
+        try:
+            lines: List[str] = []
+            ld = self._line_dir(fn.span.line)
+            if ld:
+                lines.append(ld)
+            lines.append(f"{self._fn_proto(c)} {{")
+            lines.extend(self._emit_stmts(fn.body, c, indent=1))
+            lines.append("}")
+            return "\n".join(lines)
+        finally:
+            self._active_source_label = prev_lbl
 
     @staticmethod
     def _expr_has_call(expr: Expr) -> bool:

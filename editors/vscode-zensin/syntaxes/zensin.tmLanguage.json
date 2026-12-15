@@ -59,6 +59,17 @@
     "declarations": {
       "patterns": [
         {
+          "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.zensin"
+            },
+            "2": {
+              "name": "entity.name.namespace.zensin"
+            }
+          }
+        },
+        {
           "match": "\\b(ext)\\s+(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
             "1": {
@@ -149,7 +160,7 @@
       "patterns": [
         {
           "name": "keyword.control.zensin",
-          "match": "\\b(if|else|while|return)\\b"
+          "match": "\\b(import|if|else|while|return)\\b"
         },
         {
           "name": "keyword.declaration.zensin",

@@ -242,6 +242,43 @@ partial def stmtsDirectCallees (stmts : List ZsStmt) : List String :=
       | _ => acc)
     []
 
+partial def calledOrRefFns (checked : CheckedZsProgram) (expr : ZsExpr) : List String :=
+  match expr with
+  | .intLit _ _ _ | .boolLit _ _ | .ident _ _ => []
+  | .unary op operand _ =>
+      let base :=
+        match op, operand with
+        | "#", .ident name _ =>
+            if assocContains checked.fnContracts name then [name] else []
+        | _, _ => []
+      strSetUnion base (calledOrRefFns checked operand)
+  | .binary _ l r _ => strSetUnion (calledOrRefFns checked l) (calledOrRefFns checked r)
+  | .index _ idx _ => calledOrRefFns checked idx
+  | .call callee args _ =>
+      let base :=
+        match callee with
+        | .ident cname _ => [cname]
+        | _ => calledOrRefFns checked callee
+      args.foldl (fun acc a => strSetUnion acc (calledOrRefFns checked a)) base
+
+partial def stmtsCalleesOrFnRefs (checked : CheckedZsProgram) (stmts : List ZsStmt) : List String :=
+  stmts.foldl
+    (fun acc st =>
+      match st with
+      | .letStmt _ _ (some initE) _ => strSetUnion acc (calledOrRefFns checked initE)
+      | .assignStmt t v _ => strSetUnion acc (strSetUnion (calledOrRefFns checked t) (calledOrRefFns checked v))
+      | .mustStmt e _ _ _ => strSetUnion acc (calledOrRefFns checked e)
+      | .exprStmt e _ => strSetUnion acc (calledOrRefFns checked e)
+      | .returnStmt (some v) _ => strSetUnion acc (calledOrRefFns checked v)
+      | .ifStmt cond tB eB _ =>
+          strSetUnion acc
+            (strSetUnion (calledOrRefFns checked cond)
+              (strSetUnion (stmtsCalleesOrFnRefs checked tB) (stmtsCalleesOrFnRefs checked eB)))
+      | .whileStmt cond _ body _ =>
+          strSetUnion acc (strSetUnion (calledOrRefFns checked cond) (stmtsCalleesOrFnRefs checked body))
+      | _ => acc)
+    []
+
 private def programUsesRefs (checked : CheckedZsProgram) : Bool :=
   checked.fnContracts.any fun (_, c) =>
     c.paramPhysTypes.any (fun pt => match pt with | .refTy _ _ => true | _ => false) ||
@@ -324,9 +361,10 @@ private structure ExecEmitCtx where
   checked        : CheckedZsProgram
   emittedPureFns : List String
   fuelFns        : List String
-  hasExtFns      : Bool
+  extFns         : List String
   curRefLocals   : List String
   curFnHasFuel   : Bool
+  curFnHasExt    : Bool
 
 private abbrev ExecEmitM := StateM Nat
 
@@ -376,7 +414,7 @@ private partial def emitExecSyncExpr (ctx : ExecEmitCtx) (expr : ZsExpr) : Strin
               if ctx.emittedPureFns.contains name then
                 s!"(fun {headB} => some ({name}{argsJoin}, m))"
               else
-                let extArg := if ctx.hasExtFns then " ext" else ""
+                let extArg := if ctx.extFns.contains name then " ext" else ""
                 let fuelArg := if ctx.fuelFns.contains name then " 1024" else ""
                 s!"(fun {headB} => {name}{extArg} m{argsJoin}{fuelArg})"
             else "(0#64)"
@@ -462,7 +500,7 @@ private partial def emitExecCallSite (ctx : ExecEmitCtx) (expr : ZsExpr)
           let nextS ← cont resVal indent
           return s!"{pad}let ({resPat}, mem) := ext.{cname} mem{argsS}\n{nextS}"
         else
-          let extArg := if ctx.hasExtFns then " ext" else ""
+          let extArg := if ctx.extFns.contains cname then " ext" else ""
           let fuelArg :=
             if ctx.fuelFns.contains cname && ctx.curFnHasFuel then s!" {fuelVar}"
             else if ctx.fuelFns.contains cname then " 1024"
@@ -643,11 +681,14 @@ private partial def emitExecStmts (ctx : ExecEmitCtx) (stmts : List ZsStmt)
           let carried := inScope.filter (fun (vn, _) => mutated.contains vn)
           let stateTy := stateTupleType ctx.checked carried
           let stateVal := stateTupleExpr carried
+          let extParam := if ctx.curFnHasExt then ["(ext : ExtEnv)"] else []
+          let extArgL := if ctx.curFnHasExt then ["ext"] else []
           let loopParams :=
-            s!"({nextFuel}_in : Nat)" :: "(mem : MemState)" ::
-            carried.map (fun (vn, vt) => s!"({vn} : {execType ctx.checked vt})")
-          let loopArgsInit := String.intercalate " " (fuelVar :: "mem" :: carried.map (·.1))
-          let loopArgsRec := String.intercalate " " (nextFuel :: "mem" :: carried.map (·.1))
+            s!"({nextFuel}_in : Nat)" ::
+            (extParam ++ ["(mem : MemState)"] ++
+             carried.map (fun (vn, vt) => s!"({vn} : {execType ctx.checked vt})"))
+          let loopArgsInit := String.intercalate " " (fuelVar :: (extArgL ++ ["mem"] ++ carried.map (·.1)))
+          let loopArgsRec := String.intercalate " " (nextFuel :: (extArgL ++ ["mem"] ++ carried.map (·.1)))
           let stepK := fun iEnd => s!"{padSpaces iEnd}some (ExecStep.next {stateVal})"
           let bodyStepS ← emitExecStmtsStep ctx body c inScope retPair stateTy (indent + 4) nextFuel stepK
           let condCheckS ← emitExecExpr ctx cond (indent + 3) nextFuel fun condS indC => do
@@ -805,11 +846,14 @@ private partial def emitExecStmtsStep (ctx : ExecEmitCtx) (stmts : List ZsStmt)
           let carried := inScope.filter (fun (vn, _) => mutated.contains vn)
           let stateTy := stateTupleType ctx.checked carried
           let stateVal := stateTupleExpr carried
+          let extParam := if ctx.curFnHasExt then ["(ext : ExtEnv)"] else []
+          let extArgL := if ctx.curFnHasExt then ["ext"] else []
           let loopParams :=
-            s!"({nextFuel}_in : Nat)" :: "(mem : MemState)" ::
-            carried.map (fun (vn, vt) => s!"({vn} : {execType ctx.checked vt})")
-          let loopArgsInit := String.intercalate " " (fuelVar :: "mem" :: carried.map (·.1))
-          let loopArgsRec := String.intercalate " " (nextFuel :: "mem" :: carried.map (·.1))
+            s!"({nextFuel}_in : Nat)" ::
+            (extParam ++ ["(mem : MemState)"] ++
+             carried.map (fun (vn, vt) => s!"({vn} : {execType ctx.checked vt})"))
+          let loopArgsInit := String.intercalate " " (fuelVar :: (extArgL ++ ["mem"] ++ carried.map (·.1)))
+          let loopArgsRec := String.intercalate " " (nextFuel :: (extArgL ++ ["mem"] ++ carried.map (·.1)))
           let stepK := fun iEnd => s!"{padSpaces iEnd}some (ExecStep.next {stateVal})"
           let bodyStepS ← emitExecStmtsStep ctx body c inScope retPair stateTy (indent + 4) nextFuel stepK
           let condCheckS ← emitExecExpr ctx cond (indent + 3) nextFuel fun condS indC => do
@@ -838,19 +882,21 @@ private partial def emitExecStmtsStep (ctx : ExecEmitCtx) (stmts : List ZsStmt)
             , restS ]
 end
 
-private def emitStatefulFn (checked : CheckedZsProgram) (emittedPureFns fuelFns : List String)
-    (hasExtFns : Bool) (fnName : String) (params : List ZsParam) (body : List ZsStmt)
+private def emitStatefulFn (checked : CheckedZsProgram) (emittedPureFns fuelFns extFns : List String)
+    (fnName : String) (params : List ZsParam) (body : List ZsStmt)
     (c : ZsFnContract) : String :=
   let hasFuel := fuelFns.contains fnName
+  let hasExt := extFns.contains fnName
   let ctx : ExecEmitCtx :=
     { checked
       emittedPureFns
       fuelFns
-      hasExtFns
+      extFns
       curRefLocals := c.referencedLocals
-      curFnHasFuel := hasFuel }
+      curFnHasFuel := hasFuel
+      curFnHasExt := hasExt }
   let binders0 : List String :=
-    (if hasExtFns then ["(ext : ExtEnv)"] else []) ++
+    (if hasExt then ["(ext : ExtEnv)"] else []) ++
     ["(mem : MemState)"] ++
     (List.zip params c.paramPhysTypes).map (fun (p, pt) =>
       s!"({p.name} : {execType checked (some pt)})") ++
@@ -964,16 +1010,16 @@ private def emitObligationProp (checked : CheckedZsProgram) (emittedPureFns : Li
    Public `emitLeanSpec` (`Gen/<Module>.lean`) & `emitLeanGate` (`Gate/<Module>Gate.lean`)
    ========================================================================= -/
 
-partial def emitLeanSpec
-    (checked : CheckedZsProgram)
-    (moduleName : String := "ZsModule")
-    (sourceLabel : Option String := none)
-    (sourceSha256 : Option String := none) : String :=
+private def computeProgramMemFlags (checked : CheckedZsProgram) :
+    (List String × List String × List String × List String × AssocList String × Bool × Bool × Bool) :=
   Id.run do
-    let cleanLabel := sourceLabel.map (fun s => s.replace "\\" "/")
     let mut emittedPureFns : List String := []
     let mut statefulFns : List String := []
     let mut fuelFns : List String := []
+    let mut extFns : List String :=
+      checked.fnContracts.foldl
+        (fun acc (nm, c) => if c.isExt then strSetAdd acc nm else acc)
+        []
     let mut pureDefs : AssocList String := []
 
     for d in checked.program.decls do
@@ -1001,6 +1047,11 @@ partial def emitLeanSpec
               if callees.any (fun cal => fuelFns.contains cal) then
                 fuelFns := strSetAdd fuelFns fnName
                 changed := true
+            if statefulFns.contains fnName && !extFns.contains fnName then
+              let refs := stmtsCalleesOrFnRefs checked body
+              if refs.any (fun cal => extFns.contains cal) then
+                extFns := strSetAdd extFns fnName
+                changed := true
         | _ => pure ()
 
     let hasLocalCells := checked.fnContracts.any (fun (_, c) => !c.referencedLocals.isEmpty)
@@ -1008,6 +1059,17 @@ partial def emitLeanSpec
     let hasRefTypes := programUsesRefs checked
     let hasMemState :=
       !checked.mems.isEmpty || hasLocalCells || hasExtFns || hasRefTypes || !statefulFns.isEmpty
+    return (emittedPureFns, statefulFns, fuelFns, extFns, pureDefs, hasLocalCells, hasExtFns, hasMemState)
+
+partial def emitLeanSpec
+    (checked : CheckedZsProgram)
+    (moduleName : String := "ZsModule")
+    (sourceLabel : Option String := none)
+    (sourceSha256 : Option String := none) : String :=
+  Id.run do
+    let cleanLabel := sourceLabel.map (fun s => s.replace "\\" "/")
+    let (emittedPureFns, statefulFns, fuelFns, extFns, pureDefs, hasLocalCells, hasExtFns, hasMemState) :=
+      computeProgramMemFlags checked
 
     let needsExecStep :=
       checked.program.decls.any fun d =>
@@ -1028,6 +1090,10 @@ partial def emitLeanSpec
       if let some sha := sourceSha256 then
         lines := lines ++ [s!"   sha256 : {sha}"]
       lines := lines ++ ["-/"]
+
+    if !checked.importedModules.isEmpty then
+      for imp in checked.importedModules do
+        lines := lines ++ [s!"import Gen.{imp.moduleName}"]
 
     lines := lines ++
       [ ""
@@ -1089,6 +1155,46 @@ partial def emitLeanSpec
           , s!"  \{ get := fun m => m.{m.name} idx, set := fun m v => m.set_{m.name} idx v }"
           , "" ]
 
+      let totalHostFields :=
+        checked.mems.length + (if hasLocalCells then 2 else if checked.mems.isEmpty then 1 else 0)
+      for imp in checked.importedModules do
+        let impProg : CheckedZsProgram :=
+          { program := { decls := imp.decls }
+            consts := imp.consts
+            mems := imp.mems
+            preds := imp.preds
+            fnContracts := imp.fnContracts }
+        let (_, _, _, _, _, impHasLocalCells, _, impHasMemState) := computeProgramMemFlags impProg
+        if impHasMemState then
+          let depMemTy := s!"Gen.{imp.moduleName}.MemState"
+          if imp.mems.isEmpty && !impHasLocalCells then
+            lines := lines ++
+              [ s!"@[simp] def MemState.to{imp.moduleName} (_m : MemState) : {depMemTy} :="
+              , "  { _unit := () }"
+              , ""
+              , s!"@[simp] def MemState.with{imp.moduleName} (m : MemState) (_sub : {depMemTy}) : MemState :="
+              , "  m"
+              , "" ]
+          else
+            let projAssigns :=
+              imp.mems.map (fun (mn, _) => s!"{mn} := m.{mn}") ++
+              (if impHasLocalCells then ["_cells := m._cells", "_next_cell := m._next_cell"] else [])
+            let injAssigns :=
+              imp.mems.map (fun (mn, _) => s!"{mn} := sub.{mn}") ++
+              (if impHasLocalCells then ["_cells := sub._cells", "_next_cell := sub._next_cell"] else [])
+            let injBody :=
+              if injAssigns.length >= totalHostFields then
+                s!"  \{ {String.intercalate ", " injAssigns} }"
+              else
+                s!"  \{ m with {String.intercalate ", " injAssigns} }"
+            lines := lines ++
+              [ s!"@[simp] def MemState.to{imp.moduleName} (m : MemState) : {depMemTy} :="
+              , s!"  \{ {String.intercalate ", " projAssigns} }"
+              , ""
+              , s!"@[simp] def MemState.with{imp.moduleName} (m : MemState) (sub : {depMemTy}) : MemState :="
+              , injBody
+              , "" ]
+
     if hasExtFns then
       lines := lines ++
         [ "/-- External hardware / assembly hook environment (`ext fn` boundary). -/"
@@ -1120,14 +1226,17 @@ partial def emitLeanSpec
     for d in checked.program.decls do
       match d with
       | .fnDecl fnName params _ _ body sp =>
-          if let some lbl := cleanLabel then
+          let fnOptC := assocFind? checked.fnContracts fnName
+          let fnSrcLbl :=
+            (fnOptC.bind (·.sourceFile)).map (fun s => s.replace "\\" "/") |>.orElse (fun _ => cleanLabel)
+          if let some lbl := fnSrcLbl then
             if sp.line > 0 then
               lines := lines ++ [s!"-- @zs-span {lbl}:{sp.line}:{sp.col} fn {fnName}"]
           if let some pdef := assocFind? pureDefs fnName then
             lines := lines ++ [pdef, ""]
-          else if let some c := assocFind? checked.fnContracts fnName then
+          else if let some c := fnOptC then
             lines := lines ++
-              [ emitStatefulFn checked emittedPureFns fuelFns hasExtFns fnName params body c
+              [ emitStatefulFn checked emittedPureFns fuelFns extFns fnName params body c
               , "" ]
       | _ => pure ()
 
@@ -1153,9 +1262,11 @@ partial def emitLeanSpec
     lines := lines ++
       [ "/-- Complete module proof gate: every obligation must be inhabited without `sorry`. -/"
       , "structure ProofSuite : Prop where" ]
-    if allObs.isEmpty then
+    if checked.importedModules.isEmpty && allObs.isEmpty then
       lines := lines ++ ["  trivial_gate : True"]
     else
+      for imp in checked.importedModules do
+        lines := lines ++ [s!"  dep_{imp.moduleName}_verified : Gen.{imp.moduleName}.ProofSuite"]
       for ob in allObs do
         lines := lines ++ [s!"  {ob.id}_holds : {ob.id}_Prop"]
     lines := lines ++ ["", s!"end {moduleName}"]
@@ -1205,6 +1316,11 @@ def emitLeanGate
       , "import Zensin.AxiomAudit"
       , s!"import {specMod}" ]
 
+    for imp in checked.importedModules do
+      let depGate := s!"Gate.{imp.moduleName}Gate"
+      if depGate != gateMod then
+        lines := lines ++ [s!"import {depGate}"]
+
     for depMod in opts.extraProofModules do
       if !depMod.isEmpty && some depMod != opts.authoredProofImport && depMod != specMod then
         lines := lines ++ [s!"import {depMod}"]
@@ -1235,9 +1351,11 @@ def emitLeanGate
       lines := lines ++ [""]
 
     lines := lines ++ [s!"theorem verified_module : {specMod}.ProofSuite where"]
-    if allObs.isEmpty then
+    if checked.importedModules.isEmpty && allObs.isEmpty then
       lines := lines ++ ["  trivial_gate := True.intro"]
     else
+      for imp in checked.importedModules do
+        lines := lines ++ [s!"  dep_{imp.moduleName}_verified := Gate.{imp.moduleName}Gate.verified_module"]
       for ob in allObs do
         lines := lines ++ [s!"  {ob.id}_holds := {ob.id}_gate"]
     lines := lines ++ [""]

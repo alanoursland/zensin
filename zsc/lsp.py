@@ -40,11 +40,14 @@ from .audit import AuditReport, LeanProofAudit, generate_audit_report
 from .builder import (
     ProjectLayout,
     QuarantineError,
+    _canonical_source_id,
     _rel_posix,
     _write_if_changed,
     build_single_module,
     compute_compiler_hash,
+    compute_transitive_module_proof_closure,
     compute_transitive_proof_closure,
+    compute_transitive_zs_closure,
     ensure_lake_workspace,
     load_manifest,
     quarantine_if_dirty,
@@ -69,7 +72,14 @@ from .printer import (
     format_source_preserving_comments,
     format_type,
 )
-from .sema import CheckedProgram, FnContract, ProofObligation, SemanticError, analyze
+from .sema import (
+    CheckedProgram,
+    FnContract,
+    ProofObligation,
+    SemanticError,
+    analyze,
+    resolve_zs_import_path,
+)
 from .verify_lite import VerifyLiteSummary, verify_lite
 
 
@@ -395,20 +405,45 @@ class ZensinLanguageServer:
                 return self._docs.get(uri)
         return None
 
+    def _snapshot_open_buffers_map(self) -> Dict[str, str]:
+        bufs: Dict[str, str] = {}
+        with self._lock:
+            items = list(self._docs.items())
+        for u, doc in items:
+            p = uri_to_path(u)
+            if p is not None:
+                bufs[_canonical_source_id(p)] = doc.text
+        return bufs
+
     def _on_open_or_change(
-        self, uri: str, text: str, version: int, run_fast_falsify: bool
+        self,
+        uri: str,
+        text: str,
+        version: int,
+        run_fast_falsify: bool,
+        _refresh_dependents: bool = True,
     ) -> None:
         is_grow = uri.endswith(".zsg")
         syntax_diags: List[Dict[str, Any]] = []
         tokens: List[Token] = []
         prog: Optional[Program] = None
         checked: Optional[CheckedProgram] = None
+        zs_disk = uri_to_path(uri)
+        _, layout, _, _, _ = self._resolve_project_and_paths(uri)
+        open_bufs = self._snapshot_open_buffers_map()
+        if zs_disk is not None:
+            open_bufs[_canonical_source_id(zs_disk)] = text
 
         try:
             effective_src = grow_source(text) if is_grow else text
             tokens = tokenize(effective_src)
             prog = parse(effective_src)
-            checked = analyze(prog)
+            checked = analyze(
+                prog,
+                source_path=zs_disk,
+                project_root=layout.project_root,
+                open_buffers=open_bufs,
+            )
         except (LexError, ParseError, SemanticError) as err:
             sp: Span = getattr(err, "span", Span(1, 1))
             syntax_diags.append(self._make_diag(text, sp, str(err), severity=1))
@@ -439,13 +474,30 @@ class ZensinLanguageServer:
             self._docs[uri] = state
 
         # Quarantine stale `build/c/<stem>.c` immediately if buffer diverges from verified manifest!
-        zs_disk = uri_to_path(uri)
         if zs_disk is not None and zs_disk.is_file():
             self._quarantine_with_lsp_diagnostic(
                 zs_disk,
                 state,
                 source_text_override=text,
             )
+
+        # Also refresh & quarantine any open downstream documents that import `zs_disk`!
+        if _refresh_dependents and zs_disk is not None:
+            edited_stem = zs_disk.stem
+            with self._lock:
+                other_docs = [
+                    (u, d.text, d.version)
+                    for u, d in self._docs.items()
+                    if u != uri and d.program is not None and any(imp.module_name == edited_stem for imp in d.program.imports)
+                ]
+            for dep_u, dep_txt, dep_ver in other_docs:
+                self._on_open_or_change(
+                    dep_u,
+                    dep_txt,
+                    dep_ver,
+                    run_fast_falsify=False,
+                    _refresh_dependents=False,
+                )
 
         if run_fast_falsify and checked is not None and not is_grow:
             self._run_stage_a_falsification(state)
@@ -752,13 +804,37 @@ class ZensinLanguageServer:
         md_sections: List[str] = []
 
         if word:
+            # 0. Imported module header hover (`import <mod>`)
+            imp_match = next(
+                (im for im in checked.imported_modules if im.stem == word),
+                None,
+            )
+            if imp_match is not None and state.program is not None and any(
+                imp.module_name == word and imp.span.line == line0 + 1
+                for imp in state.program.imports
+            ):
+                dc = imp_match.checked
+                loc_p = dc.local_program or dc.program
+                n_fns = sum(1 for d in loc_p.decls if isinstance(d, FnDecl))
+                n_exts = sum(1 for d in loc_p.decls if isinstance(d, ExtFnDecl))
+                n_preds = sum(1 for d in loc_p.decls if isinstance(d, PredDecl))
+                n_mems = sum(1 for d in loc_p.decls if isinstance(d, MemDecl))
+                n_consts = sum(1 for d in loc_p.decls if isinstance(d, ConstDecl))
+                md_sections.append(
+                    f"```zensin\nimport {word}\n```\n\n"
+                    f"**Module:** `{imp_match.module_name}` (`{imp_match.source_label or word + '.zs'}`)\n\n"
+                    f"Exports `{n_fns}` fn, `{n_exts}` ext fn, `{n_preds}` pred, `{n_mems}` mem, `{n_consts}` const."
+                )
+
             # 1. Function or `ext fn` contract card
-            if word in checked.fn_contracts:
+            elif word in checked.fn_contracts:
                 fc = checked.fn_contracts[word]
                 kind_kw = "ext fn" if fc.is_ext else "fn"
                 ps = ", ".join(format_param(p) for p in fc.params)
                 rs = format_type(fc.ret_phys_type) if fc.ret_phys_type else "()"
                 card = [f"```zensin\n{kind_kw} {fc.name}({ps}) -> {rs}\n```"]
+                if fc.is_imported and fc.source_file:
+                    card.append(f"*Imported from `{fc.source_file}`*")
                 if fc.preconditions:
                     card.append(
                         "**Assumes (Caller Pre):** "
@@ -776,7 +852,7 @@ class ZensinLanguageServer:
                     if fc.writes_mem:
                         rw.append("writes `" + "`, `".join(sorted(fc.writes_mem)) + "`")
                     card.append("**Memory Footprint:** " + ", ".join(rw))
-                if not fc.is_ext:
+                if not fc.is_ext and not fc.is_imported:
                     gate_badge = self._fn_verification_badge(state, fc)
                     card.append(f"**Proof Obligations ({len(fc.obligations)}):** {gate_badge}")
                 md_sections.append("\n\n".join(card))
@@ -785,21 +861,45 @@ class ZensinLanguageServer:
             elif word in checked.preds:
                 pd = checked.preds[word]
                 ps = ", ".join(format_param(p) for p in pd.params)
+                src_note = (
+                    f"\n\n*Imported from `{checked.decl_source_files[word]}`*"
+                    if (
+                        word in checked.decl_source_files
+                        and checked.decl_source_files[word] != checked.source_label
+                    )
+                    else ""
+                )
                 md_sections.append(
-                    f"```zensin\npred {pd.name}({ps}) {{\n    {format_expr(pd.body)}\n}}\n```"
+                    f"```zensin\npred {pd.name}({ps}) {{\n    {format_expr(pd.body)}\n}}\n```{src_note}"
                 )
 
             # 3. Constant or Memory region
             elif word in checked.consts:
                 ct, cv = checked.consts[word]
+                src_note = (
+                    f"\n\n*Imported from `{checked.decl_source_files[word]}`*"
+                    if (
+                        word in checked.decl_source_files
+                        and checked.decl_source_files[word] != checked.source_label
+                    )
+                    else ""
+                )
                 md_sections.append(
-                    f"```zensin\nconst {word}: {format_type(ct)} = {format_expr(cv)}\n```"
+                    f"```zensin\nconst {word}: {format_type(ct)} = {format_expr(cv)}\n```{src_note}"
                 )
             elif word in checked.mems:
                 md = checked.mems[word]
+                src_note = (
+                    f" (imported from `{checked.decl_source_files[word]}`)"
+                    if (
+                        word in checked.decl_source_files
+                        and checked.decl_source_files[word] != checked.source_label
+                    )
+                    else ""
+                )
                 md_sections.append(
                     f"```zensin\nmem {md.name}[{md.size}]: {format_type(md.elem_type)}\n```\n"
-                    f"Contiguous global word region ({md.size} × 64-bit words)."
+                    f"Contiguous global word region ({md.size} × 64-bit words){src_note}."
                 )
 
         # 4. Extracted Proof Obligations on `line0 + 1`
@@ -895,22 +995,56 @@ class ZensinLanguageServer:
         word = self._word_at_position(state.text, line0, col0)
         if not word:
             return None
+
+        # 1. Jump directly to imported `.zs` module file on `import <module>`
+        zs_disk = uri_to_path(uri)
+        _, layout, _, _, _ = self._resolve_project_and_paths(uri)
+        if any(imp.module_name == word and imp.span.line == line0 + 1 for imp in state.program.imports):
+            dep_p = resolve_zs_import_path(
+                word,
+                importer_path=zs_disk,
+                project_root=layout.project_root,
+            )
+            if dep_p is not None and dep_p.is_file():
+                return {
+                    "uri": path_to_uri(dep_p),
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 0},
+                    },
+                }
+
+        # 2. Local parameter / variable / top-level definition in current file
         defs = self._collect_symbol_defs(state)
         fn_ctx = self._enclosing_fn_name(state, line0 + 1)
         sp = defs.get(f"{fn_ctx}::{word}") if fn_ctx else None
         if sp is None:
             sp = defs.get(word)
-        if sp is None:
-            return None
-        r_line = max(0, sp.line - 1)
-        r_col = max(0, sp.col - 1)
-        return {
-            "uri": uri,
-            "range": {
-                "start": {"line": r_line, "character": r_col},
-                "end": {"line": r_line, "character": r_col + len(word)},
-            },
-        }
+        if sp is not None:
+            r_line = max(0, sp.line - 1)
+            r_col = max(0, sp.col - 1)
+            return {
+                "uri": uri,
+                "range": {
+                    "start": {"line": r_line, "character": r_col},
+                    "end": {"line": r_line, "character": r_col + len(word)},
+                },
+            }
+
+        # 3. Cross-file definition inside an imported `.zs` module!
+        if state.checked is not None and word in state.checked.symbol_origins:
+            origin_path, origin_span = state.checked.symbol_origins[word]
+            if origin_path is not None and origin_path.is_file():
+                r_line = max(0, origin_span.line - 1)
+                r_col = max(0, origin_span.col - 1)
+                return {
+                    "uri": path_to_uri(origin_path),
+                    "range": {
+                        "start": {"line": r_line, "character": r_col},
+                        "end": {"line": r_line, "character": r_col + len(word)},
+                    },
+                }
+        return None
 
     def _handle_references(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
         uri = (params.get("textDocument") or {}).get("uri", "")
@@ -923,20 +1057,60 @@ class ZensinLanguageServer:
         word = self._word_at_position(state.text, line0, col0)
         if not word:
             return []
+
         locs: List[Dict[str, Any]] = []
-        for tok in state.tokens:
-            if tok.kind == "IDENT" and tok.value == word:
-                tl = max(0, tok.span.line - 1)
-                tc = max(0, tok.span.col - 1)
-                locs.append(
-                    {
-                        "uri": uri,
-                        "range": {
-                            "start": {"line": tl, "character": tc},
-                            "end": {"line": tl, "character": tc + len(word)},
-                        },
-                    }
-                )
+        scanned_cids: set[str] = set()
+
+        def _append_tokens(doc_uri: str, toks: List[Token]) -> None:
+            for tok in toks:
+                if tok.kind == "IDENT" and tok.value == word:
+                    tl = max(0, tok.span.line - 1)
+                    tc = max(0, tok.span.col - 1)
+                    locs.append(
+                        {
+                            "uri": doc_uri,
+                            "range": {
+                                "start": {"line": tl, "character": tc},
+                                "end": {"line": tl, "character": tc + len(word)},
+                            },
+                        }
+                    )
+
+        _append_tokens(uri, state.tokens)
+        zs_disk = uri_to_path(uri)
+        if zs_disk is not None:
+            scanned_cids.add(_canonical_source_id(zs_disk))
+
+        # If `word` is a module-level symbol (not strictly a private local variable), scan cross-file `.zs` modules!
+        fn_ctx = self._enclosing_fn_name(state, line0 + 1)
+        local_defs = self._collect_symbol_defs(state)
+        is_purely_local_var = bool(fn_ctx and f"{fn_ctx}::{word}" in local_defs)
+        if not is_purely_local_var:
+            _, layout, _, _, _ = self._resolve_project_and_paths(uri)
+            candidate_files: List[Path] = []
+            if state.checked is not None:
+                for im in state.checked.imported_modules:
+                    if im.source_path is not None and im.source_path.is_file():
+                        candidate_files.append(im.source_path)
+            for folder in (
+                layout.project_root / "src",
+                layout.project_root / "examples",
+                layout.project_root,
+            ):
+                if folder.is_dir():
+                    for zp in sorted(folder.glob("*.zs")):
+                        candidate_files.append(zp)
+            open_bufs = self._snapshot_open_buffers_map()
+            for zp in candidate_files:
+                cid = _canonical_source_id(zp)
+                if cid in scanned_cids:
+                    continue
+                scanned_cids.add(cid)
+                try:
+                    raw_z = open_bufs[cid] if cid in open_bufs else zp.read_text(encoding="utf-8")
+                    _append_tokens(path_to_uri(zp), tokenize(raw_z))
+                except (OSError, LexError):
+                    continue
         return locs
 
     def _handle_document_symbols(self, params: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -946,12 +1120,23 @@ class ZensinLanguageServer:
             return []
 
         groups: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {
+            "Imports": (2, []),
             "Constants": (14, []),
             "Memory Regions": (8, []),
             "Predicates": (23, []),
             "External Hardware Hooks": (9, []),
             "Functions": (12, []),
         }
+        for imp in state.program.imports:
+            ln0 = max(0, imp.span.line - 1)
+            col0 = max(0, imp.span.col - 1)
+            rng = {
+                "start": {"line": ln0, "character": col0},
+                "end": {"line": ln0, "character": col0 + len("import ") + len(imp.module_name)},
+            }
+            groups["Imports"][1].append(
+                {"name": imp.module_name, "kind": 2, "range": rng, "selectionRange": rng}
+            )
         for d in state.program.decls:
             ln0 = max(0, d.span.line - 1)
             col0 = max(0, d.span.col - 1)
@@ -1045,14 +1230,27 @@ class ZensinLanguageServer:
         if la is None or not la.passed or not la.kernel_verified:
             return False, None
 
-        buf_sha = sha256_text(state.text)
+        raw_buf_sha = sha256_text(state.text)
         zs_disk = uri_to_path(uri)
         mod_name, layout, _spec_p, _gate_p, proofs_path = self._resolve_project_and_paths(uri)
-        cur_proof_sha = (
-            compute_transitive_proof_closure(proofs_path, layout)[0]
-            if proofs_path.is_file()
-            else None
-        )
+        if zs_disk is not None:
+            cur_src_closure_sha, dep_zs_paths, _ = compute_transitive_zs_closure(
+                zs_disk,
+                layout,
+                source_text_override=state.text,
+            )
+            cur_proof_sha, _, _ = compute_transitive_module_proof_closure(
+                zs_disk,
+                layout,
+                dep_zs_paths=dep_zs_paths,
+            )
+        else:
+            cur_src_closure_sha = raw_buf_sha
+            cur_proof_sha = (
+                compute_transitive_proof_closure(proofs_path, layout)[0]
+                if proofs_path.is_file()
+                else None
+            )
 
         def _invalidate_and_quarantine() -> Tuple[bool, Optional[str]]:
             if zs_disk is not None and zs_disk.is_file():
@@ -1070,13 +1268,16 @@ class ZensinLanguageServer:
                 state.verified_in_memory = False
             return False, None
 
-        if state.verified_source_sha256 != buf_sha or state.verified_proof_sha256 != cur_proof_sha:
+        if (
+            state.verified_source_sha256 != cur_src_closure_sha
+            or state.verified_proof_sha256 != cur_proof_sha
+        ):
             return _invalidate_and_quarantine()
 
         if state.verified_in_memory:
             return True, None
 
-        if zs_disk is None or not zs_disk.is_file() or sha256_file(zs_disk) != buf_sha:
+        if zs_disk is None or not zs_disk.is_file() or sha256_file(zs_disk) != raw_buf_sha:
             return _invalidate_and_quarantine()
 
         manifest = load_manifest(layout.manifest_path)
@@ -1091,7 +1292,7 @@ class ZensinLanguageServer:
             or entry.get("tcb_engine") != "lean4-zensin"
             or entry.get("compiler_hash") != compute_compiler_hash()
             or entry.get("source_path") != rel_src
-            or entry.get("source_sha256") != buf_sha
+            or entry.get("source_sha256") != cur_src_closure_sha
             or entry.get("proof_sha256") != cur_proof_sha
             or not isinstance(c_info, dict)
             or c_info.get("path") != _rel_posix(built_c, layout.project_root)
@@ -1476,13 +1677,23 @@ class ZensinLanguageServer:
         is_kernel_verified, c_body = self._validate_live_verification_state(state, uri)
 
         zs_disk = uri_to_path(uri)
+        _, layout, _, _, _ = self._resolve_project_and_paths(uri)
         if c_body is None:
             zs_text = (
                 grow_source(state.text)
                 if (zs_disk is not None and zs_disk.suffix.lower() == ".zsg")
                 else state.text
             )
-            c_body = emit_c_via_lean(zs_text, workspace_hint=self.workspace_root)
+            rel_lbl = (
+                _rel_posix(zs_disk, layout.project_root)
+                if zs_disk is not None
+                else None
+            )
+            c_body = emit_c_via_lean(
+                zs_text,
+                source_label=rel_lbl,
+                workspace_hint=zs_disk.parent if zs_disk is not None else self.workspace_root,
+            )
         if c_body is None:
             is_kernel_verified = False
             c_body = emit_c(state.checked)

@@ -398,7 +398,12 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
 
     # Support minimal authored `proofs/<Module>.lean` files (which import `Gen.<Module>` and omit
     # `verified_module` boilerplate because `Gate.<Module>Gate` auto-discharges via `zs_discharge_or`)!
-    gen_imp_match = next((imp for imp in imports if imp.startswith("Gen.")), None)
+    expected_gen_imp = f"Gen.{proof_file.stem}"
+    gen_imp_match = (
+        expected_gen_imp
+        if expected_gen_imp in imports
+        else next((imp for imp in imports if imp.startswith("Gen.")), None)
+    )
     is_authored_minimal_proof = suite_match is None and gen_imp_match is not None
 
     if is_authored_minimal_proof:
@@ -472,6 +477,9 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
         proof_in_proofs_dir = resolved_proof.parent.name == "proofs" and resolved_proof.stem == mod_short
         ws_dep_mods = [d for d in dep_mods if _is_workspace_import_resolvable(d, resolved_root)]
         reconf_flags = ["-R"] if ws_dep_mods else []
+        imported_gate_targets = [
+            f"+Gate.{im.module_name}Gate" for im in checked.imported_modules
+        ]
         try:
             if proof_in_proofs_dir:
                 b_proc = subprocess.run(
@@ -483,6 +491,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                         "+Zensin.AxiomAudit",
                         f"+{gen_imp_match}",
                         f"+{mod_short}",
+                        *imported_gate_targets,
                         *[f"+{d}" for d in ws_dep_mods if d != mod_short],
                     ],
                     cwd=str(resolved_root),
@@ -521,6 +530,7 @@ def audit_lean_proof_file(checked: CheckedProgram, proof_file: Path) -> LeanProo
                         "+Zensin.Tactics",
                         "+Zensin.AxiomAudit",
                         f"+{gen_imp_match}",
+                        *imported_gate_targets,
                         *[f"+{imp}" for imp in ws_dep_mods],
                     ],
                     cwd=str(resolved_root),

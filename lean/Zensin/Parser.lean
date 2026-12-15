@@ -149,8 +149,14 @@ def ZsTopDecl.span : ZsTopDecl → ZsSpan
   | .extFnDecl _ _ _ _ sp => sp
   | .fnDecl _ _ _ _ _ sp => sp
 
+structure ZsImportDecl where
+  moduleName : String
+  span       : ZsSpan := {}
+  deriving Repr, Inhabited, DecidableEq
+
 structure ZsProgram where
-  decls : List ZsTopDecl := []
+  imports : List ZsImportDecl := []
+  decls   : List ZsTopDecl := []
   deriving Inhabited
 
 /- =========================================================================
@@ -240,7 +246,7 @@ structure ZsToken where
   deriving Repr, Inhabited
 
 def isKeyword (w : String) : Bool :=
-  w == "let" || w == "fn" || w == "pred" || w == "const" || w == "mem" ||
+  w == "import" || w == "let" || w == "fn" || w == "pred" || w == "const" || w == "mem" ||
   w == "ext" || w == "must" || w == "where" || w == "invariant" ||
   w == "if" || w == "else" || w == "while" || w == "return" ||
   w == "true" || w == "false"
@@ -901,25 +907,42 @@ private partial def parseFnDecl : ParseM ZsTopDecl := do
   let body ← parseBlock
   return .fnDecl nameTok.value params ret whereClauses body kw.span
 
+private partial def parseImportDecl : ParseM ZsImportDecl := do
+  let kw ← expectTok "import"
+  let modTok ← expectTok "IDENT" (some "Expected module identifier after 'import'")
+  expectStmtEnd
+  return { moduleName := modTok.value, span := kw.span }
+
 private partial def parseTopDecl : ParseM ZsTopDecl := do
   let tok ← peekTok 0
-  if tok.kind == "const" then parseConstDecl
+  if tok.kind == "import" then
+    parseFail tok.span "'import' declarations must appear at the top of the module before other declarations"
+  else if tok.kind == "const" then parseConstDecl
   else if tok.kind == "mem" then parseMemDecl
   else if tok.kind == "pred" then parsePredDecl
   else if tok.kind == "ext" then parseExtDecl
   else if tok.kind == "fn" then parseFnDecl
   else
     let shown := if tok.value.isEmpty then tok.kind else tok.value
-    parseFail tok.span s!"Expected top-level declaration ('fn', 'pred', 'const', 'mem', 'ext'), got '{shown}'"
+    parseFail tok.span s!"Expected top-level declaration ('import', 'fn', 'pred', 'const', 'mem', 'ext'), got '{shown}'"
 
 private partial def parseProgramM : ParseM ZsProgram := do
-  let mut decls : List ZsTopDecl := []
+  let mut imports : List ZsImportDecl := []
+  let mut seenImports : List String := []
   skipNewlines
+  while (← peekTok 0).kind == "import" do
+    let imp ← parseImportDecl
+    if seenImports.contains imp.moduleName then
+      parseFail imp.span s!"Duplicate import '{imp.moduleName}'"
+    seenImports := seenImports ++ [imp.moduleName]
+    imports := imports ++ [imp]
+    skipNewlines
+  let mut decls : List ZsTopDecl := []
   while (← peekTok 0).kind != "EOF" do
     let d ← parseTopDecl
     decls := decls ++ [d]
     skipNewlines
-  return { decls }
+  return { imports, decls }
 
 def parseTokens (tokens : Array ZsToken) : Except String ZsProgram := do
   let (prog, _) ← parseProgramM.run { tokens, pos := 0 }

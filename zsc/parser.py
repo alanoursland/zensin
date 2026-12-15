@@ -19,6 +19,7 @@ from .ast_nodes import (
     FnType,
     Ident,
     IfStmt,
+    ImportDecl,
     IndexExpr,
     IntLit,
     LetStmt,
@@ -123,15 +124,35 @@ class Parser:
     # -----------------------------------------------------------------------
 
     def parse_program(self) -> Program:
-        decls: List[TopDecl] = []
+        imports: List[ImportDecl] = []
+        seen_imports: set[str] = set()
         self.skip_newlines()
+        while self.peek().kind == "import":
+            imp = self.parse_import_decl()
+            if imp.module_name in seen_imports:
+                raise ParseError(f"Duplicate import '{imp.module_name}'", imp.span)
+            seen_imports.add(imp.module_name)
+            imports.append(imp)
+            self.skip_newlines()
+        decls: List[TopDecl] = []
         while self.peek().kind != "EOF":
             decls.append(self.parse_top_decl())
             self.skip_newlines()
-        return Program(tuple(decls))
+        return Program(tuple(decls), tuple(imports))
+
+    def parse_import_decl(self) -> ImportDecl:
+        kw = self.expect("import")
+        mod_tok = self.expect("IDENT", "Expected module identifier after 'import'")
+        self.expect_stmt_end()
+        return ImportDecl(module_name=mod_tok.value, span=kw.span)
 
     def parse_top_decl(self) -> TopDecl:
         tok = self.peek()
+        if tok.kind == "import":
+            raise ParseError(
+                "'import' declarations must appear at the top of the module before other declarations",
+                tok.span,
+            )
         if tok.kind == "const":
             return self.parse_const_decl()
         if tok.kind == "mem":
@@ -143,7 +164,7 @@ class Parser:
         if tok.kind == "fn":
             return self.parse_fn_decl()
         raise ParseError(
-            f"Expected top-level declaration ('fn', 'pred', 'const', 'mem', 'ext'), got '{tok.value or tok.kind}'",
+            f"Expected top-level declaration ('import', 'fn', 'pred', 'const', 'mem', 'ext'), got '{tok.value or tok.kind}'",
             tok.span,
         )
 

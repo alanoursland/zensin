@@ -157,7 +157,7 @@ def toLeanModuleName (stem : String) : String :=
     | [] => "Zs"
     | h :: _ => if '0' ≤ h && h ≤ '9' then "Zs" ++ camel else camel
 
-def writeIfChanged (path : FilePath) (content : String) : IO Unit := do
+def writeIfChangedBool (path : FilePath) (content : String) : IO Bool := do
   let norm := normalizeLf content
   let mut same := false
   if ← path.pathExists then
@@ -170,6 +170,12 @@ def writeIfChanged (path : FilePath) (content : String) : IO Unit := do
     if let some parent := path.parent then
       IO.FS.createDirAll parent
     IO.FS.writeBinFile path norm.toUTF8
+    return true
+  return false
+
+def writeIfChanged (path : FilePath) (content : String) : IO Unit := do
+  let _ ← writeIfChangedBool path content
+  pure ()
 
 /-- Removes a stale build artifact during quarantine, returning `.error` with an explicit
     diagnostic if removal fails and the file still survives on disk. -/
@@ -971,6 +977,197 @@ private def reportBuildCollision
   IO.eprintln s!"zensin build error: {combinedErr}"
   return 1
 
+/- =========================================================================
+   Multi-File `.zs` Dependency Resolution, Cycle Detection & Topological Loader
+   ========================================================================= -/
+
+structure LoadedZsNode where
+  canonId        : String
+  path           : FilePath
+  relLabel       : String
+  stem           : String
+  moduleName     : String
+  rawSha256      : String
+  closureSha256  : String
+  closureFiles   : List (String × String) -- `(relLabel, rawSha256)` across transitive `.zs` closure
+  depModuleNames : List String            -- transitive imported `moduleName`s in topological order
+  checked        : CheckedZsProgram
+
+private structure ZsGraphState where
+  loaded          : AssocList LoadedZsNode := []
+  topoOrder       : List String := [] -- `canonId`s in bottom-up topological order
+  seenByMod       : AssocList (String × FilePath) := [] -- `modName -> (canonId, path)`
+  seenByModLower  : AssocList (String × String × FilePath) := [] -- `modLower -> (canonId, modName, path)`
+  seenByStemLower : AssocList (String × FilePath) := [] -- `stemLower -> (canonId, path)`
+
+def computeZsClosureSha256 (closureFiles : List (String × String)) : String :=
+  match closureFiles with
+  | [] => sha256Text ""
+  | [(_, singleSha)] => singleSha
+  | _ =>
+      let sorted := (closureFiles.toArray.qsort (fun a b => a.1 < b.1)).toList
+      let payload := String.intercalate "" (sorted.map fun (rel, sha) => s!"file:{rel}:{sha}\n")
+      sha256Text payload
+
+def resolveZsImportPath (importerPath projectRoot : FilePath) (impName : String) :
+    IO (Option FilePath) := do
+  let baseDir := importerPath.parent.getD (FilePath.mk ".")
+  let cands : List FilePath :=
+    [ baseDir / s!"{impName}.zs"
+    , projectRoot / "src" / s!"{impName}.zs"
+    , projectRoot / "examples" / s!"{impName}.zs"
+    , projectRoot / s!"{impName}.zs" ]
+  for c in cands do
+    if ← c.pathExists then
+      return some c
+  return none
+
+private def registerGraphNodeIdentity
+    (st : ZsGraphState) (canonId : String) (sp : FilePath) :
+    Except SourceCollision ZsGraphState := do
+  let stem := sp.fileStem.getD "zs_module"
+  let stemKey := stem.toLower
+  let modName := toLeanModuleName stem
+  let modLower := modName.toLower
+
+  if let some (prevCanon, prevSp) := assocFind? st.seenByMod modName then
+    if prevCanon != canonId then
+      throw {
+        prevPath := prevSp
+        currPath := sp
+        message := s!"Module name collision '{modName}' between '{prevSp}' and '{sp}' (generated specifications and gates would overwrite one another)."
+      }
+
+  if let some (prevCanon, prevSp) := assocFind? st.seenByStemLower stemKey then
+    if prevCanon != canonId then
+      throw {
+        prevPath := prevSp
+        currPath := sp
+        message := s!"Output stem collision '{stem}' between '{prevSp}' and '{sp}'."
+      }
+
+  if let some (prevCanon, prevMod, prevSp) := assocFind? st.seenByModLower modLower then
+    if prevCanon != canonId then
+      throw {
+        prevPath := prevSp
+        currPath := sp
+        message := s!"Case-insensitive module name collision ('{prevMod}' vs '{modName}') between '{prevSp}' and '{sp}'."
+      }
+
+  return {
+    st with
+    seenByMod := assocSet st.seenByMod modName (canonId, sp)
+    seenByModLower := assocSet st.seenByModLower modLower (canonId, modName, sp)
+    seenByStemLower := assocSet st.seenByStemLower stemKey (canonId, sp)
+  }
+
+private def mergeClosureFiles (xs ys : List (String × String)) : List (String × String) :=
+  ys.foldl (fun acc (rel, sha) => if acc.any (fun (r, _) => r == rel) then acc else acc ++ [(rel, sha)]) xs
+
+/-- Recursively loads, cycle-checks, collision-checks, and topologically analyzes `sp` and all
+    of its transitive `.zs` imports. -/
+partial def loadZsModuleRec
+    (sp : FilePath)
+    (relLabelOverride : Option String)
+    (projectRoot : FilePath)
+    (visiting : List (String × String))
+    (st0 : ZsGraphState) : IO (Except String (LoadedZsNode × ZsGraphState)) := do
+  let logicalPath : FilePath :=
+    match relLabelOverride with
+    | some rl =>
+        let cand := projectRoot / rl
+        if rl.isEmpty then sp else cand
+    | none => sp
+  let canonId ← canonicalSourceIdentity logicalPath
+  let relLabel := relLabelOverride.getD (relPosixPath sp projectRoot)
+
+  if let some idx := visiting.findIdx? (fun (cid, _) => cid == canonId) then
+    let cycleTail := (visiting.drop idx).map (·.2) ++ [relLabel]
+    return .error s!"Cyclic import detected: {String.intercalate " -> " cycleTail}"
+
+  if let some existing := assocFind? st0.loaded canonId then
+    return .ok (existing, st0)
+
+  if !(← sp.pathExists) then
+    return .error s!"Source file not found: {sp}"
+
+  let st1 ←
+    match registerGraphNodeIdentity st0 canonId logicalPath with
+    | .ok s => pure s
+    | .error coll => return .error coll.message
+
+  let rawSrc ← IO.FS.readFile sp
+  let rawSha := sha256Text rawSrc
+  match parseProgram rawSrc with
+  | .error parseErr =>
+      return .error s!"{relLabel}: {parseErr}"
+  | .ok prog =>
+      let nextVisiting := visiting ++ [(canonId, relLabel)]
+      let mut curSt := st1
+      let mut transDeps : List LoadedZsNode := []
+      for imp in prog.imports do
+        let resolvedOpt ← do
+          match ← resolveZsImportPath logicalPath projectRoot imp.moduleName with
+          | some p => pure (some p)
+          | none => resolveZsImportPath sp projectRoot imp.moduleName
+        match resolvedOpt with
+        | none =>
+            let expectedPath := (logicalPath.parent.getD (FilePath.mk ".")) / s!"{imp.moduleName}.zs"
+            return .error s!"Import error at {imp.span} in '{relLabel}': Imported module '{imp.moduleName}' not found (expected '{expectedPath}')"
+        | some depPath =>
+            match ← loadZsModuleRec depPath none projectRoot nextVisiting curSt with
+            | .error depErr => return .error depErr
+            | .ok (depNode, stNext) =>
+                curSt := stNext
+                -- Append all transitive ancestors of `depNode` in topological order, then `depNode`
+                for ancCid in curSt.topoOrder do
+                  if let some ancNode := assocFind? curSt.loaded ancCid then
+                    if depNode.depModuleNames.contains ancNode.moduleName &&
+                       !transDeps.any (fun n => n.canonId == ancNode.canonId) then
+                      transDeps := transDeps ++ [ancNode]
+                if !transDeps.any (fun n => n.canonId == depNode.canonId) then
+                  transDeps := transDeps ++ [depNode]
+
+      let depTriples := transDeps.map (fun n => (n.moduleName, n.stem, n.checked))
+      match analyzeProgramWithImports prog depTriples (some relLabel) with
+      | .error semaErr =>
+          return .error (if prog.imports.isEmpty then semaErr else s!"{relLabel}: {semaErr}")
+      | .ok checked =>
+          let stem := logicalPath.fileStem.getD (sp.fileStem.getD "zs_module")
+          let modName := toLeanModuleName stem
+          let allFiles :=
+            transDeps.foldl (fun acc d => mergeClosureFiles acc d.closureFiles) []
+          let fullFiles := mergeClosureFiles allFiles [(relLabel, rawSha)]
+          let closSha := computeZsClosureSha256 fullFiles
+          let node : LoadedZsNode := {
+            canonId := canonId
+            path := sp
+            relLabel := relLabel
+            stem := stem
+            moduleName := modName
+            rawSha256 := rawSha
+            closureSha256 := closSha
+            closureFiles := fullFiles
+            depModuleNames := transDeps.map (·.moduleName)
+            checked := checked
+          }
+          let stFinal : ZsGraphState := {
+            curSt with
+            loaded := assocSet curSt.loaded canonId node
+            topoOrder :=
+              if curSt.topoOrder.contains canonId then curSt.topoOrder
+              else curSt.topoOrder ++ [canonId]
+          }
+          return .ok (node, stFinal)
+
+/-- Loads and analyzes a single `.zs` file on disk together with all of its transitive `.zs` imports. -/
+def loadAndAnalyzeSingleFile (srcPath : FilePath) (projectRootOpt : Option FilePath := none)
+    (relLabelOpt : Option String := none) : IO (Except String LoadedZsNode) := do
+  let projRoot := projectRootOpt.getD (srcPath.parent.getD (FilePath.mk "."))
+  match ← loadZsModuleRec srcPath relLabelOpt projRoot [] {} with
+  | .error e => return .error e
+  | .ok (node, _) => return .ok node
+
 def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
   if opts.sources.isEmpty then
     IO.eprintln "zensin build: no .zs source files specified."
@@ -1007,19 +1204,30 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
     [opts.proofsDir, opts.workspaceDir, opts.projectRoot / "lean"]
 
   let mut resultsMap : AssocList CliModuleResult := []
-  let mut dirtyPreps : List PreparedModule := []
+  let mut requestedUnlinked : AssocList Bool := []
+  let mut requestedMods : List String := []
 
+  -- Seed graph state with all requested root identities upfront so transitive imports
+  -- can never silently collide with any requested root module's Lean name or C stem!
+  let mut graphState : ZsGraphState := {}
+  for (sp, _) in uniqueSources do
+    let cid ← canonicalSourceIdentity sp
+    match registerGraphNodeIdentity graphState cid sp with
+    | .ok gs => graphState := gs
+    | .error coll =>
+        return (← reportBuildCollision opts genDir gateDir coll.prevPath coll.currPath coll.message)
+
+  -- 1. Hard quarantine requested C outputs & load transitive `.zs` dependency graph
+  let mut validRequestedNodes : List LoadedZsNode := []
   for (sp, relLabel) in uniqueSources do
     let stem := sp.fileStem.getD "zs_module"
     let modName := toLeanModuleName stem
+    requestedMods := strSetAdd requestedMods modName
     let gateMod := s!"Gate.{modName}Gate"
-    let specMod := s!"Gen.{modName}"
     let genPath := genDir / s!"{modName}.lean"
     let gatePath := gateDir / s!"{modName}Gate.lean"
     let cDest := opts.buildDir / "c" / s!"{stem}.c"
-    let proofCand := opts.proofsDir / s!"{modName}.lean"
 
-    -- Hard quarantine: unlink stale C output before parsing or gate verification
     match ← quarantineUnlink cDest with
     | .error qErr =>
         let errRes : CliModuleResult :=
@@ -1035,113 +1243,152 @@ def runBuildCmd (opts : BuildCliOpts) : IO UInt32 := do
             errorMessage := some qErr }
         resultsMap := assocSet resultsMap modName errRes
     | .ok wasUnlinked =>
-      if !(← sp.pathExists) then
-        let errRes : CliModuleResult :=
-          { moduleName := modName
-            stem := stem
-            sourcePath := sp.toString
-            sourceSha256 := ""
-            genLeanPath := genPath.toString
-            gateLeanPath := gatePath.toString
-            gateModule := gateMod
-            verified := false
-            quarantined := true
-            errorMessage := some s!"Source file not found: {sp}" }
-        resultsMap := assocSet resultsMap modName errRes
-      else
-        let rawSrc ← IO.FS.readFile sp
-        let srcSha := sha256Text rawSrc
-        match parseAndAnalyze rawSrc with
-        | .error errMsg =>
-            let errRes : CliModuleResult :=
-              { moduleName := modName
-                stem := stem
-                sourcePath := sp.toString
-                sourceSha256 := srcSha
-                genLeanPath := genPath.toString
-                gateLeanPath := gatePath.toString
-                gateModule := gateMod
-                verified := false
-                quarantined := true
-                errorMessage := some errMsg }
-            resultsMap := assocSet resultsMap modName errRes
-        | .ok checked =>
-            let modIR := lowerToModuleIR checked
-            let allObs := checked.fnContracts.foldl (fun acc (_, c) => acc ++ c.obligations) []
-            let knownObIds := allObs.map (·.id)
-            let hasProof ← proofCand.pathExists
-            let mut authoredNs : List String := []
-            let mut customOverrides : List String := []
-            let mut authoredTheorems : List String := []
-            let mut forbiddenTokens : List (Nat × String) := []
-            let mut proofDepMods : List String := []
+        requestedUnlinked := assocSet requestedUnlinked modName wasUnlinked
+        if !(← sp.pathExists) then
+          let errRes : CliModuleResult :=
+            { moduleName := modName
+              stem := stem
+              sourcePath := sp.toString
+              sourceSha256 := ""
+              genLeanPath := genPath.toString
+              gateLeanPath := gatePath.toString
+              gateModule := gateMod
+              verified := false
+              quarantined := true
+              errorMessage := some s!"Source file not found: {sp}" }
+          resultsMap := assocSet resultsMap modName errRes
+        else
+          let rawSrc ← IO.FS.readFile sp
+          let fallbackSha := sha256Text rawSrc
+          match ← loadZsModuleRec sp (some relLabel) opts.projectRoot [] graphState with
+          | .error errMsg =>
+              let errRes : CliModuleResult :=
+                { moduleName := modName
+                  stem := stem
+                  sourcePath := sp.toString
+                  sourceSha256 := fallbackSha
+                  genLeanPath := genPath.toString
+                  gateLeanPath := gatePath.toString
+                  gateModule := gateMod
+                  verified := false
+                  quarantined := true
+                  errorMessage := some errMsg }
+              resultsMap := assocSet resultsMap modName errRes
+          | .ok (node, gsNext) =>
+              graphState := gsNext
+              validRequestedNodes := validRequestedNodes ++ [node]
 
-            if hasProof then
-              let rawProof ← IO.FS.readFile proofCand
-              let insp := inspectAuthoredProofText rawProof knownObIds
-              authoredNs := insp.namespaces
-              customOverrides := insp.customOverrides
-              authoredTheorems := insp.authoredTheorems
-              forbiddenTokens := insp.forbiddenTokens
-              let (depM, depForb) ← discoverTransitiveProofDeps proofCand searchBases
-              proofDepMods := depM
-              forbiddenTokens := forbiddenTokens ++ depForb
+  -- 2. Materialize `Gen/*.lean` and `Gate/*Gate.lean` across the topological closure
+  --    (so imported `Gen.<Dep>` & `Gate.<Dep>Gate` modules always exist and stay fresh!)
+  let neededMods : List String :=
+    validRequestedNodes.foldl
+      (fun acc n => strSetUnion (strSetUnion acc n.depModuleNames) [n.moduleName])
+      []
 
-            let genText := emitLeanSpec checked specMod (some relLabel) (some srcSha)
-            let gateText := emitLeanGate checked modName {
-              specModule := some specMod
-              gateModule := some gateMod
-              authoredProofImport := if hasProof then some modName else none
-              authoredProofNamespaces := authoredNs
-              extraProofModules := proofDepMods
-              sourceLabel := some relLabel
-              sourceSha256 := some srcSha
-            }
-            writeIfChanged genPath genText
-            writeIfChanged gatePath gateText
-            match ← removeGateOleans lakeDir modName with
-            | .error oleanErr =>
-                let errRes : CliModuleResult :=
-                  { moduleName := modName
-                    stem := stem
-                    sourcePath := sp.toString
-                    sourceSha256 := srcSha
-                    genLeanPath := genPath.toString
-                    genLeanSha256 := sha256Text genText
-                    gateLeanPath := gatePath.toString
-                    gateModule := gateMod
-                    verified := false
-                    quarantined := false
-                    obligationsTotal := allObs.length
-                    customOverrides := customOverrides
-                    authoredTheorems := authoredTheorems
-                    forbiddenTokens := forbiddenTokens
-                    errorMessage := some oleanErr }
-                resultsMap := assocSet resultsMap modName errRes
-            | .ok () =>
-                let initRes : CliModuleResult :=
-                  { moduleName := modName
-                    stem := stem
-                    sourcePath := sp.toString
-                    sourceSha256 := srcSha
-                    genLeanPath := genPath.toString
-                    genLeanSha256 := sha256Text genText
-                    gateLeanPath := gatePath.toString
-                    gateModule := gateMod
-                    verified := false
-                    quarantined := wasUnlinked
-                    obligationsTotal := allObs.length
-                    customOverrides := customOverrides
-                    authoredTheorems := authoredTheorems
-                    forbiddenTokens := forbiddenTokens }
-                dirtyPreps := dirtyPreps ++ [{
-                  res := initRes
-                  checked := checked
-                  modIR := modIR
-                  gateText := gateText
-                  relLabel := relLabel
-                  cDestPath := cDest
-                }]
+  let mut modForbiddenMap : AssocList (List (Nat × String)) := []
+  let mut dirtyPreps : List PreparedModule := []
+
+  for cid in graphState.topoOrder do
+    if let some node := assocFind? graphState.loaded cid then
+      if neededMods.contains node.moduleName then
+        let modName := node.moduleName
+        let stem := node.stem
+        let isRequested := requestedMods.contains modName
+        let gateMod := s!"Gate.{modName}Gate"
+        let specMod := s!"Gen.{modName}"
+        let genPath := genDir / s!"{modName}.lean"
+        let gatePath := gateDir / s!"{modName}Gate.lean"
+        let cDest := opts.buildDir / "c" / s!"{stem}.c"
+        let proofCand := opts.proofsDir / s!"{modName}.lean"
+
+        let checked := node.checked
+        let allObs := checked.fnContracts.foldl (fun acc (_, c) => acc ++ c.obligations) []
+        let knownObIds := allObs.map (·.id)
+        let hasProof ← proofCand.pathExists
+        let mut authoredNs : List String := []
+        let mut customOverrides : List String := []
+        let mut authoredTheorems : List String := []
+        let mut localForbidden : List (Nat × String) := []
+        let mut proofDepMods : List String := []
+
+        if hasProof then
+          let rawProof ← IO.FS.readFile proofCand
+          let insp := inspectAuthoredProofText rawProof knownObIds
+          authoredNs := insp.namespaces
+          customOverrides := insp.customOverrides
+          authoredTheorems := insp.authoredTheorems
+          localForbidden := insp.forbiddenTokens
+          let (depM, depForb) ← discoverTransitiveProofDeps proofCand searchBases
+          proofDepMods := depM
+          localForbidden := localForbidden ++ depForb
+
+        -- Inherit any forbidden tokens (`sorry` / `axiom`) from transitive `.zs` dependencies' proofs!
+        let mut inheritedForbidden := localForbidden
+        for depMName in node.depModuleNames do
+          if let some depForb := assocFind? modForbiddenMap depMName then
+            inheritedForbidden := inheritedForbidden ++ depForb
+        modForbiddenMap := assocSet modForbiddenMap modName inheritedForbidden
+
+        let genText := emitLeanSpec checked specMod (some node.relLabel) (some node.closureSha256)
+        let gateText := emitLeanGate checked modName {
+          specModule := some specMod
+          gateModule := some gateMod
+          authoredProofImport := if hasProof then some modName else none
+          authoredProofNamespaces := authoredNs
+          extraProofModules := proofDepMods
+          sourceLabel := some node.relLabel
+          sourceSha256 := some node.closureSha256
+        }
+        let genChanged ← writeIfChangedBool genPath genText
+        let gateChanged ← writeIfChangedBool gatePath gateText
+
+        if isRequested then
+          match ← removeGateOleans lakeDir modName with
+          | .error oleanErr =>
+              let errRes : CliModuleResult :=
+                { moduleName := modName
+                  stem := stem
+                  sourcePath := node.path.toString
+                  sourceSha256 := node.closureSha256
+                  genLeanPath := genPath.toString
+                  genLeanSha256 := sha256Text genText
+                  gateLeanPath := gatePath.toString
+                  gateModule := gateMod
+                  verified := false
+                  quarantined := false
+                  obligationsTotal := allObs.length
+                  customOverrides := customOverrides
+                  authoredTheorems := authoredTheorems
+                  forbiddenTokens := inheritedForbidden
+                  errorMessage := some oleanErr }
+              resultsMap := assocSet resultsMap modName errRes
+          | .ok () =>
+              let wasUnlinked := (assocFind? requestedUnlinked modName).getD false
+              let initRes : CliModuleResult :=
+                { moduleName := modName
+                  stem := stem
+                  sourcePath := node.path.toString
+                  sourceSha256 := node.closureSha256
+                  genLeanPath := genPath.toString
+                  genLeanSha256 := sha256Text genText
+                  gateLeanPath := gatePath.toString
+                  gateModule := gateMod
+                  verified := false
+                  quarantined := wasUnlinked
+                  obligationsTotal := allObs.length
+                  customOverrides := customOverrides
+                  authoredTheorems := authoredTheorems
+                  forbiddenTokens := inheritedForbidden }
+              dirtyPreps := dirtyPreps ++ [{
+                res := initRes
+                checked := checked
+                modIR := lowerToModuleIR checked
+                gateText := gateText
+                relLabel := node.relLabel
+                cDestPath := cDest
+              }]
+        else if genChanged || gateChanged then
+          let _ ← removeGateOleans lakeDir modName
 
   if !dirtyPreps.isEmpty then
     let batchTargets := dirtyPreps.map (fun p => s!"+{p.res.gateModule}")
@@ -1231,32 +1478,77 @@ private def replaceWholeWord (text target replacement : String) : String :=
 
 def runVerifyStdinCmd (opts : VerifyStdinOpts) : IO UInt32 := do
   let rawSrc ← IO.FS.readFile opts.inputFile
-  let srcSha := sha256Text rawSrc
+  let rawSha := sha256Text rawSrc
   let modName := opts.moduleName
   let specMod := s!"__LiveGen_{modName}"
   let gateMod := s!"__LiveGate_{modName}"
-  let genPath := opts.buildDir / "lean" / "Gen" / s!"{modName}.lean"
-  let gatePath := opts.buildDir / "lean" / "Gate" / s!"{modName}Gate.lean"
+  let genDir := opts.buildDir / "lean" / "Gen"
+  let gateDir := opts.buildDir / "lean" / "Gate"
+  let lakeDir := opts.buildDir / "lean" / ".lake"
+  let genPath := genDir / s!"{modName}.lean"
+  let gatePath := gateDir / s!"{modName}Gate.lean"
   let proofCand := opts.proofsDir / s!"{modName}.lean"
   let searchBases : List FilePath := [opts.proofsDir, opts.workspaceDir, opts.projectRoot / "lean"]
 
-  match parseAndAnalyze rawSrc with
-  | .error errMsg =>
-      let errRes : CliModuleResult :=
-        { moduleName := modName
-          stem := modName
-          sourcePath := opts.sourceLabel
-          sourceSha256 := srcSha
-          genLeanPath := genPath.toString
-          gateLeanPath := gatePath.toString
-          gateModule := gateMod
-          verified := false
-          quarantined := true
-          errorMessage := some errMsg }
-      if let some jPath := opts.jsonOut then
-        writeIfChanged jPath (encodeBuildResultsJson [errRes])
-      IO.eprintln errMsg
-      return 1
+  let emitVerifyErr (sha : String) (errMsg : String) : IO UInt32 := do
+    let errRes : CliModuleResult :=
+      { moduleName := modName
+        stem := modName
+        sourcePath := opts.sourceLabel
+        sourceSha256 := sha
+        genLeanPath := genPath.toString
+        gateLeanPath := gatePath.toString
+        gateModule := gateMod
+        verified := false
+        quarantined := true
+        errorMessage := some errMsg }
+    if let some jPath := opts.jsonOut then
+      writeIfChanged jPath (encodeBuildResultsJson [errRes])
+    IO.eprintln errMsg
+    return 1
+
+  let prog ←
+    match parseProgram rawSrc with
+    | .error e => return (← emitVerifyErr rawSha e)
+    | .ok p => pure p
+
+  -- Resolve any `.zs` imports relative to the logical source path (`projectRoot / sourceLabel`)
+  let logicalSrcPath : FilePath :=
+    let cand := opts.projectRoot / opts.sourceLabel
+    if opts.sourceLabel.isEmpty then opts.inputFile else cand
+  let logicalCanonId ← canonicalSourceIdentity logicalSrcPath
+
+  let mut graphState : ZsGraphState := {}
+  match registerGraphNodeIdentity graphState logicalCanonId logicalSrcPath with
+  | .ok gs => graphState := gs
+  | .error coll => return (← emitVerifyErr rawSha coll.message)
+
+  let mut transDeps : List LoadedZsNode := []
+  for imp in prog.imports do
+    match ← resolveZsImportPath logicalSrcPath opts.projectRoot imp.moduleName with
+    | none =>
+        let expectedPath := (logicalSrcPath.parent.getD (FilePath.mk ".")) / s!"{imp.moduleName}.zs"
+        return (← emitVerifyErr rawSha s!"Import error at {imp.span} in '{opts.sourceLabel}': Imported module '{imp.moduleName}' not found (expected '{expectedPath}')")
+    | some depPath =>
+        match ← loadZsModuleRec depPath none opts.projectRoot [(logicalCanonId, opts.sourceLabel)] graphState with
+        | .error depErr => return (← emitVerifyErr rawSha depErr)
+        | .ok (depNode, gsNext) =>
+            graphState := gsNext
+            for ancCid in graphState.topoOrder do
+              if let some ancNode := assocFind? graphState.loaded ancCid then
+                if depNode.depModuleNames.contains ancNode.moduleName &&
+                   !transDeps.any (fun n => n.canonId == ancNode.canonId) then
+                  transDeps := transDeps ++ [ancNode]
+            if !transDeps.any (fun n => n.canonId == depNode.canonId) then
+              transDeps := transDeps ++ [depNode]
+
+  let allFiles := transDeps.foldl (fun acc d => mergeClosureFiles acc d.closureFiles) []
+  let fullFiles := mergeClosureFiles allFiles [(opts.sourceLabel, rawSha)]
+  let srcSha := computeZsClosureSha256 fullFiles
+
+  let depTriples := transDeps.map (fun n => (n.moduleName, n.stem, n.checked))
+  match analyzeProgramWithImports prog depTriples (some opts.sourceLabel) with
+  | .error errMsg => return (← emitVerifyErr srcSha errMsg)
   | .ok checked =>
       let allObs := checked.fnContracts.foldl (fun acc (_, c) => acc ++ c.obligations) []
       let knownObIds := allObs.map (·.id)
@@ -1279,6 +1571,47 @@ def runVerifyStdinCmd (opts : VerifyStdinOpts) : IO UInt32 := do
         proofDepMods := depM
         forbiddenTokens := forbiddenTokens ++ depForb
 
+      -- Materialize `Gen/<Dep>.lean` & `Gate/<Dep>Gate.lean` for on-disk `.zs` dependencies
+      -- (NEVER emitting C files during unsaved `verify-stdin`!)
+      let mut depGateTargets : List String := []
+      if !transDeps.isEmpty then
+        IO.FS.createDirAll genDir
+        IO.FS.createDirAll gateDir
+        for depNode in transDeps do
+          let dMod := depNode.moduleName
+          let dSpec := s!"Gen.{dMod}"
+          let dGate := s!"Gate.{dMod}Gate"
+          let dGenPath := genDir / s!"{dMod}.lean"
+          let dGatePath := gateDir / s!"{dMod}Gate.lean"
+          let dProofCand := opts.proofsDir / s!"{dMod}.lean"
+          let dHasProof ← dProofCand.pathExists
+          let mut dNs : List String := []
+          let mut dExtra : List String := []
+          if dHasProof then
+            let dRawProof ← IO.FS.readFile dProofCand
+            let dObs := (depNode.checked.fnContracts.foldl (fun acc (_, c) => acc ++ c.obligations) []).map (·.id)
+            let dInsp := inspectAuthoredProofText dRawProof dObs
+            dNs := dInsp.namespaces
+            forbiddenTokens := forbiddenTokens ++ dInsp.forbiddenTokens
+            let (dm, df) ← discoverTransitiveProofDeps dProofCand searchBases
+            dExtra := dm
+            forbiddenTokens := forbiddenTokens ++ df
+          let dGenText := emitLeanSpec depNode.checked dSpec (some depNode.relLabel) (some depNode.closureSha256)
+          let dGateText := emitLeanGate depNode.checked dMod {
+            specModule := some dSpec
+            gateModule := some dGate
+            authoredProofImport := if dHasProof then some dMod else none
+            authoredProofNamespaces := dNs
+            extraProofModules := dExtra
+            sourceLabel := some depNode.relLabel
+            sourceSha256 := some depNode.closureSha256
+          }
+          let gChg ← writeIfChangedBool dGenPath dGenText
+          let gtChg ← writeIfChangedBool dGatePath dGateText
+          if gChg || gtChg then
+            let _ ← removeGateOleans lakeDir dMod
+          depGateTargets := strSetAdd depGateTargets s!"+{dGate}"
+
       let baseRes : CliModuleResult :=
         { moduleName := modName
           stem := modName
@@ -1294,7 +1627,8 @@ def runVerifyStdinCmd (opts : VerifyStdinOpts) : IO UInt32 := do
           authoredTheorems := authoredTheorems
           forbiddenTokens := forbiddenTokens }
 
-      let depTargets := ["+Zensin.Tactics", "+Zensin.AxiomAudit"] ++ proofDepMods.map (s!"+{·}")
+      let depTargets :=
+        ["+Zensin.Tactics", "+Zensin.AxiomAudit"] ++ depGateTargets ++ proofDepMods.map (s!"+{·}")
       let depArgs := ["build"] ++ (if opts.reconfigure then ["-R"] else []) ++ depTargets
       let (depOk, depOut) ← invokeSubprocess opts.lakeBin depArgs.toArray (some opts.workspaceDir)
       if !depOk then
@@ -1303,9 +1637,14 @@ def runVerifyStdinCmd (opts : VerifyStdinOpts) : IO UInt32 := do
           writeIfChanged jPath (encodeBuildResultsJson [failRes])
         return 1
 
-      let genCode := emitLeanSpec checked specMod (some opts.sourceLabel) (some srcSha)
+      let genCodeRaw := emitLeanSpec checked specMod (some opts.sourceLabel) (some srcSha)
+      let (genImps, genCodeStripped) := stripLeanImportDecls genCodeRaw
       let mut mergedImports : List String :=
         ["Std.Tactic.BVDecide", "Zensin.Tactics", "Zensin.AxiomAudit"]
+      for gimp in genImps do
+        if gimp != s!"Gen.{modName}" && !mergedImports.contains gimp then
+          mergedImports := mergedImports ++ [gimp]
+
       let mut proofInline := ""
       if hasProof then
         let (extractedImps, strippedProof) := stripLeanImportDecls rawProof
@@ -1322,14 +1661,17 @@ def runVerifyStdinCmd (opts : VerifyStdinOpts) : IO UInt32 := do
         sourceLabel := some opts.sourceLabel
         sourceSha256 := some srcSha
       }
-      let (_, gateStripped) := stripLeanImportDecls rawGate
+      let (gateImps, gateStripped) := stripLeanImportDecls rawGate
+      for gtimp in gateImps do
+        if gtimp != specMod && gtimp != "__InlineProof" && gtimp != s!"Gen.{modName}" && !mergedImports.contains gtimp then
+          mergedImports := mergedImports ++ [gtimp]
       let gateNoImps := replaceWholeWord gateStripped "(some `__InlineProof)" "none"
 
       let importHeader := String.intercalate "\n" (mergedImports.map (s!"import {·}"))
       let depEvalLines := proofDepMods.map fun wimp =>
         s!"#eval show Lean.Meta.MetaM Unit from do let _ ← Zensin.AxiomAudit.verifyModuleAxioms `{wimp} true; pure ()"
       let harnessParts :=
-        [importHeader, genCode] ++
+        [importHeader, genCodeStripped] ++
         (if (strTrim proofInline).isEmpty then [] else [proofInline]) ++
         depEvalLines ++
         [gateNoImps]
@@ -1447,53 +1789,52 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln e
           return 1
       | .ok prog =>
-          IO.println s!"PARSED: {srcFile} ({prog.decls.length} top-level declarations)"
+          IO.println s!"PARSED: {srcFile} ({prog.imports.length} imports, {prog.decls.length} top-level declarations)"
           return 0
 
-  | "check" :: srcFile :: _ =>
-      let raw ← IO.FS.readFile srcFile
-      match parseAndAnalyze raw with
+  | "check" :: srcFile :: rest =>
+      let projOpt := (findFlagVal "--project-root" rest).map System.FilePath.mk
+      match ← loadAndAnalyzeSingleFile (System.FilePath.mk srcFile) projOpt none with
       | .error e =>
           IO.eprintln e
           return 1
-      | .ok checked =>
+      | .ok node =>
+          let checked := node.checked
           let totalObs := checked.fnContracts.foldl (fun n (_, c) => n + c.obligations.length) 0
-          IO.println s!"OK: {srcFile} ({checked.preds.length} predicates, {checked.fnContracts.length} functions, {totalObs} proof obligations)"
+          IO.println s!"OK: {srcFile} ({checked.importedModules.length} imported modules, {checked.preds.length} predicates, {checked.fnContracts.length} functions, {totalObs} local proof obligations)"
           return 0
 
   | "emit-gen" :: srcFile :: rest =>
-      let raw ← IO.FS.readFile srcFile
-      match parseAndAnalyze raw with
+      let projOpt := (findFlagVal "--project-root" rest).map System.FilePath.mk
+      let srcLbl := findFlagVal "--source-label" rest
+      match ← loadAndAnalyzeSingleFile (System.FilePath.mk srcFile) projOpt srcLbl with
       | .error e =>
           IO.eprintln e
           return 1
-      | .ok checked =>
-          let stem := (System.FilePath.mk srcFile).fileStem.getD "ZsModule"
-          let defMod := s!"Gen.{toLeanModuleName stem}"
+      | .ok node =>
+          let defMod := s!"Gen.{node.moduleName}"
           let modName := (findFlagVal "--module" rest).getD defMod
-          let srcLbl := findFlagVal "--source-label" rest
-          let shaOpt := (findFlagVal "--sha256" rest).orElse (fun _ => if srcLbl.isSome then some (sha256Text raw) else none)
-          let outText := emitLeanSpec checked modName srcLbl shaOpt
+          let shaOpt := (findFlagVal "--sha256" rest).orElse (fun _ => if srcLbl.isSome then some node.closureSha256 else none)
+          let outText := emitLeanSpec node.checked modName srcLbl shaOpt
           match findFlagVal "-o" rest with
           | some outPath => writeIfChanged outPath outText
           | none => IO.print outText
           return 0
 
   | "emit-gate" :: srcFile :: rest =>
-      let raw ← IO.FS.readFile srcFile
-      match parseAndAnalyze raw with
+      let projOpt := (findFlagVal "--project-root" rest).map System.FilePath.mk
+      let srcLbl := findFlagVal "--source-label" rest
+      match ← loadAndAnalyzeSingleFile (System.FilePath.mk srcFile) projOpt srcLbl with
       | .error e =>
           IO.eprintln e
           return 1
-      | .ok checked =>
-          let stem := (System.FilePath.mk srcFile).fileStem.getD "ZsModule"
-          let modName := (findFlagVal "--module" rest).getD (toLeanModuleName stem)
+      | .ok node =>
+          let modName := (findFlagVal "--module" rest).getD node.moduleName
           let specMod := findFlagVal "--spec-module" rest
           let gateMod := findFlagVal "--gate-module" rest
           let proofImp := findFlagVal "--proof-import" rest
-          let srcLbl := findFlagVal "--source-label" rest
-          let shaOpt := (findFlagVal "--sha256" rest).orElse (fun _ => some (sha256Text raw))
-          let outText := emitLeanGate checked modName {
+          let shaOpt := (findFlagVal "--sha256" rest).orElse (fun _ => some node.closureSha256)
+          let outText := emitLeanGate node.checked modName {
             specModule := specMod
             gateModule := gateMod
             authoredProofImport := proofImp
@@ -1506,18 +1847,18 @@ def main (args : List String) : IO UInt32 := do
           return 0
 
   | "emit-c-preview" :: srcFile :: rest =>
-      let raw ← IO.FS.readFile srcFile
-      match parseAndAnalyze raw with
+      let projOpt := (findFlagVal "--project-root" rest).map System.FilePath.mk
+      let srcLbl := findFlagVal "--source-label" rest
+      match ← loadAndAnalyzeSingleFile (System.FilePath.mk srcFile) projOpt srcLbl with
       | .error e =>
           IO.eprintln e
           return 1
-      | .ok checked =>
-          let modIR := lowerToModuleIR checked
+      | .ok node =>
+          let modIR := lowerToModuleIR node.checked
           let useLines := rest.contains "--line-directives"
-          let srcLbl := findFlagVal "--source-label" rest
           let cCode := Zensin.emitVerifiedModuleC11WithMeta modIR {
             lineDirectives := useLines
-            sourceLabel := srcLbl
+            sourceLabel := srcLbl.orElse (fun _ => some node.relLabel)
           }
           match findFlagVal "-o" rest with
           | some outPath => writeIfChanged outPath cCode

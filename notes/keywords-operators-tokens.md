@@ -10,6 +10,7 @@ Minimal Zs keeps its keyword table deliberately tiny. Every top-level or stateme
 
 | Keyword | Category | Role & Example | Status |
 | :--- | :--- | :--- | :--- |
+| `import` | Module | Explicit top-level module composition (`import frame_allocator`) | Core |
 | `let` | Binding | Introduces variables and tuple bindings (`let x`, `let x = 0`, `let (q, r) = ...`) | Core |
 | `fn` | Declaration | Defines a function (`fn div_mod(a, b) -> (q, r) { ... }`) | Core |
 | `must` | Proof Gate | Compile-time proof obligation (`must(b != 0)`, `must(x: ValidCap)`, `must(false)`) | Core |

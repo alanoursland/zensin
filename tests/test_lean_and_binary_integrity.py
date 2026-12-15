@@ -17,14 +17,14 @@ from zsc.audit import (
     find_lean_toolchain,
     strip_lean_comments,
 )
-from zsc.builder import LEAN_CORE_ASSETS, build_project, discover_default_sources, ensure_zensin_exe, load_manifest, resolve_project_layout, sha256_text
+from zsc.builder import LEAN_CORE_ASSETS, build_project, compute_transitive_zs_closure, discover_default_sources, ensure_zensin_exe, load_manifest, resolve_project_layout, sha256_text
 from zsc.codegen_c import emit_c
 from zsc.codegen_lean import emit_lean_spec
 from zsc.codegen_py import load_python_module
 from zsc.codegen_rust import emit_rust
 from zsc.parser import parse
 from zsc.printer import print_program
-from zsc.sema import analyze
+from zsc.sema import analyze, analyze_file
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -50,6 +50,7 @@ GENERATED_MAPPING = (
     ("examples/riscv_trap_kernel.zs", "RiscvTrapKernel"),
     ("examples/secded_ecc.zs", "SecdedEcc"),
     ("examples/cfi_glitch_guard.zs", "CfiGlitchGuard"),
+    ("examples/microkernel_boot.zs", "MicrokernelBoot"),
     ("editors/vscode-zensin/lsp_tokens.zs", "LspTokens"),
 )
 
@@ -343,14 +344,16 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         for rel_zs, mod_name in GENERATED_MAPPING:
             with self.subTest(module=mod_name):
                 zs_path = ROOT_DIR / rel_zs
-                zs_text = zs_path.read_text(encoding="utf-8")
-                checked = analyze(parse(zs_text))
+                checked = analyze_file(zs_path, project_root=ROOT_DIR)
+                closure_sha, _, _ = compute_transitive_zs_closure(
+                    zs_path, resolve_project_layout(ROOT_DIR)
+                )
                 spec_mod = f"Gen.{mod_name}"
                 expected_spec = emit_lean_spec(
                     checked,
                     spec_mod,
                     source_label=rel_zs,
-                    source_sha256=sha256_text(zs_text),
+                    source_sha256=closure_sha,
                 )
                 spec_path = BUILD_DIR / "lean" / "Gen" / f"{mod_name}.lean"
                 actual_spec = spec_path.read_text(encoding="utf-8")
@@ -425,6 +428,41 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
         self.assertIn("frame_allocator.zs", dwarf_out)
         self.assertRegex(dwarf_out, r"frame_allocator\.zs\s+20\s+0x")
 
+        # Multi-file compositional `#line` DWARF mapping check (`microkernel_boot.c` spans 6 `.zs` files!)
+        mb_c_file = BUILD_DIR / "c" / "microkernel_boot.c"
+        mb_c_text = mb_c_file.read_text(encoding="utf-8")
+        for orig_file in (
+            "examples/frame_allocator.zs",
+            "examples/capability_vault.zs",
+            "examples/sv39_mmu_grown.zs",
+            "examples/microkernel_ipc.zs",
+            "examples/riscv_trap_kernel.zs",
+            "examples/microkernel_boot.zs",
+        ):
+            self.assertIn(f'"{orig_file}"', mb_c_text)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mb_obj = Path(tmpdir) / "microkernel_boot_dbg.o"
+            subprocess.run(
+                [GCC_BIN, "-std=c11", "-ffreestanding", "-g", "-c", str(mb_c_file), "-o", str(mb_obj)],
+                check=True,
+                capture_output=True,
+            )
+            mb_dwarf = subprocess.run(
+                [OBJDUMP_BIN, "--dwarf=decodedline", str(mb_obj)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        for orig_stem in (
+            "frame_allocator.zs",
+            "capability_vault.zs",
+            "sv39_mmu_grown.zs",
+            "microkernel_ipc.zs",
+            "riscv_trap_kernel.zs",
+            "microkernel_boot.zs",
+        ):
+            self.assertIn(orig_stem, mb_dwarf)
+
     @unittest.skipIf(GCC_BIN is None or RUSTC_BIN is None or NM_BIN is None, "gcc/rustc/nm missing")
     def test_compiled_object_files_have_zero_undefined_runtime_or_panic_symbols(self) -> None:
         """Inspects actual x86-64 `.o` machine-code symbol tables with `nm -u` on
@@ -488,6 +526,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "RiscvTrapKernel",
             "SecdedEcc",
             "CfiGlitchGuard",
+            "MicrokernelBoot",
         ]
         build_targets = ["Zensin", *[f"+{m}" for m in proof_mods], *[f"+{g}" for g in gate_mods]]
 
@@ -529,6 +568,10 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Zensin.lowerPureSurfaceCallee_sound",
             "Zensin.anfExprOpt_sound",
             "Zensin.anfExprOpt_c_left_to_right_sound",
+            "Zensin.ModuleIR.link_extends",
+            "Zensin.compositional_module_verified",
+            "Zensin.extConforms_link",
+            "Zensin.compositional_c_compilation_sound",
         )
         authored_theorems = (
             "Proofs.FrameAllocator.alloc_specific_frame_oom_when_taken",
@@ -570,6 +613,11 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             "Proofs.SecdedEcc.secded_heals_any_1bit_flip",
             "Proofs.SecdedEcc.secded_detects_any_2bit_flip",
             "Proofs.CfiGlitchGuard.cfi_signature_bijection_under_triple_branch_skip",
+            "Proofs.MicrokernelBoot.boot_partition_oom_rollback_restores_all_subsystems",
+            "Proofs.MicrokernelBoot.boot_partition_domain_compositional_correctness_and_isolation",
+            "Proofs.MicrokernelBoot.dispatch_syscall_page_fault_fails_closed",
+            "Proofs.MicrokernelBoot.dispatch_syscall_seu_corrupt_cap_traps_before_ipc",
+            "Proofs.MicrokernelBoot.end_to_end_verified_syscall_ipc_rendezvous",
         )
         module_gates = tuple(f"{g}.verified_module" for g in gate_mods)
         all_targets = core_pure_theorems + authored_theorems + module_gates

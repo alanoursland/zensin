@@ -73,22 +73,25 @@ structure ZsPredInfo where
   deriving Inhabited
 
 structure ZsMemInfo where
-  name     : String
-  size     : Nat
-  elemType : ZsTypeExpr
-  span     : ZsSpan
+  name       : String
+  size       : Nat
+  elemType   : ZsTypeExpr
+  span       : ZsSpan
+  sourceFile : Option String := none
   deriving Inhabited
 
 structure ZsConstInfo where
-  name  : String
-  ty    : ZsTypeExpr
-  value : ZsExpr
-  span  : ZsSpan
+  name       : String
+  ty         : ZsTypeExpr
+  value      : ZsExpr
+  span       : ZsSpan
+  sourceFile : Option String := none
   deriving Inhabited
 
 structure ZsFnContract where
   name             : String
   isExt            : Bool
+  isImported       : Bool := false
   params           : List ZsParam
   paramPhysTypes   : List ZsTypeExpr
   retName          : Option String
@@ -102,14 +105,29 @@ structure ZsFnContract where
   readsMem         : List String := []
   writesMem        : List String := []
   span             : ZsSpan := {}
+  sourceFile       : Option String := none
+  deriving Inhabited
+
+structure ImportedZsModule where
+  moduleName  : String
+  stem        : String
+  sourceLabel : Option String := none
+  decls       : List ZsTopDecl := []
+  consts      : AssocList ZsConstInfo := []
+  mems        : AssocList ZsMemInfo := []
+  preds       : AssocList ZsPredInfo := []
+  fnContracts : AssocList ZsFnContract := []
   deriving Inhabited
 
 structure CheckedZsProgram where
-  program     : ZsProgram
-  consts      : AssocList ZsConstInfo
-  mems        : AssocList ZsMemInfo
-  preds       : AssocList ZsPredInfo
-  fnContracts : AssocList ZsFnContract
+  program         : ZsProgram
+  localProgram    : ZsProgram := {}
+  consts          : AssocList ZsConstInfo
+  mems            : AssocList ZsMemInfo
+  preds           : AssocList ZsPredInfo
+  fnContracts     : AssocList ZsFnContract
+  importedModules : List ImportedZsModule := []
+  sourceLabel     : Option String := none
   deriving Inhabited
 
 /- =========================================================================
@@ -854,18 +872,24 @@ private partial def checkStmtSeq
    Top-Level Multi-Pass Analyzer (`analyzeProgram`)
    ========================================================================= -/
 
-private def collectTopDecls (prog : ZsProgram) : SemaM Unit := do
+private def collectTopDecls (prog : ZsProgram)
+    (importedOrigins : AssocList String := [])
+    (localSourceFile : Option String := none) : SemaM Unit := do
   let mut seen : AssocList ZsSpan := []
   for d in prog.decls do
+    if let some originMod := assocFind? importedOrigins d.name then
+      semaFail d.span s!"Declaration '{d.name}' conflicts with imported declaration from '{originMod}'"
     if let some firstSp := assocFind? seen d.name then
       semaFail d.span s!"Duplicate top-level declaration '{d.name}' (first defined at {firstSp})"
     seen := assocSet seen d.name d.span
     match d with
     | .constDecl name _ val sp =>
-        modify fun s => { s with consts := assocSet s.consts name { name, ty := u64ZsType, value := val, span := sp } }
+        let ci : ZsConstInfo := { name, ty := u64ZsType, value := val, span := sp, sourceFile := localSourceFile }
+        modify fun s => { s with consts := assocSet s.consts name ci }
     | .memDecl name size elemT sp =>
         let phys ← resolvePhysType (some elemT) sp false
-        modify fun s => { s with mems := assocSet s.mems name { name, size, elemType := phys, span := sp } }
+        let mi : ZsMemInfo := { name, size, elemType := phys, span := sp, sourceFile := localSourceFile }
+        modify fun s => { s with mems := assocSet s.mems name mi }
     | .predDecl name params body sp =>
         modify fun s => { s with preds := assocSet s.preds name { name, params, body, span := sp } }
     | .extFnDecl name _ _ _ _ | .fnDecl name _ _ _ _ _ =>
@@ -888,8 +912,10 @@ private partial def exprCalledIdents : ZsExpr → List String
   | .call callee args _ =>
       args.foldl (fun acc a => strSetUnion acc (exprCalledIdents a)) (exprCalledIdents callee)
 
-private def checkConsts (prog : ZsProgram) : SemaM Unit := do
-  let mut env : AssocList ZsTypeExpr := []
+private def checkConsts (prog : ZsProgram)
+    (initEnv : AssocList ZsTypeExpr := [])
+    (localSourceFile : Option String := none) : SemaM Unit := do
+  let mut env : AssocList ZsTypeExpr := initEnv
   for d in prog.decls do
     match d with
     | .constDecl name typeAnn val sp =>
@@ -900,12 +926,13 @@ private def checkConsts (prog : ZsProgram) : SemaM Unit := do
           let expected ← resolvePhysType (some tAnn) sp true
           if valT != expected then
             semaFail sp s!"Constant '{name}' expected {formatZsType expected}, got {formatZsType valT}"
-        modify fun s => { s with consts := assocSet s.consts name { name, ty := valT, value := val, span := sp } }
+        let ci : ZsConstInfo := { name, ty := valT, value := val, span := sp, sourceFile := localSourceFile }
+        modify fun s => { s with consts := assocSet s.consts name ci }
         env := assocSet env name valT
     | _ => pure ()
 
-private def checkPreds (prog : ZsProgram) : SemaM Unit := do
-  let mut checkedPredNames : List String := []
+private def checkPreds (prog : ZsProgram) (initCheckedPreds : List String := []) : SemaM Unit := do
+  let mut checkedPredNames : List String := initCheckedPreds
   for d in prog.decls do
     match d with
     | .predDecl name params body sp =>
@@ -927,7 +954,7 @@ private def checkPreds (prog : ZsProgram) : SemaM Unit := do
         checkedPredNames := strSetAdd checkedPredNames name
     | _ => pure ()
 
-private def buildFnHeaders (prog : ZsProgram) : SemaM Unit := do
+private def buildFnHeaders (prog : ZsProgram) (localSourceFile : Option String := none) : SemaM Unit := do
   for d in prog.decls do
     let (isExt, optHeader) :=
       match d with
@@ -994,6 +1021,7 @@ private def buildFnHeaders (prog : ZsProgram) : SemaM Unit := do
       let contract : ZsFnContract :=
         { name
           isExt
+          isImported := false
           params
           paramPhysTypes := pPhys
           retName
@@ -1001,7 +1029,8 @@ private def buildFnHeaders (prog : ZsProgram) : SemaM Unit := do
           preconditions
           postconditions
           localPhysTypes := initLocals
-          span := sp }
+          span := sp
+          sourceFile := localSourceFile }
       modify fun s => { s with contracts := assocSet s.contracts name contract }
 
 private partial def scanExprImpurity (st : SemaState) (eOpt : Option ZsExpr)
@@ -1150,30 +1179,259 @@ private def checkFnBody (fnName : String) (params : List ZsParam) (body : List Z
       semaFail fnSpan s!"Function '{fnName}' declares return type '{formatZsType rTy}' but not all control-flow paths return a value"
   modify fun s => { s with contracts := assocSet s.contracts fnName finalC }
 
-def analyzeProgram (prog : ZsProgram) : Except String CheckedZsProgram := do
+/- =========================================================================
+   Compositional Multi-Module (`import`) Symbol Merging & Semantic Analysis
+   ========================================================================= -/
+
+private inductive ConstEvalVal where
+  | word (w : Zensin.Word)
+  | bool (b : Bool)
+  deriving DecidableEq
+
+private partial def evalPureConstVal? (consts : AssocList ZsConstInfo) (fuel : Nat := 64) :
+    ZsExpr → Option ConstEvalVal
+  | .intLit val _ _ => some (.word (BitVec.ofNat 64 val))
+  | .boolLit b _ => some (.bool b)
+  | .ident name _ =>
+      match fuel, assocFind? consts name with
+      | fuel' + 1, some ci => evalPureConstVal? consts fuel' ci.value
+      | _, _ => none
+  | .unary op operand _ =>
+      match op, evalPureConstVal? consts fuel operand with
+      | "-", some (.word w) => some (.word (-w))
+      | "~", some (.word w) => some (.word (~~~w))
+      | "!", some (.bool b) => some (.bool (!b))
+      | _, _ => none
+  | .binary op l r _ =>
+      match evalPureConstVal? consts fuel l, evalPureConstVal? consts fuel r with
+      | some (.word a), some (.word b) =>
+          match op with
+          | "+"  => some (.word (a + b))
+          | "-"  => some (.word (a - b))
+          | "*"  => some (.word (a * b))
+          | "/"  => if b == 0#64 then none else some (.word (a / b))
+          | "%"  => if b == 0#64 then none else some (.word (a % b))
+          | "&"  => some (.word (a &&& b))
+          | "|"  => some (.word (a ||| b))
+          | "^"  => some (.word (a ^^^ b))
+          | "<<" => if b < 64#64 then some (.word (a <<< b)) else none
+          | ">>" => if b < 64#64 then some (.word (a >>> b)) else none
+          | "==" => some (.bool (a == b))
+          | "!=" => some (.bool (a != b))
+          | "<"  => some (.bool (a < b))
+          | "<=" => some (.bool (a <= b))
+          | ">"  => some (.bool (b < a))
+          | ">=" => some (.bool (b <= a))
+          | _    => none
+      | some (.bool a), some (.bool b) =>
+          match op with
+          | "&&" => some (.bool (a && b))
+          | "||" => some (.bool (a || b))
+          | "==" => some (.bool (a == b))
+          | "!=" => some (.bool (a != b))
+          | _    => none
+      | _, _ => none
+  | _ => none
+
+private def predParamPhysName (p : ZsParam) : String :=
+  match p.typeAnn with
+  | none => "u64"
+  | some t => formatZsType t
+
+private def alphaNormalizePredBody (consts : AssocList ZsConstInfo) (params : List ZsParam)
+    (body : ZsExpr) : ZsExpr :=
+  let paramRename : AssocList ZsExpr :=
+    (List.zip (List.range params.length) params).map fun (idx, p) =>
+      (p.name, .ident s!"__p{idx}" {})
+  let constFold : AssocList ZsExpr :=
+    consts.foldl
+      (fun acc (cname, ci) =>
+        if params.any (fun p => p.name == cname) then acc
+        else
+          match evalPureConstVal? consts 64 ci.value with
+          | some (.word w) => assocSet acc cname (.intLit w.toNat "" {})
+          | some (.bool b) => assocSet acc cname (.boolLit b {})
+          | none => acc)
+      paramRename
+  substZsExpr body constFold
+
+private def predsEquivalent
+    (constsA : AssocList ZsConstInfo) (piA : ZsPredInfo)
+    (constsB : AssocList ZsConstInfo) (piB : ZsPredInfo) : Bool :=
+  piA.params.length == piB.params.length &&
+  (List.zip piA.params piB.params).all (fun (p1, p2) => predParamPhysName p1 == predParamPhysName p2) &&
+  alphaNormalizePredBody constsA piA.params piA.body ==
+    alphaNormalizePredBody constsB piB.params piB.body
+
+private def extContractsEquivalent (cA cB : ZsFnContract) : Bool :=
+  cA.isExt && cB.isExt &&
+  cA.params.length == cB.params.length &&
+  cA.paramPhysTypes == cB.paramPhysTypes &&
+  cA.retPhysType == cB.retPhysType &&
+  (let pMap : AssocList ZsExpr :=
+     (List.zip (List.range cA.params.length) cB.params).map fun (i, p) => (p.name, .ident s!"__p{i}" {})
+   let pMapA : AssocList ZsExpr :=
+     (List.zip (List.range cA.params.length) cA.params).map fun (i, p) => (p.name, .ident s!"__p{i}" {})
+   let rMapA := assocSet pMapA (cA.retName.getD "__ret") (.ident "__ret" {})
+   let rMapB := assocSet pMap (cB.retName.getD "__ret") (.ident "__ret" {})
+   cA.preconditions.map (fun e => substZsExpr e pMapA) ==
+     cB.preconditions.map (fun e => substZsExpr e pMap) &&
+   cA.postconditions.map (fun e => substZsExpr e rMapA) ==
+     cB.postconditions.map (fun e => substZsExpr e rMapB))
+
+/-- Analyzes `prog` against topologically ordered, already-analyzed imported `.zs` modules
+    `deps = [(modName, stem, depChecked), ...]`. Enforces cross-module collision checks,
+    coalesces diamond/shared identical pure `const`/`pred`/`ext fn` declarations, checks
+    `CALL_PRECOND` and memory-effect assumptions across imported boundaries, and extracts
+    proof obligations exclusively for `prog`'s own local functions. -/
+def analyzeProgramWithImports
+    (prog : ZsProgram)
+    (deps : List (String × String × CheckedZsProgram) := [])
+    (localSourceLabel : Option String := none) : Except String CheckedZsProgram := do
+  let mut initState : SemaState := {}
+  let mut origins : AssocList String := []
+  let mut originsConsts : AssocList (String × AssocList ZsConstInfo) := []
+  let mut linkedImportedDecls : List ZsTopDecl := []
+  let mut importedSummaries : List ImportedZsModule := []
+
+  for (depModName, depStem, depChecked) in deps do
+    if !importedSummaries.any (fun m => m.moduleName == depModName) then
+      importedSummaries := importedSummaries ++ [{
+        moduleName := depModName
+        stem := depStem
+        sourceLabel := depChecked.sourceLabel
+        decls := depChecked.program.decls
+        consts := depChecked.consts
+        mems := depChecked.mems
+        preds := depChecked.preds
+        fnContracts := depChecked.fnContracts
+      }]
+
+    -- Merge dependency declarations in exact declaration order
+    for d in depChecked.localProgram.decls do
+      match d with
+      | .constDecl cname _ _ _ =>
+          if let some ciNew := assocFind? depChecked.consts cname then
+            let ciTagged := { ciNew with sourceFile := ciNew.sourceFile.orElse (fun _ => depChecked.sourceLabel) }
+            if let some prevMod := assocFind? origins cname then
+              if let some ciPrev := assocFind? initState.consts cname then
+                let (_, prevDepConsts) := (assocFind? originsConsts cname).getD (prevMod, initState.consts)
+                let sameVal :=
+                  match evalPureConstVal? prevDepConsts 64 ciPrev.value,
+                        evalPureConstVal? depChecked.consts 64 ciTagged.value with
+                  | some v1, some v2 => v1 == v2
+                  | _, _ => ciPrev.value == ciTagged.value
+                if ciPrev.ty != ciTagged.ty || !sameVal then
+                  throw s!"Semantic error: Conflicting cross-module 'const {cname}' definitions between '{prevMod}' and '{depModName}'"
+              else
+                throw s!"Semantic error: Cross-module symbol collision on '{cname}' between '{prevMod}' and '{depModName}'"
+            else
+              origins := assocSet origins cname depModName
+              originsConsts := assocSet originsConsts cname (depModName, depChecked.consts)
+              initState := { initState with consts := assocSet initState.consts cname ciTagged }
+              linkedImportedDecls := linkedImportedDecls ++ [d]
+
+      | .memDecl mname _ _ _ =>
+          if let some prevMod := assocFind? origins mname then
+            throw s!"Semantic error: Cross-module memory collision on 'mem {mname}' between '{prevMod}' and '{depModName}'"
+          if let some miNew := assocFind? depChecked.mems mname then
+            let miTagged := { miNew with sourceFile := miNew.sourceFile.orElse (fun _ => depChecked.sourceLabel) }
+            origins := assocSet origins mname depModName
+            initState := { initState with mems := assocSet initState.mems mname miTagged }
+            linkedImportedDecls := linkedImportedDecls ++ [d]
+
+      | .predDecl pname _ _ _ =>
+          if let some piNew := assocFind? depChecked.preds pname then
+            if let some prevMod := assocFind? origins pname then
+              if let some piPrev := assocFind? initState.preds pname then
+                let (_, prevDepConsts) := (assocFind? originsConsts pname).getD (prevMod, initState.consts)
+                if !predsEquivalent prevDepConsts piPrev depChecked.consts piNew then
+                  throw s!"Semantic error: Conflicting cross-module 'pred {pname}' definitions between '{prevMod}' and '{depModName}'"
+              else
+                throw s!"Semantic error: Cross-module symbol collision on '{pname}' between '{prevMod}' and '{depModName}'"
+            else
+              origins := assocSet origins pname depModName
+              originsConsts := assocSet originsConsts pname (depModName, depChecked.consts)
+              initState := { initState with preds := assocSet initState.preds pname piNew }
+              linkedImportedDecls := linkedImportedDecls ++ [d]
+
+      | .extFnDecl ename _ _ _ _ =>
+          if let some fcNew := assocFind? depChecked.fnContracts ename then
+            let fcImp : ZsFnContract :=
+              { fcNew with
+                isImported := true
+                obligations := []
+                sourceFile := fcNew.sourceFile.orElse (fun _ => depChecked.sourceLabel) }
+            if let some prevMod := assocFind? origins ename then
+              if let some fcPrev := assocFind? initState.contracts ename then
+                if !extContractsEquivalent fcPrev fcImp then
+                  throw s!"Semantic error: Conflicting cross-module 'ext fn {ename}' declarations between '{prevMod}' and '{depModName}'"
+              else
+                throw s!"Semantic error: Cross-module symbol collision on '{ename}' between '{prevMod}' and '{depModName}'"
+            else
+              origins := assocSet origins ename depModName
+              initState := {
+                initState with
+                fns := assocSet initState.fns ename d
+                contracts := assocSet initState.contracts ename fcImp
+              }
+              linkedImportedDecls := linkedImportedDecls ++ [d]
+
+      | .fnDecl fname _ _ _ _ _ =>
+          if let some prevMod := assocFind? origins fname then
+            throw s!"Semantic error: Cross-module function collision on 'fn {fname}' between '{prevMod}' and '{depModName}'"
+          if let some fcNew := assocFind? depChecked.fnContracts fname then
+            let fcImp : ZsFnContract :=
+              { fcNew with
+                isImported := true
+                obligations := []
+                sourceFile := fcNew.sourceFile.orElse (fun _ => depChecked.sourceLabel) }
+            origins := assocSet origins fname depModName
+            initState := {
+              initState with
+              fns := assocSet initState.fns fname d
+              contracts := assocSet initState.contracts fname fcImp
+            }
+            linkedImportedDecls := linkedImportedDecls ++ [d]
+
+  let initConstEnv : AssocList ZsTypeExpr := initState.consts.map (fun (k, ci) => (k, ci.ty))
+  let initPredNames : List String := assocKeys initState.preds
+
   let act : SemaM CheckedZsProgram := do
-    collectTopDecls prog
-    checkConsts prog
-    checkPreds prog
-    buildFnHeaders prog
+    collectTopDecls prog origins localSourceLabel
+    checkConsts prog initConstEnv localSourceLabel
+    checkPreds prog initPredNames
+    buildFnHeaders prog localSourceLabel
     computeImpureFns
     for d in prog.decls do
       match d with
       | .fnDecl name params _ _ body sp => checkFnBody name params body sp
       | _ => pure ()
     let st ← get
+    let linkedProg : ZsProgram :=
+      { imports := prog.imports
+        decls := linkedImportedDecls ++ prog.decls }
     return {
-      program := prog
+      program := linkedProg
+      localProgram := prog
       consts := st.consts
       mems := st.mems
       preds := st.preds
       fnContracts := st.contracts
+      importedModules := importedSummaries
+      sourceLabel := localSourceLabel
     }
-  let (checked, _) ← act.run {}
+  let (checked, _) ← act.run initState
   return checked
+
+def analyzeProgram (prog : ZsProgram) : Except String CheckedZsProgram :=
+  analyzeProgramWithImports prog [] none
 
 def parseAndAnalyze (source : String) : Except String CheckedZsProgram := do
   let prog ← parseProgram source
+  if !prog.imports.isEmpty then
+    let firstImp := prog.imports.head!
+    throw s!"Semantic error at {firstImp.span}: Module imports '{firstImp.moduleName}' — resolve imports on disk via multi-file build or analyzeProgramWithImports"
   analyzeProgram prog
 
 /- =========================================================================
@@ -1473,13 +1731,15 @@ def lowerToModuleIR (checked : CheckedZsProgram) : Zensin.ModuleIR :=
       { name := ci.name
         ty := lowerPhysType ci.ty
         value := lowerPureCoreExpr checked typeIds constNames ci.value
-        line := ci.span.line }
+        line := ci.span.line
+        sourceFile := ci.sourceFile }
   let memDecls : List Zensin.MemDecl :=
     checked.mems.map fun (_, mi) =>
       { name := mi.name
         size := BitVec.ofNat 64 mi.size
         elemType := lowerPhysType mi.elemType
-        line := mi.span.line }
+        line := mi.span.line
+        sourceFile := mi.sourceFile }
   let predDecls : List Zensin.PredDecl :=
     checked.preds.map fun (_, pi) =>
       let pIR : List Zensin.ParamIR :=
@@ -1535,6 +1795,7 @@ def lowerToModuleIR (checked : CheckedZsProgram) : Zensin.ModuleIR :=
                 retType := fc.retPhysType.map lowerPhysType
                 body := anfBody
                 line := sp.line
+                sourceFile := fc.sourceFile
               }
           | none => none
       | _ => none

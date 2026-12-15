@@ -52,6 +52,7 @@ def _host_token_to_self_kind(kind: str) -> int:
         "else": 19,
         "while": 20,
         "return": 21,
+        "import": 22,
     }
     two_map = {
         "->": 30,

@@ -122,17 +122,19 @@ structure ParamIR where
   deriving BEq, Repr
 
 structure ConstDecl where
-  name  : String
-  ty    : PhysType := .u64
-  value : Expr
-  line  : Nat := 0
+  name       : String
+  ty         : PhysType := .u64
+  value      : Expr
+  line       : Nat := 0
+  sourceFile : Option String := none
   deriving Repr
 
 structure MemDecl where
-  name     : String
-  size     : Word
-  elemType : PhysType := .u64
-  line     : Nat := 0
+  name       : String
+  size       : Word
+  elemType   : PhysType := .u64
+  line       : Nat := 0
+  sourceFile : Option String := none
   deriving BEq, Repr
 
 structure PredDecl where
@@ -154,12 +156,13 @@ structure ExtFnDecl where
   deriving Repr
 
 structure FnIR where
-  name    : String
-  params  : List ParamIR
-  retName : Option String := none
-  retType : Option PhysType := some .u64
-  body    : Stmt
-  line    : Nat := 0
+  name       : String
+  params     : List ParamIR
+  retName    : Option String := none
+  retType    : Option PhysType := some .u64
+  body       : Stmt
+  line       : Nat := 0
+  sourceFile : Option String := none
   deriving Repr
 
 structure ModuleIR where
@@ -186,6 +189,22 @@ def ModuleIR.findExtFn (mod : ModuleIR) (name : String) : Option ExtFnDecl :=
 
 def ModuleIR.findFn (mod : ModuleIR) (name : String) : Option FnIR :=
   mod.fns.find? (fun d => d.name == name)
+
+/-- Links an imported dependency `dep` with an importing module `app` in topological order:
+    - Preserves all declarations of `dep` first.
+    - Deduplicates shared `const`, `pred`, and `ext fn` declarations by name (coalescing
+      diamond imports and shared pure contract definitions).
+    - Appends `app`'s disjoint `mem` regions and local `fn` implementations. -/
+def ModuleIR.link (dep app : ModuleIR) : ModuleIR :=
+  { consts := dep.consts ++ app.consts.filter (fun d => (dep.findConst d.name).isNone)
+    mems   := dep.mems ++ app.mems
+    preds  := dep.preds ++ app.preds.filter (fun d => (dep.findPred d.name).isNone)
+    extFns := dep.extFns ++ app.extFns.filter (fun d => (dep.findExtFn d.name).isNone)
+    fns    := dep.fns ++ app.fns }
+
+/-- Links a topologically ordered list of modules `[M_1, ..., M_n]` left-to-right. -/
+def ModuleIR.linkAll (mods : List ModuleIR) : ModuleIR :=
+  mods.foldl ModuleIR.link ModuleIR.empty
 
 /- =========================================================================
    Surface `Zs-0` AST With Nested Stateful Calls & Left-to-Right ANF Lowerer

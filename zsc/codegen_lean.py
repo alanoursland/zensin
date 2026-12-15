@@ -65,6 +65,9 @@ class LeanEmitter:
         self.emitted_pure_fns: Set[str] = set()
         self.stateful_fns: Set[str] = set()
         self.fuel_fns: Set[str] = set()
+        self.ext_fns: Set[str] = {
+            nm for nm, c in self.checked.fn_contracts.items() if c.is_ext
+        }
 
         self.has_local_cells: bool = any(
             bool(c.referenced_locals) for c in self.checked.fn_contracts.values()
@@ -83,6 +86,7 @@ class LeanEmitter:
         self._tmp_counter: int = 0
         self._cur_ref_locals: Set[str] = set()
         self._cur_fn_has_fuel: bool = False
+        self._cur_fn_has_ext: bool = False
 
     def _fresh_id(self, prefix: str) -> str:
         n = self._tmp_counter
@@ -119,7 +123,7 @@ class LeanEmitter:
         if self.stateful_fns:
             self.has_mem_state = True
 
-        # Propagate fuel dependency if a stateful fn calls a fuel-using fn
+        # Propagate fuel and `ext` dependency across call / `#fn` reference graph
         changed = True
         while changed:
             changed = False
@@ -128,6 +132,11 @@ class LeanEmitter:
                     callees = self._stmts_direct_callees(fn.body)
                     if any(cal in self.fuel_fns for cal in callees):
                         self.fuel_fns.add(fn.name)
+                        changed = True
+                if fn.name in self.stateful_fns and fn.name not in self.ext_fns:
+                    refs = self._stmts_callees_or_fn_refs(fn.body)
+                    if any(cal in self.ext_fns for cal in refs):
+                        self.ext_fns.add(fn.name)
                         changed = True
 
         needs_exec_step = any(
@@ -148,6 +157,8 @@ class LeanEmitter:
             if self.source_sha256:
                 lines.append(f"   sha256 : {self.source_sha256}")
             lines.append("-/")
+        for imp_mod in self.checked.imported_modules:
+            lines.append(f"import Gen.{imp_mod.module_name}")
         lines.extend(
             [
                 "",
@@ -217,6 +228,54 @@ class LeanEmitter:
                     ]
                 )
 
+            total_host_fields = len(self.checked.mems) + (
+                2 if self.has_local_cells else (1 if not self.checked.mems else 0)
+            )
+            for imp_mod in self.checked.imported_modules:
+                imp_em = LeanEmitter(imp_mod.checked, f"Gen.{imp_mod.module_name}")
+                for imp_d in imp_mod.checked.program.decls:
+                    if isinstance(imp_d, FnDecl):
+                        imp_c = imp_mod.checked.fn_contracts[imp_d.name]
+                        if imp_em._try_emit_pure_fn(imp_d, imp_c) is not None:
+                            imp_em.emitted_pure_fns.add(imp_d.name)
+                        else:
+                            imp_em.stateful_fns.add(imp_d.name)
+                if imp_em.stateful_fns:
+                    imp_em.has_mem_state = True
+                if imp_em.has_mem_state:
+                    dep_mem_ty = f"Gen.{imp_mod.module_name}.MemState"
+                    if not imp_mod.checked.mems and not imp_em.has_local_cells:
+                        lines.extend(
+                            [
+                                f"@[simp] def MemState.to{imp_mod.module_name} (_m : MemState) : {dep_mem_ty} :=",
+                                "  { _unit := () }",
+                                "",
+                                f"@[simp] def MemState.with{imp_mod.module_name} (m : MemState) (_sub : {dep_mem_ty}) : MemState :=",
+                                "  m",
+                                "",
+                            ]
+                        )
+                    else:
+                        proj_assigns = [f"{mn} := m.{mn}" for mn in imp_mod.checked.mems]
+                        inj_assigns = [f"{mn} := sub.{mn}" for mn in imp_mod.checked.mems]
+                        if imp_em.has_local_cells:
+                            proj_assigns.extend(["_cells := m._cells", "_next_cell := m._next_cell"])
+                            inj_assigns.extend(["_cells := sub._cells", "_next_cell := sub._next_cell"])
+                        if len(inj_assigns) >= total_host_fields:
+                            inj_body = f"  {{ {', '.join(inj_assigns)} }}"
+                        else:
+                            inj_body = f"  {{ m with {', '.join(inj_assigns)} }}"
+                        lines.extend(
+                            [
+                                f"@[simp] def MemState.to{imp_mod.module_name} (m : MemState) : {dep_mem_ty} :=",
+                                f"  {{ {', '.join(proj_assigns)} }}",
+                                "",
+                                f"@[simp] def MemState.with{imp_mod.module_name} (m : MemState) (sub : {dep_mem_ty}) : MemState :=",
+                                inj_body,
+                                "",
+                            ]
+                        )
+
         if self.has_ext_fns:
             lines.append("/-- External hardware / assembly hook environment (`ext fn` boundary). -/")
             lines.append("structure ExtEnv where")
@@ -245,13 +304,18 @@ class LeanEmitter:
         # Emit EVERY function in declaration order: pure `abbrev` or stateful `MemState` transition `def`
         for d in self.checked.program.decls:
             if isinstance(d, FnDecl):
-                if self.source_label and d.span.line > 0:
-                    lines.append(f"-- @zs-span {self.source_label}:{d.span.line}:{d.span.col} fn {d.name}")
+                c = self.checked.fn_contracts[d.name]
+                fn_lbl = (
+                    c.source_file.replace("\\", "/")
+                    if c.source_file
+                    else self.source_label
+                )
+                if fn_lbl and d.span.line > 0:
+                    lines.append(f"-- @zs-span {fn_lbl}:{d.span.line}:{d.span.col} fn {d.name}")
                 if d.name in pure_defs:
                     lines.append(pure_defs[d.name])
                     lines.append("")
                 else:
-                    c = self.checked.fn_contracts[d.name]
                     lines.append(self._emit_stateful_fn(d, c))
                     lines.append("")
 
@@ -277,9 +341,13 @@ class LeanEmitter:
 
         lines.append("/-- Complete module proof gate: every obligation must be inhabited without `sorry`. -/")
         lines.append("structure ProofSuite : Prop where")
-        if not all_obs:
+        if not self.checked.imported_modules and not all_obs:
             lines.append("  trivial_gate : True")
         else:
+            for imp_mod in self.checked.imported_modules:
+                lines.append(
+                    f"  dep_{imp_mod.module_name}_verified : Gen.{imp_mod.module_name}.ProofSuite"
+                )
             for ob in all_obs:
                 lines.append(f"  {ob.id}_holds : {ob.id}_Prop")
         lines.append("")
@@ -501,9 +569,10 @@ class LeanEmitter:
         self._tmp_counter = 0
         self._cur_ref_locals = set(c.referenced_locals)
         self._cur_fn_has_fuel = fn.name in self.fuel_fns
+        self._cur_fn_has_ext = fn.name in self.ext_fns
 
         binders: List[str] = []
-        if self.has_ext_fns:
+        if self._cur_fn_has_ext:
             binders.append("(ext : ExtEnv)")
         binders.append("(mem : MemState)")
         for p, pt in zip(fn.params, c.param_phys_types):
@@ -835,11 +904,16 @@ class LeanEmitter:
             state_val = self._state_tuple_expr(carried)
             state_pat = self._state_tuple_pat(carried)
 
-            loop_params = [f"({next_fuel}_in : Nat)", "(mem : MemState)"] + [
-                f"({vn} : {self._exec_type(vt)})" for (vn, vt) in carried
-            ]
-            loop_args_init = " ".join([fuel_var, "mem"] + [vn for (vn, _) in carried])
-            loop_args_rec = " ".join([next_fuel, "mem"] + [vn for (vn, _) in carried])
+            ext_param = ["(ext : ExtEnv)"] if self._cur_fn_has_ext else []
+            ext_arg_l = ["ext"] if self._cur_fn_has_ext else []
+            loop_params = (
+                [f"({next_fuel}_in : Nat)"]
+                + ext_param
+                + ["(mem : MemState)"]
+                + [f"({vn} : {self._exec_type(vt)})" for (vn, vt) in carried]
+            )
+            loop_args_init = " ".join([fuel_var] + ext_arg_l + ["mem"] + [vn for (vn, _) in carried])
+            loop_args_rec = " ".join([next_fuel] + ext_arg_l + ["mem"] + [vn for (vn, _) in carried])
 
             step_k = lambda i_end: f"{'  ' * i_end}some (ExecStep.next {state_val})"
             body_step_s = self._emit_exec_block_as_step(
@@ -1153,11 +1227,16 @@ class LeanEmitter:
             state_val = self._state_tuple_expr(carried)
             state_pat = self._state_tuple_pat(carried)
 
-            loop_params = [f"({next_fuel}_in : Nat)", "(mem : MemState)"] + [
-                f"({vn} : {self._exec_type(vt)})" for (vn, vt) in carried
-            ]
-            loop_args_init = " ".join([fuel_var, "mem"] + [vn for (vn, _) in carried])
-            loop_args_rec = " ".join([next_fuel, "mem"] + [vn for (vn, _) in carried])
+            ext_param = ["(ext : ExtEnv)"] if self._cur_fn_has_ext else []
+            ext_arg_l = ["ext"] if self._cur_fn_has_ext else []
+            loop_params = (
+                [f"({next_fuel}_in : Nat)"]
+                + ext_param
+                + ["(mem : MemState)"]
+                + [f"({vn} : {self._exec_type(vt)})" for (vn, vt) in carried]
+            )
+            loop_args_init = " ".join([fuel_var] + ext_arg_l + ["mem"] + [vn for (vn, _) in carried])
+            loop_args_rec = " ".join([next_fuel] + ext_arg_l + ["mem"] + [vn for (vn, _) in carried])
 
             step_k = lambda i_end: f"{'  ' * i_end}some (ExecStep.next {state_val})"
             body_step_s = self._emit_exec_block_as_step(
@@ -1366,7 +1445,7 @@ class LeanEmitter:
                     + cont(res_val, indent)
                 )
 
-            ext_arg = " ext" if self.has_ext_fns else ""
+            ext_arg = " ext" if cname in self.ext_fns else ""
             fuel_arg = (
                 f" {fuel_var}"
                 if (cname in self.fuel_fns and self._cur_fn_has_fuel)
@@ -1439,7 +1518,7 @@ class LeanEmitter:
                         head_b = f"(m : MemState) {p_binders}".rstrip()
                         if op.name in self.emitted_pure_fns:
                             return f"(fun {head_b} => some ({op.name}{args_join}, m))"
-                        ext_arg = " ext" if self.has_ext_fns else ""
+                        ext_arg = " ext" if op.name in self.ext_fns else ""
                         fuel_arg = " 1024" if op.name in self.fuel_fns else ""
                         return f"(fun {head_b} => {op.name}{ext_arg} m{args_join}{fuel_arg})"
             if expr.op == "@":
@@ -1642,6 +1721,51 @@ class LeanEmitter:
 
         return check(ob.condition) or any(check(a) for a in ob.path_assumptions)
 
+    def _stmts_callees_or_fn_refs(self, stmts: Tuple[Stmt, ...]) -> Set[str]:
+        out: Set[str] = set()
+        for st in stmts:
+            if isinstance(st, LetStmt) and st.init is not None:
+                out |= self._called_or_ref_fns(st.init)
+            elif isinstance(st, AssignStmt):
+                out |= self._called_or_ref_fns(st.target) | self._called_or_ref_fns(st.value)
+            elif isinstance(st, MustStmt):
+                out |= self._called_or_ref_fns(st.expr)
+            elif isinstance(st, ExprStmt):
+                out |= self._called_or_ref_fns(st.expr)
+            elif isinstance(st, ReturnStmt) and st.value is not None:
+                out |= self._called_or_ref_fns(st.value)
+            elif isinstance(st, IfStmt):
+                out |= (
+                    self._called_or_ref_fns(st.cond)
+                    | self._stmts_callees_or_fn_refs(st.then_body)
+                    | self._stmts_callees_or_fn_refs(st.else_body)
+                )
+            elif isinstance(st, WhileStmt):
+                out |= (
+                    self._called_or_ref_fns(st.cond)
+                    | self._stmts_callees_or_fn_refs(st.body)
+                )
+        return out
+
+    def _called_or_ref_fns(self, expr: Expr) -> Set[str]:
+        out: Set[str] = set()
+        if isinstance(expr, UnaryExpr):
+            if expr.op == "#" and isinstance(expr.operand, Ident) and expr.operand.name in self.checked.fn_contracts:
+                out.add(expr.operand.name)
+            out |= self._called_or_ref_fns(expr.operand)
+        elif isinstance(expr, BinaryExpr):
+            out |= self._called_or_ref_fns(expr.left) | self._called_or_ref_fns(expr.right)
+        elif isinstance(expr, IndexExpr):
+            out |= self._called_or_ref_fns(expr.index)
+        elif isinstance(expr, CallExpr):
+            if isinstance(expr.callee, Ident):
+                out.add(expr.callee.name)
+            else:
+                out |= self._called_or_ref_fns(expr.callee)
+            for a in expr.args:
+                out |= self._called_or_ref_fns(a)
+        return out
+
     @staticmethod
     def _called_direct_fns(expr: Expr) -> Set[str]:
         out: Set[str] = set()
@@ -1767,6 +1891,10 @@ def emit_lean_gate(
             f"import {spec_mod}",
         ]
     )
+    for imp_mod in checked.imported_modules:
+        dep_gate = f"Gate.{imp_mod.module_name}Gate"
+        if dep_gate != gate_mod:
+            lines.append(f"import {dep_gate}")
     for dep_mod in extra_proof_modules:
         if dep_mod and dep_mod != authored_proof_import and dep_mod != spec_mod:
             lines.append(f"import {dep_mod}")
@@ -1799,9 +1927,13 @@ def emit_lean_gate(
         lines.append("")
 
     lines.append(f"theorem verified_module : {spec_mod}.ProofSuite where")
-    if not all_obs:
+    if not checked.imported_modules and not all_obs:
         lines.append("  trivial_gate := True.intro")
     else:
+        for imp_mod in checked.imported_modules:
+            lines.append(
+                f"  dep_{imp_mod.module_name}_verified := Gate.{imp_mod.module_name}Gate.verified_module"
+            )
         for ob in all_obs:
             lines.append(f"  {ob.id}_holds := {ob.id}_gate")
     lines.append("")

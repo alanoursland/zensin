@@ -3,8 +3,12 @@ inference, and contract ownership / proof-obligation extraction for Zs-0.
 """
 
 from __future__ import annotations
+import copy
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+import os
+from pathlib import Path
+import re
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 from .ast_nodes import (
     AssignStmt,
     BinaryExpr,
@@ -82,6 +86,17 @@ class FnContract:
     indirect_calls: List[CallExpr] = field(default_factory=list)
     reads_mem: Set[str] = field(default_factory=set)
     writes_mem: Set[str] = field(default_factory=set)
+    is_imported: bool = False
+    source_file: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ImportedModuleInfo:
+    module_name: str
+    stem: str
+    source_path: Optional[Path]
+    source_label: Optional[str]
+    checked: "CheckedProgram"
 
 
 @dataclass
@@ -91,6 +106,11 @@ class CheckedProgram:
     mems: Dict[str, MemDecl]
     preds: Dict[str, PredDecl]
     fn_contracts: Dict[str, FnContract]
+    local_program: Optional[Program] = None
+    imported_modules: Tuple[ImportedModuleInfo, ...] = ()
+    source_label: Optional[str] = None
+    symbol_origins: Dict[str, Tuple[Optional[Path], Span]] = field(default_factory=dict)
+    decl_source_files: Dict[str, str] = field(default_factory=dict)
 
 
 def free_idents(expr: Expr) -> Set[str]:
@@ -206,31 +226,296 @@ def subst_expr(expr: Expr, mapping: Dict[str, Expr]) -> Expr:
     return expr
 
 
+def _eval_pure_const_val(
+    expr: Expr, consts: Dict[str, Tuple[TypeExpr, Expr]], fuel: int = 64
+) -> Optional[Tuple[str, int | bool]]:
+    mask64 = 0xFFFF_FFFF_FFFF_FFFF
+    if isinstance(expr, IntLit):
+        return ("word", expr.value & mask64)
+    if isinstance(expr, BoolLit):
+        return ("bool", bool(expr.value))
+    if isinstance(expr, Ident):
+        if fuel <= 0 or expr.name not in consts:
+            return None
+        return _eval_pure_const_val(consts[expr.name][1], consts, fuel - 1)
+    if isinstance(expr, UnaryExpr):
+        sub = _eval_pure_const_val(expr.operand, consts, fuel)
+        if sub is None:
+            return None
+        kind, val = sub
+        if expr.op == "-" and kind == "word":
+            return ("word", (-int(val)) & mask64)
+        if expr.op == "~" and kind == "word":
+            return ("word", (~int(val)) & mask64)
+        if expr.op == "!" and kind == "bool":
+            return ("bool", not bool(val))
+        return None
+    if isinstance(expr, BinaryExpr):
+        lhs = _eval_pure_const_val(expr.left, consts, fuel)
+        rhs = _eval_pure_const_val(expr.right, consts, fuel)
+        if lhs is None or rhs is None:
+            return None
+        if lhs[0] == "word" and rhs[0] == "word":
+            a, b = int(lhs[1]), int(rhs[1])
+            op = expr.op
+            if op == "+":
+                return ("word", (a + b) & mask64)
+            if op == "-":
+                return ("word", (a - b) & mask64)
+            if op == "*":
+                return ("word", (a * b) & mask64)
+            if op == "/":
+                return None if b == 0 else ("word", (a // b) & mask64)
+            if op == "%":
+                return None if b == 0 else ("word", (a % b) & mask64)
+            if op == "&":
+                return ("word", a & b)
+            if op == "|":
+                return ("word", a | b)
+            if op == "^":
+                return ("word", a ^ b)
+            if op == "<<":
+                return ("word", (a << b) & mask64) if b < 64 else None
+            if op == ">>":
+                return ("word", a >> b) if b < 64 else None
+            if op == "==":
+                return ("bool", a == b)
+            if op == "!=":
+                return ("bool", a != b)
+            if op == "<":
+                return ("bool", a < b)
+            if op == "<=":
+                return ("bool", a <= b)
+            if op == ">":
+                return ("bool", a > b)
+            if op == ">=":
+                return ("bool", a >= b)
+        elif lhs[0] == "bool" and rhs[0] == "bool":
+            a_b, b_b = bool(lhs[1]), bool(rhs[1])
+            if expr.op == "&&":
+                return ("bool", a_b and b_b)
+            if expr.op == "||":
+                return ("bool", a_b or b_b)
+            if expr.op == "==":
+                return ("bool", a_b == b_b)
+            if expr.op == "!=":
+                return ("bool", a_b != b_b)
+    return None
+
+
+def _alpha_normalize_pred(
+    pred: PredDecl, consts: Dict[str, Tuple[TypeExpr, Expr]]
+) -> Tuple[Tuple[str, ...], Expr]:
+    param_types = tuple(
+        format_type(p.type_ann) if p.type_ann is not None else "u64"
+        for p in pred.params
+    )
+    param_names = {p.name for p in pred.params}
+    sub: Dict[str, Expr] = {
+        p.name: Ident(f"__p{idx}") for idx, p in enumerate(pred.params)
+    }
+    for cname, (_cty, cval) in consts.items():
+        if cname in param_names:
+            continue
+        ev = _eval_pure_const_val(cval, consts)
+        if ev is not None:
+            if ev[0] == "word":
+                sub[cname] = IntLit(int(ev[1]))
+            else:
+                sub[cname] = BoolLit(bool(ev[1]))
+    return param_types, subst_expr(pred.body, sub)
+
+
+def _ext_contracts_equivalent(c_a: FnContract, c_b: FnContract) -> bool:
+    if not (c_a.is_ext and c_b.is_ext):
+        return False
+    if len(c_a.params) != len(c_b.params):
+        return False
+    if c_a.param_phys_types != c_b.param_phys_types or c_a.ret_phys_type != c_b.ret_phys_type:
+        return False
+    map_a: Dict[str, Expr] = {p.name: Ident(f"__p{i}") for i, p in enumerate(c_a.params)}
+    map_b: Dict[str, Expr] = {p.name: Ident(f"__p{i}") for i, p in enumerate(c_b.params)}
+    rmap_a = dict(map_a)
+    rmap_b = dict(map_b)
+    rmap_a[c_a.ret_name or "__ret"] = Ident("__ret")
+    rmap_b[c_b.ret_name or "__ret"] = Ident("__ret")
+    pre_a = [subst_expr(e, map_a) for e in c_a.preconditions]
+    pre_b = [subst_expr(e, map_b) for e in c_b.preconditions]
+    post_a = [subst_expr(e, rmap_a) for e in c_a.postconditions]
+    post_b = [subst_expr(e, rmap_b) for e in c_b.postconditions]
+    return pre_a == pre_b and post_a == post_b
+
+
 class SemanticAnalyzer:
-    def __init__(self, program: Program):
+    def __init__(
+        self,
+        program: Program,
+        *,
+        imported_modules: Sequence[ImportedModuleInfo] = (),
+        source_path: Optional[Path] = None,
+        source_label: Optional[str] = None,
+    ):
         self.program = program
+        self.imported_modules: Tuple[ImportedModuleInfo, ...] = tuple(imported_modules)
+        self.source_path = source_path
+        self.source_label = source_label
         self.consts: Dict[str, Tuple[TypeExpr, Expr]] = {}
         self.mems: Dict[str, MemDecl] = {}
         self.preds: Dict[str, PredDecl] = {}
         self.fns: Dict[str, FnDecl | ExtFnDecl] = {}
         self.contracts: Dict[str, FnContract] = {}
         self._impure_fns: Set[str] = set()
+        self._imported_origins: Dict[str, str] = {}
+        self._imported_consts_ctx: Dict[str, Dict[str, Tuple[TypeExpr, Expr]]] = {}
+        self._linked_imported_decls: List = []
+        self._symbol_origins: Dict[str, Tuple[Optional[Path], Span]] = {}
+        self._decl_source_files: Dict[str, str] = {}
+
+    def _merge_imports(self) -> None:
+        for imp_mod in self.imported_modules:
+            dep_name = imp_mod.module_name
+            dep_chk = imp_mod.checked
+            dep_local = dep_chk.local_program or dep_chk.program
+            dep_lbl = imp_mod.source_label
+            for d in dep_local.decls:
+                if isinstance(d, ConstDecl):
+                    ct, cv = dep_chk.consts[d.name]
+                    if d.name in self._imported_origins:
+                        prev_mod = self._imported_origins[d.name]
+                        if d.name not in self.consts:
+                            raise SemanticError(
+                                f"Cross-module symbol collision on '{d.name}' between '{prev_mod}' and '{dep_name}'",
+                                d.span,
+                            )
+                        prev_ct, prev_cv = self.consts[d.name]
+                        prev_ctx = self._imported_consts_ctx.get(d.name, self.consts)
+                        ev1 = _eval_pure_const_val(prev_cv, prev_ctx)
+                        ev2 = _eval_pure_const_val(cv, dep_chk.consts)
+                        same_val = (ev1 == ev2) if (ev1 is not None and ev2 is not None) else (prev_cv == cv)
+                        if prev_ct != ct or not same_val:
+                            raise SemanticError(
+                                f"Conflicting cross-module 'const {d.name}' definitions between '{prev_mod}' and '{dep_name}'",
+                                d.span,
+                            )
+                    else:
+                        self._imported_origins[d.name] = dep_name
+                        self._imported_consts_ctx[d.name] = dep_chk.consts
+                        self.consts[d.name] = (ct, cv)
+                        self._linked_imported_decls.append(d)
+                        self._symbol_origins[d.name] = (imp_mod.source_path, d.span)
+                        if dep_lbl:
+                            self._decl_source_files[d.name] = dep_chk.decl_source_files.get(d.name, dep_lbl)
+
+                elif isinstance(d, MemDecl):
+                    if d.name in self._imported_origins:
+                        prev_mod = self._imported_origins[d.name]
+                        raise SemanticError(
+                            f"Cross-module memory collision on 'mem {d.name}' between '{prev_mod}' and '{dep_name}'",
+                            d.span,
+                        )
+                    self._imported_origins[d.name] = dep_name
+                    self.mems[d.name] = dep_chk.mems[d.name]
+                    self._linked_imported_decls.append(d)
+                    self._symbol_origins[d.name] = (imp_mod.source_path, d.span)
+                    if dep_lbl:
+                        self._decl_source_files[d.name] = dep_chk.decl_source_files.get(d.name, dep_lbl)
+
+                elif isinstance(d, PredDecl):
+                    if d.name in self._imported_origins:
+                        prev_mod = self._imported_origins[d.name]
+                        if d.name not in self.preds:
+                            raise SemanticError(
+                                f"Cross-module symbol collision on '{d.name}' between '{prev_mod}' and '{dep_name}'",
+                                d.span,
+                            )
+                        prev_pred = self.preds[d.name]
+                        prev_ctx = self._imported_consts_ctx.get(d.name, self.consts)
+                        if _alpha_normalize_pred(prev_pred, prev_ctx) != _alpha_normalize_pred(
+                            dep_chk.preds[d.name], dep_chk.consts
+                        ):
+                            raise SemanticError(
+                                f"Conflicting cross-module 'pred {d.name}' definitions between '{prev_mod}' and '{dep_name}'",
+                                d.span,
+                            )
+                    else:
+                        self._imported_origins[d.name] = dep_name
+                        self._imported_consts_ctx[d.name] = dep_chk.consts
+                        self.preds[d.name] = dep_chk.preds[d.name]
+                        self._linked_imported_decls.append(d)
+                        self._symbol_origins[d.name] = (imp_mod.source_path, d.span)
+                        if dep_lbl:
+                            self._decl_source_files[d.name] = dep_chk.decl_source_files.get(d.name, dep_lbl)
+
+                elif isinstance(d, ExtFnDecl):
+                    fc_new = copy.deepcopy(dep_chk.fn_contracts[d.name])
+                    fc_new.is_imported = True
+                    fc_new.obligations = []
+                    if dep_lbl and not fc_new.source_file:
+                        fc_new.source_file = dep_lbl
+                    if d.name in self._imported_origins:
+                        prev_mod = self._imported_origins[d.name]
+                        prev_fc = self.contracts.get(d.name)
+                        if prev_fc is None or not _ext_contracts_equivalent(prev_fc, fc_new):
+                            raise SemanticError(
+                                f"Conflicting cross-module 'ext fn {d.name}' declarations between '{prev_mod}' and '{dep_name}'",
+                                d.span,
+                            )
+                    else:
+                        self._imported_origins[d.name] = dep_name
+                        self.fns[d.name] = d
+                        self.contracts[d.name] = fc_new
+                        self._linked_imported_decls.append(d)
+                        self._symbol_origins[d.name] = (imp_mod.source_path, d.span)
+                        if fc_new.source_file:
+                            self._decl_source_files[d.name] = fc_new.source_file
+
+                elif isinstance(d, FnDecl):
+                    if d.name in self._imported_origins:
+                        prev_mod = self._imported_origins[d.name]
+                        raise SemanticError(
+                            f"Cross-module function collision on 'fn {d.name}' between '{prev_mod}' and '{dep_name}'",
+                            d.span,
+                        )
+                    fc_new = copy.deepcopy(dep_chk.fn_contracts[d.name])
+                    fc_new.is_imported = True
+                    fc_new.obligations = []
+                    if dep_lbl and not fc_new.source_file:
+                        fc_new.source_file = dep_lbl
+                    self._imported_origins[d.name] = dep_name
+                    self.fns[d.name] = d
+                    self.contracts[d.name] = fc_new
+                    self._linked_imported_decls.append(d)
+                    self._symbol_origins[d.name] = (imp_mod.source_path, d.span)
+                    if fc_new.source_file:
+                        self._decl_source_files[d.name] = fc_new.source_file
 
     def check(self) -> CheckedProgram:
+        self._merge_imports()
+        init_const_env: Dict[str, TypeExpr] = {k: v[0] for k, v in self.consts.items()}
+        init_checked_preds: Set[str] = set(self.preds.keys())
         self._collect_top_decls()
-        self._check_consts()
-        self._check_preds()
+        self._check_consts(init_const_env)
+        self._check_preds(init_checked_preds)
         self._build_fn_headers()
         self._compute_impure_fns()
         for d in self.program.decls:
             if isinstance(d, FnDecl):
                 self._check_fn_body(d)
+        linked_prog = Program(
+            decls=tuple(self._linked_imported_decls) + self.program.decls,
+            imports=self.program.imports,
+        )
         return CheckedProgram(
-            program=self.program,
+            program=linked_prog,
             consts=self.consts,
             mems=self.mems,
             preds=self.preds,
             fn_contracts=self.contracts,
+            local_program=self.program,
+            imported_modules=self.imported_modules,
+            source_label=self.source_label,
+            symbol_origins=self._symbol_origins,
+            decl_source_files=self._decl_source_files,
         )
 
     # -----------------------------------------------------------------------
@@ -240,12 +525,20 @@ class SemanticAnalyzer:
     def _collect_top_decls(self) -> None:
         seen: Dict[str, Span] = {}
         for d in self.program.decls:
+            if d.name in self._imported_origins:
+                raise SemanticError(
+                    f"Declaration '{d.name}' conflicts with imported declaration from '{self._imported_origins[d.name]}'",
+                    d.span,
+                )
             if d.name in seen:
                 raise SemanticError(
                     f"Duplicate top-level declaration '{d.name}' (first defined at {seen[d.name]})",
                     d.span,
                 )
             seen[d.name] = d.span
+            self._symbol_origins[d.name] = (self.source_path, d.span)
+            if self.source_label:
+                self._decl_source_files[d.name] = self.source_label
             if isinstance(d, ConstDecl):
                 self.consts[d.name] = (U64_TYPE, d.value)
             elif isinstance(d, MemDecl):
@@ -308,7 +601,7 @@ class SemanticAnalyzer:
     # Pass 2: Constants, Predicates, and Function Contract Headers
     # -----------------------------------------------------------------------
 
-    def _check_consts(self) -> None:
+    def _check_consts(self, init_env: Optional[Dict[str, TypeExpr]] = None) -> None:
         def _reads_mem(e: Expr) -> bool:
             if isinstance(e, IndexExpr):
                 return True
@@ -320,7 +613,7 @@ class SemanticAnalyzer:
                 return _reads_mem(e.callee) or any(_reads_mem(a) for a in e.args)
             return False
 
-        env: Dict[str, TypeExpr] = {}
+        env: Dict[str, TypeExpr] = dict(init_env) if init_env else {}
         for d in self.program.decls:
             if isinstance(d, ConstDecl):
                 if _reads_mem(d.value):
@@ -328,7 +621,7 @@ class SemanticAnalyzer:
                         f"Constant '{d.name}' initializer cannot read runtime 'mem' arrays",
                         d.span,
                     )
-                val_t = self._infer_expr_type(d.value, env, assigned=set(), contract=None)
+                val_t = self._infer_expr_type(d.value, env, assigned=set(env.keys()), contract=None)
                 if d.type_ann is not None:
                     expected = self._resolve_phys_type(d.type_ann, d.span)
                     if val_t != expected:
@@ -339,7 +632,7 @@ class SemanticAnalyzer:
                 self.consts[d.name] = (val_t, d.value)
                 env[d.name] = val_t
 
-    def _check_preds(self) -> None:
+    def _check_preds(self, init_checked_preds: Optional[Set[str]] = None) -> None:
         def _called_idents(e: Expr) -> List[str]:
             if isinstance(e, UnaryExpr):
                 return _called_idents(e.operand)
@@ -354,7 +647,7 @@ class SemanticAnalyzer:
                 return head
             return []
 
-        checked_preds: Set[str] = set()
+        checked_preds: Set[str] = set(init_checked_preds) if init_checked_preds else set()
         for d in self.program.decls:
             if isinstance(d, PredDecl):
                 env = {k: v[0] for k, v in self.consts.items()}
@@ -1404,5 +1697,251 @@ class SemanticAnalyzer:
         return False
 
 
-def analyze(program: Program) -> CheckedProgram:
-    return SemanticAnalyzer(program).check()
+def _sema_to_lean_mod_name(stem: str) -> str:
+    parts = re.split(r"[^a-zA-Z0-9]+", stem)
+    camel = "".join(p[:1].upper() + p[1:] for p in parts if p)
+    if not camel or camel[0].isdigit():
+        camel = "Zs" + camel
+    return camel
+
+
+def _sema_canon_file_id(p: Path) -> str:
+    raw = str(p.resolve())
+    if os.name == "nt":
+        rp = raw.replace("\\", "/")
+        if len(rp) >= 3 and rp[1:3] == ":/" and "a" <= rp[0] <= "z":
+            return rp[0].upper() + rp[1:]
+        return rp
+    return raw
+
+
+def _sema_rel_label(path: Path, project_root: Optional[Path]) -> str:
+    rp = path.resolve()
+    if project_root is not None:
+        try:
+            rel = rp.relative_to(project_root.resolve())
+            return rel.as_posix() if os.name == "nt" else str(rel)
+        except ValueError:
+            pass
+    return rp.as_posix() if os.name == "nt" else str(rp)
+
+
+def resolve_zs_import_path(
+    imp_name: str,
+    *,
+    importer_path: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+) -> Optional[Path]:
+    cands: List[Path] = []
+    if importer_path is not None:
+        cands.append(importer_path.resolve().parent / f"{imp_name}.zs")
+    if project_root is not None:
+        pr = project_root.resolve()
+        cands.extend(
+            [
+                pr / "src" / f"{imp_name}.zs",
+                pr / "examples" / f"{imp_name}.zs",
+                pr / f"{imp_name}.zs",
+            ]
+        )
+    elif importer_path is None:
+        cwd = Path.cwd().resolve()
+        cands.extend(
+            [
+                cwd / f"{imp_name}.zs",
+                cwd / "src" / f"{imp_name}.zs",
+                cwd / "examples" / f"{imp_name}.zs",
+            ]
+        )
+    for c in cands:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
+def analyze(
+    program: Program,
+    *,
+    source_path: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    source_label: Optional[str] = None,
+    open_buffers: Optional[Dict[str, str]] = None,
+) -> CheckedProgram:
+    if not program.imports:
+        lbl = source_label or (
+            _sema_rel_label(source_path, project_root) if source_path is not None else None
+        )
+        return SemanticAnalyzer(
+            program,
+            source_path=source_path.resolve() if source_path is not None else None,
+            source_label=lbl,
+        ).check()
+
+    from .parser import parse
+
+    resolved_root_src = source_path.resolve() if source_path is not None else None
+    eff_proj_root = project_root.resolve() if project_root is not None else (
+        resolved_root_src.parent if resolved_root_src is not None else None
+    )
+    root_lbl = source_label or (
+        _sema_rel_label(resolved_root_src, eff_proj_root)
+        if resolved_root_src is not None
+        else "<memory>"
+    )
+    root_cid = _sema_canon_file_id(resolved_root_src) if resolved_root_src is not None else "<memory>"
+
+    loaded: Dict[str, ImportedModuleInfo] = {}
+    topo_cids: List[str] = []
+    dep_closure_by_cid: Dict[str, List[ImportedModuleInfo]] = {}
+    seen_by_mod: Dict[str, Tuple[str, Path]] = {}
+    seen_by_mod_lower: Dict[str, Tuple[str, str, Path]] = {}
+    seen_by_stem_lower: Dict[str, Tuple[str, Path]] = {}
+
+    def _register_file_id(cid: str, sp: Path, err_span: Span) -> None:
+        mod_name = _sema_to_lean_mod_name(sp.stem)
+        mod_low = mod_name.lower()
+        stem_low = sp.stem.lower()
+        if mod_name in seen_by_mod and seen_by_mod[mod_name][0] != cid:
+            raise SemanticError(
+                f"Module name collision '{mod_name}' between '{seen_by_mod[mod_name][1]}' and '{sp}'",
+                err_span,
+            )
+        if stem_low in seen_by_stem_lower and seen_by_stem_lower[stem_low][0] != cid:
+            raise SemanticError(
+                f"Output stem collision '{sp.stem}' between '{seen_by_stem_lower[stem_low][1]}' and '{sp}'",
+                err_span,
+            )
+        if mod_low in seen_by_mod_lower and seen_by_mod_lower[mod_low][0] != cid:
+            prev_mod, prev_sp = seen_by_mod_lower[mod_low][1], seen_by_mod_lower[mod_low][2]
+            raise SemanticError(
+                f"Case-insensitive module name collision ('{prev_mod}' vs '{mod_name}') between '{prev_sp}' and '{sp}'",
+                err_span,
+            )
+        seen_by_mod[mod_name] = (cid, sp)
+        seen_by_mod_lower[mod_low] = (cid, mod_name, sp)
+        seen_by_stem_lower[stem_low] = (cid, sp)
+
+    if resolved_root_src is not None:
+        _register_file_id(root_cid, resolved_root_src, Span(1, 1))
+
+    def _load_dep(dep_path: Path, visiting: List[Tuple[str, str]], imp_span: Span) -> ImportedModuleInfo:
+        cid = _sema_canon_file_id(dep_path)
+        lbl = _sema_rel_label(dep_path, eff_proj_root)
+        for idx, (vcid, _vlbl) in enumerate(visiting):
+            if vcid == cid:
+                chain = " -> ".join([v[1] for v in visiting[idx:]] + [lbl])
+                raise SemanticError(f"Cyclic import detected: {chain}", imp_span)
+        if cid in loaded:
+            return loaded[cid]
+        _register_file_id(cid, dep_path, imp_span)
+
+        raw = (
+            open_buffers[cid]
+            if (open_buffers is not None and cid in open_buffers)
+            else dep_path.read_text(encoding="utf-8")
+        )
+        dep_prog = parse(raw)
+        next_visiting = visiting + [(cid, lbl)]
+        sub_deps: List[ImportedModuleInfo] = []
+        sub_seen: Set[str] = set()
+        for sub_imp in dep_prog.imports:
+            sub_path = resolve_zs_import_path(
+                sub_imp.module_name,
+                importer_path=dep_path,
+                project_root=eff_proj_root,
+            )
+            if sub_path is None:
+                expected_p = dep_path.parent / f"{sub_imp.module_name}.zs"
+                raise SemanticError(
+                    f"Imported module '{sub_imp.module_name}' not found (expected '{expected_p}')",
+                    sub_imp.span,
+                )
+            sub_info = _load_dep(sub_path, next_visiting, sub_imp.span)
+            sub_cid = _sema_canon_file_id(sub_path)
+            for anc in dep_closure_by_cid.get(sub_cid, []):
+                anc_cid = _sema_canon_file_id(anc.source_path) if anc.source_path else anc.module_name
+                if anc_cid not in sub_seen:
+                    sub_seen.add(anc_cid)
+                    sub_deps.append(anc)
+            if sub_cid not in sub_seen:
+                sub_seen.add(sub_cid)
+                sub_deps.append(sub_info)
+
+        dep_checked = SemanticAnalyzer(
+            dep_prog,
+            imported_modules=sub_deps,
+            source_path=dep_path,
+            source_label=lbl,
+        ).check()
+        info = ImportedModuleInfo(
+            module_name=_sema_to_lean_mod_name(dep_path.stem),
+            stem=dep_path.stem,
+            source_path=dep_path,
+            source_label=lbl,
+            checked=dep_checked,
+        )
+        loaded[cid] = info
+        dep_closure_by_cid[cid] = sub_deps
+        if cid not in topo_cids:
+            topo_cids.append(cid)
+        return info
+
+    root_deps: List[ImportedModuleInfo] = []
+    root_seen: Set[str] = set()
+    init_visiting = [(root_cid, root_lbl)]
+    for imp in program.imports:
+        dep_p = resolve_zs_import_path(
+            imp.module_name,
+            importer_path=resolved_root_src,
+            project_root=eff_proj_root,
+        )
+        if dep_p is None:
+            exp = (
+                (resolved_root_src.parent / f"{imp.module_name}.zs")
+                if resolved_root_src is not None
+                else Path(f"{imp.module_name}.zs")
+            )
+            raise SemanticError(
+                f"Imported module '{imp.module_name}' not found (expected '{exp}')",
+                imp.span,
+            )
+        dinfo = _load_dep(dep_p, init_visiting, imp.span)
+        dcid = _sema_canon_file_id(dep_p)
+        for anc in dep_closure_by_cid.get(dcid, []):
+            anc_cid = _sema_canon_file_id(anc.source_path) if anc.source_path else anc.module_name
+            if anc_cid not in root_seen:
+                root_seen.add(anc_cid)
+                root_deps.append(anc)
+        if dcid not in root_seen:
+            root_seen.add(dcid)
+            root_deps.append(dinfo)
+
+    return SemanticAnalyzer(
+        program,
+        imported_modules=root_deps,
+        source_path=resolved_root_src,
+        source_label=root_lbl,
+    ).check()
+
+
+def analyze_file(
+    source_path: Path,
+    *,
+    project_root: Optional[Path] = None,
+    source_text_override: Optional[str] = None,
+    open_buffers: Optional[Dict[str, str]] = None,
+) -> CheckedProgram:
+    from .parser import parse
+
+    rp = source_path.resolve()
+    raw = (
+        source_text_override
+        if source_text_override is not None
+        else rp.read_text(encoding="utf-8")
+    )
+    return analyze(
+        parse(raw),
+        source_path=rp,
+        project_root=project_root,
+        open_buffers=open_buffers,
+    )

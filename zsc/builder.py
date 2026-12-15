@@ -34,9 +34,9 @@ from .audit import (
 from .codegen_py import emit_python
 from .codegen_rust import emit_rust
 from .grow import GrowError, grow_source
-from .lexer import LexError
+from .lexer import LexError, tokenize
 from .parser import ParseError, parse
-from .sema import CheckedProgram, SemanticError, analyze
+from .sema import CheckedProgram, SemanticError, analyze, resolve_zs_import_path
 
 
 ZSC_PKG_DIR: Path = Path(__file__).resolve().parent
@@ -513,7 +513,13 @@ def emit_c_via_lean_checked(
     tmp_in = tmp_dir / f".preview_{os.getpid()}.zs"
     try:
         _write_if_changed(tmp_in, source_text)
-        cmd = [str(zensin_exe), "emit-c-preview", str(tmp_in)]
+        cmd = [
+            str(zensin_exe),
+            "emit-c-preview",
+            str(tmp_in),
+            "--project-root",
+            str(layout.project_root),
+        ]
         if line_directives:
             cmd.append("--line-directives")
         if source_label:
@@ -724,6 +730,157 @@ def compute_transitive_proof_closure(
     return h.hexdigest(), tuple(dep_modules), dep_forbidden
 
 
+def _extract_zs_header_imports(raw_zs: str) -> List[str]:
+    """Extracts leading `import <ident>` module identifiers even if a downstream function body
+    currently contains an unsaved syntax error.
+    """
+    imports: List[str] = []
+    try:
+        toks = tokenize(raw_zs)
+        idx = 0
+        while idx < len(toks):
+            if toks[idx].kind == "NL":
+                idx += 1
+                continue
+            if toks[idx].kind == "import":
+                if idx + 1 < len(toks) and toks[idx + 1].kind == "IDENT":
+                    mod_id = toks[idx + 1].value
+                    if mod_id not in imports:
+                        imports.append(mod_id)
+                    idx += 2
+                    continue
+            break
+        return imports
+    except LexError:
+        for m in re.finditer(r"(?m)^\s*import\s+([A-Za-z_][A-Za-z0-9_]*)\b", raw_zs):
+            if m.group(1) not in imports:
+                imports.append(m.group(1))
+        return imports
+
+
+def compute_transitive_zs_closure(
+    source_path: Path,
+    layout: ProjectLayout,
+    *,
+    source_text_override: Optional[str] = None,
+) -> Tuple[str, Tuple[Path, ...], Tuple[str, ...]]:
+    """Computes a composite SHA-256 over `source_path` AND all transitively imported `.zs` files
+    (matching Lean `Zensin.CLI.computeZsClosureSha256` byte-for-byte), returning
+    `(closure_sha256, transitive_dep_paths, missing_imports)`.
+    """
+    resolved_primary = source_path.resolve()
+    primary_cid = _canonical_source_id(resolved_primary)
+    if source_text_override is not None:
+        raw_primary = source_text_override
+    elif resolved_primary.is_file():
+        raw_primary = resolved_primary.read_text(encoding="utf-8")
+    else:
+        return "", (), ()
+
+    if resolved_primary.suffix.lower() == ".zsg":
+        try:
+            eff_primary = grow_source(raw_primary)
+        except GrowError:
+            eff_primary = raw_primary
+    else:
+        eff_primary = raw_primary
+
+    visited_hashes: Dict[str, Tuple[Path, str]] = {
+        primary_cid: (resolved_primary, sha256_text(raw_primary))
+    }
+    dep_paths: List[Path] = []
+    missing_imports: List[str] = []
+
+    queue: List[Tuple[Path, str]] = [(resolved_primary, eff_primary)]
+    while queue:
+        cur_path, cur_text = queue.pop(0)
+        for imp_name in _extract_zs_header_imports(cur_text):
+            dep_p = resolve_zs_import_path(
+                imp_name,
+                importer_path=cur_path,
+                project_root=layout.project_root,
+            )
+            if dep_p is None:
+                if imp_name not in missing_imports:
+                    missing_imports.append(imp_name)
+                continue
+            dep_cid = _canonical_source_id(dep_p)
+            if dep_cid not in visited_hashes:
+                dep_raw = dep_p.read_text(encoding="utf-8")
+                visited_hashes[dep_cid] = (dep_p, sha256_text(dep_raw))
+                dep_paths.append(dep_p)
+                queue.append((dep_p, dep_raw))
+
+    if len(visited_hashes) == 1 and not missing_imports:
+        return visited_hashes[primary_cid][1], (), ()
+
+    h = hashlib.sha256()
+    sorted_entries = sorted(
+        visited_hashes.values(),
+        key=lambda item: _rel_posix(item[0], layout.project_root),
+    )
+    for fpath, fsha in sorted_entries:
+        rel_key = _rel_posix(fpath, layout.project_root)
+        h.update(f"file:{rel_key}:{fsha}\n".encode("utf-8"))
+    for miss in sorted(missing_imports):
+        h.update(f"missing:{miss}\n".encode("utf-8"))
+    return h.hexdigest(), tuple(dep_paths), tuple(missing_imports)
+
+
+def compute_transitive_module_proof_closure(
+    source_path: Path,
+    layout: ProjectLayout,
+    *,
+    dep_zs_paths: Sequence[Path] = (),
+) -> Tuple[Optional[str], Tuple[str, ...], List[Tuple[int, str]]]:
+    """Computes the transitive proof closure hash across `source_path`'s own `proofs/<Mod>.lean`
+    AND every imported `.zs` dependency's `proofs/<Dep>.lean` (plus all transitive Lean helpers).
+    """
+    resolved_src = source_path.resolve()
+    mod_name = to_lean_module_name(resolved_src.stem)
+    primary_proof = layout.proofs_dir / f"{mod_name}.lean"
+
+    if not dep_zs_paths:
+        if not primary_proof.is_file():
+            return None, (), []
+        return compute_transitive_proof_closure(primary_proof, layout)
+
+    all_zs = [resolved_src] + [p.resolve() for p in dep_zs_paths]
+    per_mod_shas: List[Tuple[str, Optional[str]]] = []
+    merged_dep_mods: List[str] = []
+    merged_forbidden: List[Tuple[int, str]] = []
+    any_proof_exists = False
+
+    for zp in all_zs:
+        mname = to_lean_module_name(zp.stem)
+        pf = layout.proofs_dir / f"{mname}.lean"
+        if pf.is_file():
+            any_proof_exists = True
+            psha, dmods, dforb = compute_transitive_proof_closure(pf, layout)
+            per_mod_shas.append((mname, psha))
+            for dm in dmods:
+                if dm not in merged_dep_mods:
+                    merged_dep_mods.append(dm)
+            if zp != resolved_src:
+                # Also scan the imported `.zs` module's primary proof file for forbidden tokens!
+                _ns, _ov, _thms, pforb = _inspect_authored_proof_file(pf, set())
+                merged_forbidden.extend(pforb)
+            merged_forbidden.extend(dforb)
+        else:
+            per_mod_shas.append((mname, None))
+
+    if not any_proof_exists:
+        return None, (), []
+
+    if len(per_mod_shas) == 1 and per_mod_shas[0][1] is not None:
+        return per_mod_shas[0][1], tuple(merged_dep_mods), merged_forbidden
+
+    h = hashlib.sha256()
+    for mname, psha in sorted(per_mod_shas, key=lambda kv: kv[0]):
+        h.update(f"proof:{mname}:{psha or 'none'}\n".encode("utf-8"))
+    return h.hexdigest(), tuple(merged_dep_mods), merged_forbidden
+
+
 def quarantine_if_dirty(
     source_path: Path,
     *,
@@ -731,8 +888,9 @@ def quarantine_if_dirty(
     force_quarantine: bool = False,
     workspace_hint: Optional[Path] = None,
 ) -> bool:
-    """Checks `source_path` (or `source_text_override`) and optional `proofs/<Module>.lean`
-    (including all transitive local proof dependencies) against `build/manifest.json`.
+    """Checks `source_path` (or `source_text_override`), all transitively imported `.zs` files,
+    and optional `proofs/<Module>.lean` (including all transitive proof & imported-module proof
+    dependencies) against `build/manifest.json`.
     If hashes differ or `force_quarantine=True`, immediately unlinks `build/c/<stem>.c`
     and `build/rs/<stem>.rs` and marks the module unverified.
     """
@@ -743,18 +901,20 @@ def quarantine_if_dirty(
     manifest = load_manifest(layout.manifest_path)
     entry = manifest.get("modules", {}).get(mod_name)
 
-    if source_text_override is not None:
-        src_sha = sha256_text(source_text_override)
-    elif resolved_src.is_file():
-        src_sha = sha256_file(resolved_src)
+    if source_text_override is not None or resolved_src.is_file():
+        src_sha, dep_zs_paths, _ = compute_transitive_zs_closure(
+            resolved_src,
+            layout,
+            source_text_override=source_text_override,
+        )
     else:
         src_sha = ""
+        dep_zs_paths = ()
 
-    proof_file = layout.proofs_dir / f"{mod_name}.lean"
-    proof_sha = (
-        compute_transitive_proof_closure(proof_file, layout)[0]
-        if proof_file.is_file()
-        else None
+    proof_sha, _, _ = compute_transitive_module_proof_closure(
+        resolved_src,
+        layout,
+        dep_zs_paths=dep_zs_paths,
     )
     comp_hash = compute_compiler_hash()
     rel_src = _rel_posix(resolved_src, layout.project_root)
@@ -1220,17 +1380,41 @@ def _build_single_layout_group(
             continue
 
         raw_src = sp.read_text(encoding="utf-8")
-        src_sha = sha256_text(raw_src)
-        proof_dep_mods: Tuple[str, ...] = ()
-        proof_dep_forbidden: List[Tuple[int, str]] = []
-        if has_proof:
-            proof_sha, proof_dep_mods, proof_dep_forbidden = compute_transitive_proof_closure(
-                proof_cand, layout
-            )
-        else:
-            proof_sha = None
+        src_sha, dep_zs_paths, _missing_zs = compute_transitive_zs_closure(sp, layout)
 
-        # 1. Check cache hit BEFORE touching outputs (strictly binding source_path, per-module compiler_hash & ABI flags!)
+        # Also validate every transitively imported `.zs` file against module-name & stem collisions!
+        for dep_sp in dep_zs_paths:
+            dep_cid = _canonical_source_id(dep_sp)
+            dmname = to_lean_module_name(dep_sp.stem)
+            if dmname in seen_mods and _canonical_source_id(seen_mods[dmname]) != dep_cid:
+                _quarantine_colliding_sources_in_manifest(layout, manifest, [seen_mods[dmname], dep_sp, sp])
+                raise ValueError(
+                    f"Module name collision '{dmname}' between '{seen_mods[dmname]}' and '{dep_sp}'."
+                )
+            dlow_stem = dep_sp.stem.lower()
+            if dlow_stem in seen_stems and _canonical_source_id(seen_stems[dlow_stem]) != dep_cid:
+                _quarantine_colliding_sources_in_manifest(layout, manifest, [seen_stems[dlow_stem], dep_sp, sp])
+                raise ValueError(
+                    f"Output stem collision '{dep_sp.stem}' between '{seen_stems[dlow_stem]}' and '{dep_sp}'."
+                )
+            dlow_mod = dmname.lower()
+            if dlow_mod in seen_mods_lower and _canonical_source_id(seen_mods_lower[dlow_mod][1]) != dep_cid:
+                prev_mod, prev_sp = seen_mods_lower[dlow_mod]
+                _quarantine_colliding_sources_in_manifest(layout, manifest, [prev_sp, dep_sp, sp])
+                raise ValueError(
+                    f"Case-insensitive module name collision ('{prev_mod}' vs '{dmname}') between '{prev_sp}' and '{dep_sp}'."
+                )
+            seen_mods[dmname] = dep_sp
+            seen_mods_lower[dlow_mod] = (dmname, dep_sp)
+            seen_stems[dlow_stem] = dep_sp
+
+        proof_sha, proof_dep_mods, proof_dep_forbidden = compute_transitive_module_proof_closure(
+            sp,
+            layout,
+            dep_zs_paths=dep_zs_paths,
+        )
+
+        # 1. Check cache hit BEFORE touching outputs (strictly binding source_path, transitive .zs & proof closures, compiler_hash & ABI flags!)
         is_cached = (
             not force
             and prev is not None
@@ -1244,6 +1428,10 @@ def _build_single_layout_group(
             and gen_lean_path.is_file()
             and gate_lean_path.is_file()
             and _gate_olean_exists(layout, mod_name)
+            and all(
+                _gate_olean_exists(layout, to_lean_module_name(dp.stem))
+                for dp in dep_zs_paths
+            )
         )
         if is_cached and prev is not None:
             emitted_prev = prev.get("emitted_targets", {})
@@ -1495,7 +1683,12 @@ def _build_single_layout_group(
                     need_aux = bool(target_set & {"rs", "py", "audit"})
                     if need_aux:
                         aux_src = Path(st_path).read_text(encoding="utf-8")
-                        aux_checked = analyze(parse(aux_src))
+                        aux_checked = analyze(
+                            parse(aux_src),
+                            source_path=res.source_path,
+                            project_root=layout.project_root,
+                            source_label=rel_lbl,
+                        )
                         res.checked = aux_checked
 
                         if "rs" in target_set:
@@ -1638,15 +1831,16 @@ def verify_in_memory_module(
     gate_lean_path = layout.gate_dir / f"{mod_name}Gate.lean"
     proof_cand = layout.proofs_dir / f"{mod_name}.lean"
     has_proof = proof_cand.is_file()
-    src_sha = sha256_text(source_text)
-    proof_dep_mods: Tuple[str, ...] = ()
-    proof_dep_forbidden: List[Tuple[int, str]] = []
-    if has_proof:
-        proof_sha, proof_dep_mods, proof_dep_forbidden = compute_transitive_proof_closure(
-            proof_cand, layout
-        )
-    else:
-        proof_sha = None
+    src_sha, dep_zs_paths, _ = compute_transitive_zs_closure(
+        resolved_src,
+        layout,
+        source_text_override=source_text,
+    )
+    proof_sha, proof_dep_mods, proof_dep_forbidden = compute_transitive_module_proof_closure(
+        resolved_src,
+        layout,
+        dep_zs_paths=dep_zs_paths,
+    )
 
     all_obs = [ob for c in checked.fn_contracts.values() for ob in c.obligations]
     known_ob_ids = {ob.id for ob in all_obs}

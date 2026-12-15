@@ -391,12 +391,16 @@ def renderParamList (params : List ParamIR) : String :=
   renderParamListWith [] params
 
 def emitVerifiedC11WithMeta (mod : ModuleIR) (tds : FnTypedefTable) (cfg : C11EmitMeta) (fn : FnIR) : String :=
+  let fnCfg : C11EmitMeta :=
+    match fn.sourceFile with
+    | some sf => { cfg with sourceLabel := some sf }
+    | none    => cfg
   let cFn := compileFn mod fn
   let retS := renderOptRetTypeWith tds cFn.retType
   let pStr := renderParamListWith tds cFn.params
-  let cBody := renderCStmtWith tds cfg "    " cFn.body
+  let cBody := renderCStmtWith tds fnCfg "    " cFn.body
   let sigLine := s!"{retS} {cFn.name}({pStr}) \{\n{cBody}\n}\n"
-  match formatLineDirective cfg fn.line with
+  match formatLineDirective fnCfg fn.line with
   | some ld => s!"{ld}\n{sigLine}"
   | none => sigLine
 
@@ -437,12 +441,14 @@ def emitVerifiedModuleC11WithMeta (mod : ModuleIR) (cfg : C11EmitMeta := {}) : S
   let tdLines := renderFnTypedefDecls tds
   let constLines := (List.zip mod.consts cMod.consts).map fun (origC, (name, ty, ce)) =>
     let decl := s!"static const {renderPhysTypeWith tds ty} ZS_UNUSED {name} = {renderCExpr ce};"
-    match formatLineDirective cfg origC.line with
+    let cCfg := match origC.sourceFile with | some sf => { cfg with sourceLabel := some sf } | none => cfg
+    match formatLineDirective cCfg origC.line with
     | some ld => s!"{ld}\n{decl}"
     | none => decl
   let memLines := cMod.mems.map fun m =>
     let decl := s!"{renderPhysTypeWith tds m.elemType} {m.name}[{m.size.toNat}] = \{0};"
-    match formatLineDirective cfg m.line with
+    let mCfg := match m.sourceFile with | some sf => { cfg with sourceLabel := some sf } | none => cfg
+    match formatLineDirective mCfg m.line with
     | some ld => s!"{ld}\n{decl}"
     | none => decl
   let extLines := cMod.extFns.map fun e =>

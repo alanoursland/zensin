@@ -7,6 +7,7 @@ from .ast_nodes import Span
 
 
 KEYWORDS = {
+    "import",
     "let",
     "fn",
     "pred",

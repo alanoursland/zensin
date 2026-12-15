@@ -236,9 +236,17 @@ class FnDecl:
     span: Span = field(default_factory=Span, compare=False)
 
 
+@dataclass(frozen=True)
+class ImportDecl:
+    """Explicit module import: `import frame_allocator`."""
+    module_name: str
+    span: Span = field(default_factory=Span, compare=False)
+
+
 TopDecl = Union[ConstDecl, MemDecl, PredDecl, ExtFnDecl, FnDecl]
 
 
 @dataclass(frozen=True)
 class Program:
     decls: Tuple[TopDecl, ...]
+    imports: Tuple[ImportDecl, ...] = ()

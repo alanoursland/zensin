@@ -1338,6 +1338,31 @@ theorem verified_c_compilation_sound
   · rw [hSim]; simp [SafeCOutcome, hSafeZ]
   · rw [hSim]; simp [SafeCOutcome]
 
+/-- COMPOSITIONAL MULTI-FILE PROVING COMPILER THEOREM (`import` -> Freestanding C11, `0` `sorry`):
+    When an imported dependency `dep` has already been verified standalone (`ModuleVerified dep specs`)
+    and an importing module `app` verifies ONLY its own local functions in `dep.link app`
+    (`LocalFnsVerified (dep.link app) specs app`), compiling the linked multi-module program
+    `compileModule (dep.link app)` to `must`-erased and `pred`-erased Freestanding C11 guarantees:
+    1. Zero C Undefined Behavior (`.ub` is mathematically unreachable across all cross-module calls).
+    2. Exact postcondition preservation (`Q` on fallthrough, `R` on return). -/
+theorem compositional_c_compilation_sound
+    (dep app : ModuleIR) (specs : FnSpecEnv) (ext : ExtOracle)
+    (hNoShadow : ∀ fn ∈ app.fns, dep.findExtFn fn.name = none)
+    (hClosed : ExtPostsClosed dep)
+    (hDep : ModuleVerified dep specs)
+    (hAppLocal : LocalFnsVerified (dep.link app) specs app)
+    (hExt : ExtConforms (dep.link app) ext)
+    (fuel : Nat) (st : Stmt) (s : State)
+    (Q : State → Prop) (R : Option Val → State → Prop)
+    (hWP : wpStmt (dep.link app) specs st Q R s) :
+    SafeCOutcome
+      (execCStmt (compileModule (dep.link app)) ext fuel s (compileStmt (dep.link app) st))
+      Q R :=
+  verified_c_compilation_sound
+    (dep.link app) specs ext
+    (compositional_module_verified dep app specs hNoShadow hClosed hDep hAppLocal)
+    hExt fuel st s Q R hWP
+
 /- =========================================================================
    ANF Left-to-Right Call Sequencing Semantics & Soundness Proof
    ========================================================================= -/
