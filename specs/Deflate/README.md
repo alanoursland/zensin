@@ -6,21 +6,23 @@ A specification of the DEFLATE compressed data format, [RFC 1951](https://www.rf
 def inflate (input : List UInt8) : Except Error Decoded
 ```
 
-It is written to be read and checked against the RFC, not to be fast. A decoder written in Zensin is meant to be proved to agree with it.
+It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same way. Where that differs from the RFC's text, the specification follows zlib, and says so. It is written to be read and checked against the RFC, not to be fast. A decoder written in Zensin is meant to be proved to agree with it.
 
 ## Files
 
 | File | RFC 1951 | Contents |
 |---|---|---|
 | [`Bits.lean`](Bits.lean) | §3.1.1 | Errors, the bit order, and reading data elements |
-| [`Huffman.lean`](Huffman.lean) | §3.2.2 | Codes from code lengths, the prefix-code check, and reading a symbol |
+| [`Huffman.lean`](Huffman.lean) | §3.2.2 | Codes from code lengths, which code lengths are allowed, and reading a symbol |
 | [`Tables.lean`](Tables.lean) | §3.2.5–3.2.7 | Length and distance ranges, the fixed codes, the order of code-length lengths |
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
 | [`Cli.lean`](Cli.lean) | | The `deflate-spec` executable that the tests run |
 
 ## Provenance
 
-This specification is written from RFC 1951 and [its errata](https://www.rfc-editor.org/errata/rfc1951) only. No other implementation or specification of DEFLATE was consulted while writing it, including Rattle's, lean-zip's, zlib's and libdeflate's. Python's `zlib` module is used in [the tests](../../tests/test_deflate_spec.py) as a black box, to produce streams and to compare results, and the decisions below are not taken from it.
+This specification is written from RFC 1951, [its errata](https://www.rfc-editor.org/errata/rfc1951), and black-box tests of zlib 1.3. No other implementation or specification of DEFLATE was consulted while writing it, and no source code was read, including Rattle's, lean-zip's, zlib's and libdeflate's.
+
+Three decisions below follow zlib's behavior instead of the RFC's text. That behavior was found only by running zlib, through Python's `zlib` module, on streams built for the purpose, as [the tests](../../tests/test_deflate_spec.py) do. Behavior isn't covered by copyright, so following it carries no license obligation, and zlib's own license is permissive in any case.
 
 It depends only on Lean's core library.
 
@@ -32,43 +34,47 @@ The Lean files are under the MIT License in the repository's [`LICENSE`](../../L
 >
 > Permission is granted to copy and distribute this document for any purpose and without charge, including translations into other languages and incorporation into compilations, provided that the copyright notice and this notice are preserved, and that any substantive changes or deletions from the original are clearly marked.
 
-Each choice below is marked `DECISION` where the code makes it.
+Each choice below is marked `DECISION` where the code makes it, and each that follows zlib instead of the RFC is marked `DECISION (zlib)`.
 
 ## Decisions
 
-The RFC leaves these cases open, or contradicts itself. Each row is tested in [`tests/test_deflate_spec.py`](../../tests/test_deflate_spec.py), which also checks what zlib does.
+The RFC leaves these cases open, or contradicts itself. Each row is tested in [`tests/test_deflate_spec.py`](../../tests/test_deflate_spec.py), which checks that zlib 1.3 accepts or rejects each test stream as the specification does.
 
-| Case | RFC 1951 | Decision | zlib |
+The rule behind them: match zlib, the decoder that most software uses, so that a verified decoder and zlib never disagree about whether a stream is valid or what it decodes to. A disagreement between two decoders is a known source of security bugs. In three rows, marked **(zlib)**, matching zlib means departing from the RFC's text, and the "RFC-strict reading" column shows what following the text would mean instead.
+
+| Case | RFC 1951 | RFC-strict reading | This specification, matching zlib 1.3 |
 |---|---|---|---|
-| Bit order of extra bits | §3.1.1 says least-significant bit first; §3.2.5 says most-significant bit first | Least-significant bit first, as erratum 7764 proposes | Same |
-| Padding bits before a stored block | "ignored" (§3.2.4) | Ignored, whatever their values | Same |
-| Lengths that don't form a prefix code | Not covered | Rejected | Same |
-| Incomplete codes, with unused bit patterns | Required for one distance code of length 1 (§3.2.7); otherwise not covered | Accepted; an unused pattern in the data is rejected | **Rejects them**, except for a single code of length 1 |
-| No distance codes | "One distance code of zero bits" (§3.2.7), clarified by erratum 8429 | Accepted; the block can only have literals | Same |
-| Code-length symbol 16 first | Not covered | Rejected | Same |
-| A repeat across the literal/length and distance lengths | Allowed (§3.2.7) | Allowed | Same |
-| A repeat past the last length | Not covered | Rejected | Same |
-| HLIT + 257 above 286 | Range 257–286 (§3.2.7) | Rejected | Same |
-| HDIST + 1 of 31 or 32 | Range 1–32 (§3.2.7), and §3.3 requires accepting the full range | Accepted; distance symbols 30 and 31 are rejected if they occur | **Rejects it** |
-| Literal/length symbols 286, 287; distance symbols 30, 31 | "will never actually occur" (§3.2.6) | Rejected when they occur | Same |
-| Length symbol 284 with extra bits 31 | Its range is 227–257 (§3.2.5) | Rejected; 258 has its own symbol, 285 | **Accepts it** as 258 |
-| A distance before the start of the output | "cannot refer past the beginning" (§3.2.3) | Rejected | Same |
-| Input after the final block | Not covered | Not part of the stream; `consumed` says where it ends | Same (`unused_data`) |
-| Input that ends before the final block | Not covered | Rejected | Same |
+| Bit order of extra bits | §3.1.1: least-significant bit first; §3.2.5: most-significant bit first | Least-significant bit first, as erratum 7764 proposes | The same |
+| Padding bits before a stored block | "ignored" (§3.2.4) | Ignored, whatever their values | The same |
+| Lengths that don't form a prefix code | Not covered | Rejected | The same |
+| **(zlib)** Incomplete codes, with unused bit patterns | Mentioned only for one distance code of length 1 (§3.2.7) | Accepted, since they still form prefix codes; an unused pattern in the data is rejected | Rejected, except a literal/length or distance code that is a single code of length 1, and a distance code with no codes. A code-length code must be complete |
+| No distance codes | "One distance code of zero bits" (§3.2.7), clarified by erratum 8429 | Accepted; the block can only have literals | The same |
+| Code-length symbol 16 first | Not covered | Rejected | The same |
+| A repeat across the literal/length and distance lengths | Allowed (§3.2.7) | Allowed | The same |
+| A repeat past the last length | Not covered | Rejected | The same |
+| HLIT + 257 above 286 | Range 257–286 (§3.2.7) | Rejected | The same |
+| **(zlib)** HDIST + 1 of 31 or 32 | Range 1–32 (§3.2.7); §3.3 requires accepting "the full range of possible values" | Accepted; distance symbols 30 and 31 are rejected only if they occur | Rejected, whatever the lengths. **This departs from RFC compliance** (§3.3) |
+| Literal/length symbols 286, 287; distance symbols 30, 31 | "will never actually occur" (§3.2.6) | Rejected when they occur | The same; distance symbols 30 and 31 can only occur in fixed blocks |
+| **(zlib)** Length symbol 284 with extra bits 31 | 284's range is 227–257 (§3.2.5) | Rejected; 258 has its own symbol, 285 | Accepted, as length 258 |
+| A distance before the start of the output | "cannot refer past the beginning" (§3.2.3) | Rejected | The same |
+| Input after the final block | Not covered | Not part of the stream | The same; `consumed` says where the stream ends, as zlib's `unused_data` does |
+| Input that ends before the final block | Not covered | Rejected | The same |
 
-The rule behind these: follow the RFC's text, and where it says nothing, accept a stream only if what it means is fully determined. That is why the specification is stricter than zlib about length 258 and more lenient about incomplete codes and 32 distance codes. In the tests, every stream from zlib's compressor decodes the same way with both, so the differences only show up in streams that other encoders or damaged data produce.
+In short, the specification rejects two kinds of stream that the RFC-strict reading accepts (most incomplete codes, and 31 or 32 distance codes), and accepts one that it rejects (length 258 as symbol 284). Streams from zlib's compressor never fall into any of them in the tests, so the departures only affect streams from other encoders and damaged data.
+
+zlib's behavior can change between versions, and forks such as zlib-ng may differ. These rows describe zlib 1.3, and the tests fail if the zlib that Python uses stops matching them.
 
 ## What is proved, and what isn't yet
 
 Proved now, in the files above:
 
 - §3.2.2's two worked examples give the codes that the RFC shows.
-- The fixed literal/length code gives the codes in §3.2.6's table, and both fixed codes pass the prefix-code check.
-- The length and distance tables have 29 and 30 rows, cover 3–258 and 1–32768 without gaps, and their extra bits match their ranges, apart from symbol 284.
+- The fixed literal/length code gives the codes in §3.2.6's table, and both fixed codes are complete.
+- The length and distance tables have 29 and 30 rows, cover 3–258 and 1–32768 without gaps (284's and 285's ranges both contain 258), and their extra bits exactly cover their ranges.
 
 To do:
 
-1. **The prefix-code check is right.** `codesFit lens` holds exactly when no code that §3.2.2 assigns is a prefix of another. With it, `decodeSymbol` returns the unique symbol whose code begins the remaining bits.
+1. **The prefix-code check is right.** `kraftSum lens ≤ 2^15` holds exactly when no code that §3.2.2 assigns is a prefix of another. With it, `decodeSymbol` returns the unique symbol whose code begins the remaining bits.
 2. **The loop bounds never run out.** `Error.outOfFuel` is never the result, because every pass of each loop reads at least one bit.
 3. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
 4. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.

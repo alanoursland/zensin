@@ -1,8 +1,8 @@
 /- Deflate.Tables: the length and distance codes, and the fixed Huffman codes
    (RFC 1951 §3.2.5, §3.2.6 and §3.2.7).
 
-   Part of a specification of the DEFLATE format, written from RFC 1951
-   and its errata only. See specs/Deflate/README.md.
+   Part of a specification of the DEFLATE format, written from RFC 1951,
+   its errata, and black-box tests of zlib 1.3. See specs/Deflate/README.md.
 
    Copyright (c) 2026 Alan Oursland. MIT License, see LICENSE at the
    repository root.
@@ -20,7 +20,9 @@
      marked.
 
    Choices about behavior that the RFC leaves open are substantive
-   changes, and each is marked `DECISION`.
+   changes, and each is marked `DECISION`. Where the choice follows zlib
+   instead of the RFC's text, it is marked `DECISION (zlib)`, and its
+   comment gives the RFC-strict reading too.
 -/
 import Deflate.Huffman
 
@@ -33,18 +35,23 @@ structure Range where
   low : Nat
   high : Nat
 
-/-- §3.2.5: length symbols 257 to 285, in order, as the RFC's table lists them.
+/-- §3.2.5: length symbols 257 to 285, in order, as the RFC's table lists them, except for
+    symbol 284.
 
-    DECISION: symbol 284 covers lengths 227-257, as the table says, although its 5 extra
-    bits could also encode 258. A stream that encodes 258 with symbol 284 is rejected; 258
-    has its own symbol, 285. -/
+    DECISION (zlib): symbol 284 covers lengths 227-258, so its 5 extra bits can all be used,
+    and the value 31 means length 258. zlib 1.3 accepts this, found by testing it.
+
+    The RFC-strict reading is different. The RFC's table gives 284 the range 227-257, and
+    258 has its own symbol, 285. A strict decoder would reject 284 with extra bits 31, since
+    the RFC defines no meaning for it. This specification accepts streams that the strict
+    reading rejects. -/
 def lengthRanges : List Range := [
   ⟨0, 3, 3⟩, ⟨0, 4, 4⟩, ⟨0, 5, 5⟩, ⟨0, 6, 6⟩, ⟨0, 7, 7⟩, ⟨0, 8, 8⟩, ⟨0, 9, 9⟩, ⟨0, 10, 10⟩,
   ⟨1, 11, 12⟩, ⟨1, 13, 14⟩, ⟨1, 15, 16⟩, ⟨1, 17, 18⟩,
   ⟨2, 19, 22⟩, ⟨2, 23, 26⟩, ⟨2, 27, 30⟩, ⟨2, 31, 34⟩,
   ⟨3, 35, 42⟩, ⟨3, 43, 50⟩, ⟨3, 51, 58⟩, ⟨3, 59, 66⟩,
   ⟨4, 67, 82⟩, ⟨4, 83, 98⟩, ⟨4, 99, 114⟩, ⟨4, 115, 130⟩,
-  ⟨5, 131, 162⟩, ⟨5, 163, 194⟩, ⟨5, 195, 226⟩, ⟨5, 227, 257⟩,
+  ⟨5, 131, 162⟩, ⟨5, 163, 194⟩, ⟨5, 195, 226⟩, ⟨5, 227, 258⟩,
   ⟨0, 258, 258⟩ ]
 
 /-- §3.2.5: distance symbols 0 to 29, in order, as the RFC's table lists them. -/
@@ -75,20 +82,23 @@ def codeLengthOrder : List Nat :=
 theorem lengthRanges_count : lengthRanges.length = 29 := by decide
 theorem distanceRanges_count : distanceRanges.length = 30 := by decide
 
-/-- Each length code's extra bits cover its range exactly, except 284 (see `lengthRanges`). -/
+/-- Each length code's extra bits cover its range exactly. -/
 theorem lengthRanges_extra :
-    (lengthRanges.map fun r => r.high + 1 - r.low == 2 ^ r.extra) =
-      List.replicate 27 true ++ [false, true] := by decide
+    lengthRanges.all fun r => r.high + 1 - r.low == 2 ^ r.extra := by decide
 
 /-- Each distance code's extra bits cover its range exactly. -/
 theorem distanceRanges_extra :
     distanceRanges.all fun r => r.high + 1 - r.low == 2 ^ r.extra := by decide
 
-/-- The ranges follow each other without gaps, from 3 to 258 and from 1 to 32768. -/
+/-- The length ranges follow each other without gaps from 3 to 258, except that 284's
+    range and 285's both contain 258 (see `lengthRanges`). -/
 theorem lengthRanges_contiguous :
-    (lengthRanges.zip lengthRanges.tail).all (fun (a, b) => a.high + 1 == b.low) ∧
+    (lengthRanges.zip lengthRanges.tail).map (fun (a, b) => a.high + 1 == b.low) =
+      List.replicate 27 true ++ [false] ∧
       lengthRanges.head?.map (·.low) = some 3 ∧ lengthRanges.getLast?.map (·.high) = some 258 := by
   decide
+
+/-- The distance ranges follow each other without gaps, from 1 to 32768. -/
 
 theorem distanceRanges_contiguous :
     (distanceRanges.zip distanceRanges.tail).all (fun (a, b) => a.high + 1 == b.low) ∧
@@ -107,7 +117,9 @@ theorem fixedLiteral_codes :
        some 0b0000000, some 0b0010111, some 0b11000000, some 0b11000111] := by
   decide +kernel
 
-theorem fixed_codesFit : codesFit fixedLiteralLengths ∧ codesFit fixedDistanceLengths := by
+/-- Both fixed codes are complete, so a dynamic block's rules for codes would allow them. -/
+theorem fixed_complete :
+    kraftSum fixedLiteralLengths = 2 ^ 15 ∧ kraftSum fixedDistanceLengths = 2 ^ 15 := by
   decide +kernel
 
 end Deflate

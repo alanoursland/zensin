@@ -1,9 +1,9 @@
 """Tests of the DEFLATE specification in specs/Deflate, run through its `deflate-spec` executable.
 
-Python's zlib module is the oracle. It is used only to produce and check test data, and the
-specification is not derived from it. Each test of a decision in specs/Deflate/README.md builds
-its stream bit by bit, and checks both what the specification does and what zlib does, so the
-README's table of differences from zlib stays true.
+Python's zlib module is the oracle, used as a black box. The specification is meant to accept
+exactly the streams that zlib 1.3 accepts, and to decode them the same way. Each test of a
+decision in specs/Deflate/README.md builds its stream bit by bit and checks both what the
+specification does and what zlib does.
 """
 
 from __future__ import annotations
@@ -105,15 +105,18 @@ def put(w: Bits, table: dict[int, tuple[int, int]], sym: int) -> None:
     w.code(c, n)
 
 
-def dynamic_header(w: Bits, final: int, hlit: int, hdist: int, seq: list[tuple[int, int]]) -> None:
+def dynamic_header(
+    w: Bits, final: int, hlit: int, hdist: int, seq: list[tuple[int, int]], cl_lens: list[int] = CL_LENS
+) -> None:
     """A dynamic block's header. seq is the code-length symbols, with each one's extra bits."""
     w.value(final, 1).value(2, 2)
     w.value(hlit - 257, 5).value(hdist - 1, 5).value(19 - 4, 4)
     for s in CL_ORDER:
-        w.value(CL_LENS[s], 3)
+        w.value(cl_lens[s], 3)
+    cl_code = canonical(cl_lens)
     extra = {16: 2, 17: 3, 18: 7}
     for sym, x in seq:
-        put(w, CL_CODE, sym)
+        put(w, cl_code, sym)
         if sym in extra:
             w.value(x, extra[sym])
 
@@ -122,11 +125,13 @@ def plain(lens: list[int]) -> list[tuple[int, int]]:
     return [(n, 0) for n in lens]
 
 
-def dynamic_stream(lit_lens: list[int], dist_lens: list[int], symbols: list[tuple[str, int, int]]) -> bytes:
+def dynamic_stream(
+    lit_lens: list[int], dist_lens: list[int], symbols: list[tuple[str, int, int]], cl_lens: list[int] = CL_LENS
+) -> bytes:
     """A final dynamic block. symbols: ('lit', byte, 0), ('copy', length symbol, distance symbol)
     with zero extra bits, or ('end', 0, 0)."""
     w = Bits()
-    dynamic_header(w, 1, len(lit_lens), len(dist_lens), plain(lit_lens + dist_lens))
+    dynamic_header(w, 1, len(lit_lens), len(dist_lens), plain(lit_lens + dist_lens), cl_lens)
     lit, dist = canonical(lit_lens), canonical(dist_lens)
     for kind, a, b in symbols:
         if kind == "lit":
@@ -154,27 +159,21 @@ class TestDeflateSpec(unittest.TestCase):
     def setUpClass(cls) -> None:
         subprocess.run([LAKE, "build", "deflate-spec"], cwd=ROOT_DIR, check=True, capture_output=True)
 
-    def assert_decodes(self, stream: bytes, expected: bytes, zlib_agrees: bool = True) -> None:
+    def assert_decodes(self, stream: bytes, expected: bytes) -> None:
         ok, out, detail = run_spec(stream)
         self.assertTrue(ok, f"spec rejected: {detail}")
         self.assertEqual(out, expected)
         z_ok, z_out, z_detail = run_zlib(stream)
-        if zlib_agrees:
-            self.assertTrue(z_ok, f"zlib rejected: {z_detail}")
-            self.assertEqual(z_out, expected)
-            self.assertEqual(detail, z_detail)
-        else:
-            self.assertFalse(z_ok, "zlib now accepts this stream; update the README's table")
+        self.assertTrue(z_ok, f"zlib rejected: {z_detail}")
+        self.assertEqual(z_out, expected)
+        self.assertEqual(detail, z_detail)
 
-    def assert_rejects(self, stream: bytes, error: str, zlib_agrees: bool = True) -> None:
+    def assert_rejects(self, stream: bytes, error: str) -> None:
         ok, _, detail = run_spec(stream)
         self.assertFalse(ok)
         self.assertEqual(detail, f"error Deflate.Error.{error}")
         z_ok, _, z_detail = run_zlib(stream)
-        if zlib_agrees:
-            self.assertFalse(z_ok, f"zlib accepted it ({z_detail})")
-        else:
-            self.assertTrue(z_ok, "zlib now rejects this stream; update the README's table")
+        self.assertFalse(z_ok, f"zlib accepted it ({z_detail})")
 
     # Round trips through zlib's compressor.
 
@@ -263,13 +262,14 @@ class TestDeflateSpec(unittest.TestCase):
         self.assert_decodes(w.bytes(), b"z" * 37)
 
     def test_length_symbol_284_with_extra_31(self) -> None:
+        # DECISION (zlib): length 258. The RFC's table gives 284 the range 227-257.
         w = Bits().value(1, 1).value(1, 2)
         put(w, FIXED_LIT, ord("q"))
         put(w, FIXED_LIT, 284)
         w.value(31, 5)
         put(w, FIXED_DIST, 0)
         put(w, FIXED_LIT, 256)
-        self.assert_rejects(w.bytes(), "invalidLength", zlib_agrees=False)
+        self.assert_decodes(w.bytes(), b"q" * 259)
 
     def test_literal_length_symbols_286_and_287(self) -> None:
         for sym in (286, 287):
@@ -308,11 +308,20 @@ class TestDeflateSpec(unittest.TestCase):
         stream = dynamic_stream(lit, [0], [("lit", 65, 0), ("lit", 65, 0), ("end", 0, 0)])
         self.assert_decodes(stream, b"AA")
 
-    def test_thirty_two_distance_codes(self) -> None:
-        # HDIST + 1 = 32, the most that the RFC's range allows; the block uses no distances.
+    def test_thirty_distance_codes(self) -> None:
+        # HDIST + 1 = 30, with a complete code: 28 codes of 5 bits and two of 4.
         lit = lit_lens_for({ord("A"): 1, 256: 1})
-        stream = dynamic_stream(lit, [5] * 32, [("lit", 65, 0), ("end", 0, 0)])
-        self.assert_decodes(stream, b"A", zlib_agrees=False)
+        stream = dynamic_stream(lit, [5] * 28 + [4, 4], [("lit", 65, 0), ("end", 0, 0)])
+        self.assert_decodes(stream, b"A")
+
+    def test_thirty_one_and_thirty_two_distance_codes(self) -> None:
+        # DECISION (zlib): rejected. The RFC allows HDIST + 1 of up to 32.
+        lit = lit_lens_for({ord("A"): 1, 256: 1})
+        for count in (31, 32):
+            with self.subTest(count=count):
+                dist = [5] * 32 if count == 32 else [5] * 30 + [4]  # complete codes
+                stream = dynamic_stream(lit, dist, [("lit", 65, 0), ("end", 0, 0)])
+                self.assert_rejects(stream, "tooManyDistanceCodes")
 
     def test_more_than_286_literal_length_codes(self) -> None:
         lit = lit_lens_for({ord("A"): 1, 256: 1}) + [0] * (287 - 257)
@@ -348,18 +357,41 @@ class TestDeflateSpec(unittest.TestCase):
         lit = lit_lens_for({ord("A"): 1, ord("B"): 1, 256: 1})
         self.assert_rejects(dynamic_stream(lit, [1], [("end", 0, 0)]), "oversubscribedCode")
 
-    def test_incomplete_code(self) -> None:
+    # DECISION (zlib): incomplete codes. The RFC-strict reading would accept all of them.
+
+    def test_incomplete_literal_length_code(self) -> None:
         lit = lit_lens_for({ord("A"): 1, 256: 2})  # the pattern 11 is unused
         stream = dynamic_stream(lit, [1], [("lit", 65, 0), ("end", 0, 0)])
-        self.assert_decodes(stream, b"A", zlib_agrees=False)
+        self.assert_rejects(stream, "incompleteCode")
 
-    def test_unused_bit_pattern_of_incomplete_code(self) -> None:
-        lit = lit_lens_for({ord("A"): 1, 256: 2})
+    def test_single_literal_length_code_of_one_bit(self) -> None:
+        stream = dynamic_stream(lit_lens_for({256: 1}), [1], [("end", 0, 0)])
+        self.assert_decodes(stream, b"")
+
+    def test_single_literal_length_code_of_two_bits(self) -> None:
+        stream = dynamic_stream(lit_lens_for({256: 2}), [1], [("end", 0, 0)])
+        self.assert_rejects(stream, "incompleteCode")
+
+    def test_unused_bit_pattern_of_single_code(self) -> None:
+        lit = lit_lens_for({256: 1})  # the code is 0; the pattern 1 is unused
         w = Bits()
         dynamic_header(w, 1, len(lit), 1, plain(lit + [1]))
-        w.code(0b11, 2)
-        w.code(0, 13)
+        w.code(0x7FFF, 15)
         self.assert_rejects(w.bytes(), "invalidCode")
+
+    def test_incomplete_distance_codes(self) -> None:
+        for dist in ([2], [5], [1, 2], [2, 2], [0, 3]):
+            with self.subTest(dist=dist):
+                stream = dynamic_stream(self.LIT4, dist, [("lit", 65, 0), ("end", 0, 0)])
+                self.assert_rejects(stream, "incompleteCode")
+
+    def test_single_distance_code_of_one_bit_on_another_symbol(self) -> None:
+        stream = dynamic_stream(self.LIT4, [0, 1], [("lit", 65, 0), ("lit", 66, 0), ("copy", 257, 1), ("end", 0, 0)])
+        self.assert_decodes(stream, b"ABABA")
+
+    def test_incomplete_code_length_code(self) -> None:
+        stream = dynamic_stream(self.LIT4, [1, 1], [("lit", 65, 0), ("end", 0, 0)], cl_lens=[5] * 19)
+        self.assert_rejects(stream, "incompleteCode")
 
     # Mutated streams.
 
@@ -380,15 +412,9 @@ class TestDeflateSpec(unittest.TestCase):
             ok, out, detail = run_spec(stream)
             z_ok, z_out, z_detail = run_zlib(stream)
             with self.subTest(case=i, stream=stream.hex()):
-                if ok and z_ok:
+                self.assertEqual(ok, z_ok, f"spec: {detail}; zlib: {z_detail}")
+                if ok:
                     self.assertEqual((out, detail), (z_out, z_detail))
-                elif ok:
-                    # zlib rejects incomplete codes, and the specification accepts them.
-                    self.assertRegex(z_detail, "invalid (literal/lengths|distances) set")
-                elif z_ok:
-                    # zlib accepts length symbol 284 with extra bits 31, and the
-                    # specification rejects it.
-                    self.assertEqual(detail, "error Deflate.Error.invalidLength")
 
 
 if __name__ == "__main__":

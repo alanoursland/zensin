@@ -1,7 +1,7 @@
 /- Deflate.Bits: errors, and reading data elements from the bit stream (RFC 1951 §3.1.1).
 
-   Part of a specification of the DEFLATE format, written from RFC 1951
-   and its errata only. See specs/Deflate/README.md.
+   Part of a specification of the DEFLATE format, written from RFC 1951,
+   its errata, and black-box tests of zlib 1.3. See specs/Deflate/README.md.
 
    Copyright (c) 2026 Alan Oursland. MIT License, see LICENSE at the
    repository root.
@@ -19,7 +19,9 @@
      marked.
 
    Choices about behavior that the RFC leaves open are substantive
-   changes, and each is marked `DECISION`.
+   changes, and each is marked `DECISION`. Where the choice follows zlib
+   instead of the RFC's text, it is marked `DECISION (zlib)`, and its
+   comment gives the RFC-strict reading too.
 -/
 
 namespace Deflate
@@ -35,15 +37,21 @@ inductive Error where
   | storedLengthMismatch
   /-- A dynamic block has more than 286 literal/length codes (§3.2.7). -/
   | tooManyLiteralLengthCodes
+  /-- A dynamic block has more than 30 distance codes. This follows zlib, not the RFC; see
+      `dynamicCodes`. -/
+  | tooManyDistanceCodes
   /-- A set of code lengths doesn't form a prefix code (§3.2.2). -/
   | oversubscribedCode
+  /-- A code leaves bit patterns unused, and isn't one of the exceptions that zlib allows.
+      This follows zlib, not the RFC; see `allowedLengths`. -/
+  | incompleteCode
   /-- The next bits don't start the code of any symbol. -/
   | invalidCode
   /-- Code-length symbol 16 comes first, with no length to repeat (§3.2.7). -/
   | repeatWithoutPrevious
   /-- A code-length repeat goes past HLIT + HDIST + 258 lengths (§3.2.7). -/
   | repeatOverrun
-  /-- Literal/length symbol 286 or 287 (§3.2.6), or a length outside its code's range (§3.2.5). -/
+  /-- Literal/length symbol 286 or 287 (§3.2.6). -/
   | invalidLength
   /-- Distance symbol 30 or 31 (§3.2.6). -/
   | invalidDistanceSymbol

@@ -1,8 +1,8 @@
 /- Deflate.Inflate: the blocks of a DEFLATE stream, and what it decodes to
    (RFC 1951 §3.2.3 to §3.2.7).
 
-   Part of a specification of the DEFLATE format, written from RFC 1951
-   and its errata only. See specs/Deflate/README.md.
+   Part of a specification of the DEFLATE format, written from RFC 1951,
+   its errata, and black-box tests of zlib 1.3. See specs/Deflate/README.md.
 
    Copyright (c) 2026 Alan Oursland. MIT License, see LICENSE at the
    repository root.
@@ -20,16 +20,20 @@
      marked.
 
    Choices about behavior that the RFC leaves open are substantive
-   changes, and each is marked `DECISION`.
+   changes, and each is marked `DECISION`. Where the choice follows zlib
+   instead of the RFC's text, it is marked `DECISION (zlib)`, and its
+   comment gives the RFC-strict reading too.
 -/
 import Deflate.Tables
 
 namespace Deflate
 
-/-- Builds a code from lengths that a dynamic block gives, rejecting lengths that don't form
-    a prefix code (see `codesFit`). -/
-def checkedCode (lens : List Nat) : Decoder Code :=
-  if codesFit lens then pure (Code.ofLens lens) else fail .oversubscribedCode
+/-- Builds a code from lengths that a dynamic block gives for an alphabet, rejecting the
+    lengths that `allowedLengths` doesn't allow. -/
+def checkedCode (a : Alphabet) (lens : List Nat) : Decoder Code :=
+  if kraftSum lens > 2 ^ 15 then fail .oversubscribedCode
+  else if allowedLengths a lens then pure (Code.ofLens lens)
+  else fail .incompleteCode
 
 /-- §3.2.3: "move backwards distance bytes in the output stream, and copy length bytes
     from this position to the output stream". The copy may overlap the bytes it writes,
@@ -41,10 +45,10 @@ def copyMatch (out : Array UInt8) (distance length : Nat) : Decoder (Array UInt8
     pure <| (List.range length).foldl (fun o i => o.push o[start + i]!) out
 
 /-- Reads the value of a length or distance symbol: its extra bits, added to the low end
-    of its range. -/
+    of its range. Every range is as wide as its extra bits can count (`lengthRanges_extra`,
+    `distanceRanges_extra`), so every value of the extra bits is allowed. -/
 def readRangeValue (r : Range) : Decoder Nat := do
-  let v := r.low + (← readBits r.extra)
-  if v > r.high then fail .invalidLength else pure v
+  pure (r.low + (← readBits r.extra))
 
 /-- §3.2.3, the loop of a compressed block: literals and <length, distance> pairs until the
     end-of-block symbol, 256. Every symbol takes at least one bit, so the loop runs at most
@@ -109,25 +113,36 @@ def codeLengths (clCode : Code) (total : Nat) : Decoder (List Nat) := do
 /-- §3.2.7: the header of a dynamic block, which defines its two codes.
 
     DECISION: HLIT + 257 above 286 is rejected, since the RFC gives its range as 257-286.
-    HDIST + 1 may be up to 32, the range the RFC gives, and distance symbols 30 and 31 are
-    rejected only if they occur. §3.3 says that a decompressor "must accept the full range
-    of possible values defined in the previous section".
+    zlib rejects it too.
+
+    DECISION (zlib): HDIST + 1 above 30 is rejected, whatever the lengths it gives, as zlib
+    1.3 does, found by testing it. Distance symbols 30 and 31 are then never part of a
+    dynamic block's distance code.
+
+    This departs from RFC compliance. The RFC gives the range of HDIST + 1 as 1-32 (§3.2.7),
+    and §3.3 says that a compliant decompressor "must accept the full range of possible
+    values defined in the previous section". The RFC-strict reading accepts HDIST + 1 of 31
+    and 32, and rejects distance symbols 30 and 31 only if a block uses them (§3.2.6 says
+    they "will never actually occur"). This specification rejects streams that the strict
+    reading accepts.
 
     Erratum 8429: "one distance code of zero bits" means a single distance length of 0.
-    Then the distance code is empty and the block has only literals, which needs no special
-    case here: a distance symbol can't be decoded, so a length symbol is rejected. -/
+    Then the distance code is empty and the block has only literals: a distance symbol can't
+    be decoded, so a length symbol is rejected. `allowedLengths` allows an empty distance
+    code. -/
 def dynamicCodes : Decoder (Code × Code) := do
   let hlit := (← readBits 5) + 257
   let hdist := (← readBits 5) + 1
   let hclen := (← readBits 4) + 4
   if hlit > 286 then fail .tooManyLiteralLengthCodes
+  if hdist > 30 then fail .tooManyDistanceCodes
   let mut clLens : Array Nat := Array.replicate 19 0
   for i in List.range hclen do
     clLens := clLens.set! codeLengthOrder[i]! (← readBits 3)
-  let clCode ← checkedCode clLens.toList
+  let clCode ← checkedCode .codeLength clLens.toList
   let lens ← codeLengths clCode (hlit + hdist)
-  let lit ← checkedCode (lens.take hlit)
-  let dist ← checkedCode (lens.drop hlit)
+  let lit ← checkedCode .literalLength (lens.take hlit)
+  let dist ← checkedCode .distance (lens.drop hlit)
   pure (lit, dist)
 
 /-- §3.2.3: the blocks, until the one with BFINAL set. Each block takes at least three bits,

@@ -1,7 +1,7 @@
 /- Deflate.Huffman: canonical Huffman codes (RFC 1951 §3.2.2).
 
-   Part of a specification of the DEFLATE format, written from RFC 1951
-   and its errata only. See specs/Deflate/README.md.
+   Part of a specification of the DEFLATE format, written from RFC 1951,
+   its errata, and black-box tests of zlib 1.3. See specs/Deflate/README.md.
 
    Copyright (c) 2026 Alan Oursland. MIT License, see LICENSE at the
    repository root.
@@ -19,7 +19,9 @@
      marked.
 
    Choices about behavior that the RFC leaves open are substantive
-   changes, and each is marked `DECISION`.
+   changes, and each is marked `DECISION`. Where the choice follows zlib
+   instead of the RFC's text, it is marked `DECISION (zlib)`, and its
+   comment gives the RFC-strict reading too.
 -/
 import Deflate.Bits
 
@@ -44,20 +46,48 @@ def codeOf (lens : List Nat) (s : Nat) : Option Nat :=
   | none | some 0 => none
   | some len => some (nextCode lens len + ((lens.take s).filter (· == len)).length)
 
-/-- The code lengths form a prefix code: each code that §3.2.2 assigns fits in its length.
+/-- How much of the code space the lengths use, in units of 2^-15: each code of length `l`
+    takes 2^(15 - l). No length in DEFLATE exceeds 15 bits.
 
-    DECISION: the RFC doesn't say what a decoder does with lengths that don't form a prefix
-    code ("oversubscribed" lengths, such as three codes of length 1). They are rejected.
+    - Above 2^15, the lengths are "oversubscribed": §3.2.2 would assign some code a value
+      that doesn't fit in its length, and the codes don't form a prefix code.
+    - At 2^15, the code is "complete": every sequence of bits starts with some symbol's code.
+    - Below 2^15, the code is "incomplete": some bit patterns start no code. -/
+def kraftSum (lens : List Nat) : Nat :=
+  (lens.filter (· != 0)).foldl (fun acc l => acc + 2 ^ (15 - l)) 0
 
-    DECISION: lengths that leave some bit patterns unused ("incomplete" codes) are accepted,
-    and reading an unused pattern rejects the stream (`Error.invalidCode`). The RFC requires
-    this for a single distance code of length 1 (§3.2.7), and doesn't otherwise mention
-    incomplete codes. -/
-def codesFit (lens : List Nat) : Bool :=
-  (List.range lens.length).all fun s =>
-    match codeOf lens s, lens[s]? with
-    | some code, some len => code < 2 ^ len
-    | _, _ => true
+/-- The three alphabets whose codes a dynamic block defines (§3.2.7). -/
+inductive Alphabet where
+  | codeLength
+  | literalLength
+  | distance
+  deriving DecidableEq
+
+/-- Which sets of code lengths a stream may use for an alphabet.
+
+    DECISION: oversubscribed lengths are rejected. The RFC doesn't cover them, but they don't
+    define a prefix code, so they can't be decoded. zlib rejects them too.
+
+    DECISION (zlib): an incomplete code is rejected, with two exceptions that zlib 1.3 makes,
+    found by testing it:
+    - a literal/length or distance code with exactly one code, of length 1;
+    - a distance code with no codes at all.
+    A code-length code must be complete. (If it had one code, every literal/length length
+    would be equal, and no such literal/length code is allowed, so the case can't arise in an
+    accepted stream.)
+
+    The RFC-strict reading is different. The RFC never requires a code to be complete, and
+    an incomplete code still defines a prefix code, so a strict decoder would accept any
+    incomplete code and reject only a bit pattern that starts no code. The RFC mentions just
+    the single distance code of length 1 (§3.2.7), and no distance codes (§3.2.7, erratum 8429).
+    This specification rejects streams that the strict reading accepts. -/
+def allowedLengths (a : Alphabet) (lens : List Nat) : Bool :=
+  let used := lens.filter (· != 0)
+  kraftSum lens == 2 ^ 15 ||
+    match a with
+    | .codeLength => false
+    | .literalLength => used == [1]
+    | .distance => used == [1] || used == []
 
 /-- A code, listed as (symbol, length, code) for each used symbol. -/
 structure Code where
