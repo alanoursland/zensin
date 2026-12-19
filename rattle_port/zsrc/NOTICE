@@ -1,27 +1,45 @@
 Zensin port of Rattle code
 
-This folder contains Zensin (.zs) translations of code from Rattle, which is
-licensed under the Apache License, Version 2.0 (see LICENSE-APACHE in this
-folder). Each translated file states the Rattle file it was translated from
-and that it was modified.
+This folder contains Zensin (.zs) translations of code from Rattle. Rattle is
+licensed under the Apache License, Version 2.0, and so is everything in this
+folder; see LICENSE-APACHE. Each file names the Rattle file it was translated
+from and states that it was modified.
 
 Upstream: https://github.com/anthropics/rattle
 Upstream commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
 
-The following is the NOTICE of the upstream project, reproduced as required by
-section 4(d) of the Apache License:
+The Lean proof suites in rattle_port/proofs are not derived from Rattle and are
+not covered by this notice. They are under the MIT License in the repository's
+LICENSE file.
+
+
+Rattle's NOTICE
+===============
+
+The following is Rattle's NOTICE file at the upstream commit, reproduced in
+full as section 4(d) of the Apache License requires. The paths that it names
+are in the Rattle repository, not in this one.
 
 ---
 Rattle
 Copyright 2026 Anthropic PBC
 
 This product includes software developed at Anthropic PBC.
+
+Third-party notices are in rattle/NOTICE, antt/NOTICE.md, antt/mathlib/NOTICE.md,
+x86-model/x86/NOTICE (Intel XED, Lean 4, Cephes), x86-model/x86-user/NOTICE (Linux) and
+x86-model/x86-run/NOTICE (SplitMix64), and in the files that those name. Code that is ported from
+other projects lies in the folders named third_party, with its licenses.
 ---
 
-Third-party code inside Rattle keeps its own license. If a file here is
-translated from Rattle code that Rattle's NOTICE files attribute to another
-project (for example, anything under a folder named third_party), the
-relevant notice and license are added below, and the license text is added
-to this folder.
 
-(No third-party code has been translated yet.)
+Outside projects
+================
+
+Rattle credits outside projects for some of its code, in rattle/NOTICE and the
+other files named above. When a file here is translated from code that one of
+those entries covers, the entry is copied below, with the Zensin files it
+applies to. Where the project's license requires it, its license text is in
+this folder as LICENSE-<PROJECT>.
+
+(No files have been translated yet, so no entries apply.)
