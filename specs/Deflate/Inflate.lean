@@ -195,7 +195,7 @@ theorem repeatOf_reads (prev : Option Nat) (sym : Nat) : Reads (repeatOf prev sy
     gives one length. `prev` is the length before them, and a repeat may still owe `owed`
     copies of `value`.
 
-    "All code lengths form a single sequence of HLIT + HDIST + 258 values", so a repeat may
+    "all code lengths form a single sequence of HLIT + HDIST + 258 values", so a repeat may
     cross from the literal/length lengths into the distance lengths.
     DECISION: a repeat past the end of that sequence is rejected. -/
 def codeLengths (clCode : Code) (prev : Option Nat) :
@@ -257,8 +257,9 @@ theorem codeLengthLengths_reads : ∀ (order : List Nat) (lens : Array Nat),
     they "will never actually occur"). This specification rejects streams that the strict
     reading accepts.
 
-    Erratum 8429: "one distance code of zero bits" means a single distance length of 0.
-    Then the distance code is empty and the block has only literals: a distance symbol can't
+    §3.2.7: "One distance code of zero bits means that there are no distance codes used at
+    all (the data is all literals)." Erratum 8429 reads this as a single distance code
+    length of 0, since §3.2.2 gives no code zero bits. Then the distance code is empty and the block has only literals: a distance symbol can't
     be decoded, so a length symbol is rejected. `allowedLengths` allows an empty distance
     code. -/
 def dynamicCodes : Decoder (Code × Code) := do

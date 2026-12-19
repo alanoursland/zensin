@@ -17,7 +17,7 @@ def values (data : List UInt8) : List Nat := data.map UInt8.toNat
 def s1Values (data : List UInt8) : List Nat :=
   (List.range data.length).map fun k => 1 + (values (data.take (k + 1))).sum
 
-/-- §2.2: "Both sums are done modulo 65521. The Adler-32 checksum is stored as
+/-- §2.2: "Both sums are done modulo 65521. ... The Adler-32 checksum is stored as
     s2*65536 + s1". -/
 def adler32Sums (data : List UInt8) : Nat :=
   ((s1Values data).sum % adlerModulus) * 65536 + (1 + (values data).sum) % adlerModulus

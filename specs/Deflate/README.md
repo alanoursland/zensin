@@ -20,13 +20,18 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
 | [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean) | §3.2.2 | Theorems: the Kraft check, prefix codes, and decoding a symbol |
 | [`Proofs/Lengths.lean`](Proofs/Lengths.lean) | §3.2.6–3.2.7 | Theorems: every code the decoder uses meets the prefix-code theorems' assumptions |
+| [`Proofs/Examples.lean`](Proofs/Examples.lean) | §3.2.7 | Theorem: the RFC's example of repeat code 16 |
 | [`Zlib.lean`](Zlib.lean) | RFC 1950 §2 | The zlib header, preset dictionaries, and Adler-32 |
 | [`Proofs/Adler.lean`](Proofs/Adler.lean) | RFC 1950 §2.2 | Theorem: the Adler-32 that `decompress` computes is the RFC's definition |
+| [`AUDIT.md`](AUDIT.md) | | An audit of the specification against both RFCs |
+| [`audit/`](audit) | | The audit's scripts: quotations and tables checked against the RFCs' text |
 | [`Cli.lean`](Cli.lean) | | The `deflate-spec` executable that the tests run, for DEFLATE or zlib streams |
 
 ## Provenance
 
-This specification is written from RFC 1951, [its errata](https://www.rfc-editor.org/errata/rfc1951), §2 of RFC 1950 (which has [no errata](https://www.rfc-editor.org/errata/rfc1950)), and black-box tests of zlib 1.3. No other implementation or specification of DEFLATE or zlib was consulted while writing it, and no source code was read, including Rattle's, lean-zip's, zlib's and libdeflate's, and RFC 1950's own sample code in its §9.
+This specification is written from RFC 1951, [its errata](https://www.rfc-editor.org/errata/rfc1951) 7764 and 8429, §2 of RFC 1950 (which has [no errata](https://www.rfc-editor.org/errata/rfc1950)), and black-box tests of zlib 1.3. No other implementation or specification of DEFLATE or zlib was consulted while writing it, and no source code was read, including Rattle's, lean-zip's, zlib's and libdeflate's, and RFC 1950's own sample code in its §9.
+
+Both errata are only "Reported": the RFC Editor hasn't verified them. The specification follows them because each is the only reading consistent with the rest of the RFC, and zlib agrees with both. The notes of erratum 7764 link to the source code of a DEFLATE tool; those links weren't followed.
 
 Four decisions below follow zlib's behavior instead of the RFC's text. That behavior was found only by running zlib, through Python's `zlib` module, on streams built for the purpose, as the tests ([DEFLATE](../../tests/test_deflate_spec.py), [zlib](../../tests/test_zlib_spec.py)) do. Behavior isn't covered by copyright, so following it carries no license obligation, and zlib's own license is permissive in any case.
 
@@ -97,7 +102,7 @@ zlib's behavior can change between versions, and forks such as zlib-ng may diffe
 
 Proved now, in the files above. The proofs use no axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`).
 
-- §3.2.2's two worked examples give the codes that the RFC shows.
+- §3.2.2's two worked examples give the codes that the RFC shows, and §3.2.7's example of repeat code 16 expands to the 12 code lengths that it shows (`codeLengths_example`).
 - The fixed literal/length code gives the codes in §3.2.6's table, and both fixed codes are complete.
 - The length and distance tables have 29 and 30 rows, cover 3–258 and 1–32768 without gaps (284's and 285's ranges both contain 258), and their extra bits exactly cover their ranges.
 

@@ -321,9 +321,27 @@ class TestDeflateSpec(unittest.TestCase):
         self.assert_decodes(stream, b"AAAA")
 
     def test_no_distance_codes(self) -> None:
+        # §3.2.7 and erratum 8429 describe one distance code length of 0. Any number of them,
+        # all 0, means the same: no distance codes.
         lit = lit_lens_for({ord("A"): 1, 256: 1})
-        stream = dynamic_stream(lit, [0], [("lit", 65, 0), ("lit", 65, 0), ("end", 0, 0)])
-        self.assert_decodes(stream, b"AA")
+        for count in (1, 2, 30):
+            with self.subTest(count=count):
+                stream = dynamic_stream(lit, [0] * count, [("lit", 65, 0), ("lit", 65, 0), ("end", 0, 0)])
+                self.assert_decodes(stream, b"AA")
+
+    def test_length_symbol_with_no_distance_codes(self) -> None:
+        lit = lit_lens_for({ord("A"): 2, 256: 2, 257: 1})
+        w = Bits()
+        dynamic_header(w, 1, len(lit), 1, plain(lit + [0]))
+        lit_code = canonical(lit)
+        put(w, lit_code, ord("A"))
+        put(w, lit_code, 257)  # a distance code would follow, but there is none
+        w.value(0, 16)
+        put(w, lit_code, 256)
+        stream = w.bytes()
+        ok, _, detail = run_spec(stream)
+        self.assertFalse(ok, detail)
+        self.assertFalse(run_zlib(stream)[0])
 
     def test_thirty_distance_codes(self) -> None:
         # HDIST + 1 = 30, with a complete code: 28 codes of 5 bits and two of 4.
@@ -369,6 +387,25 @@ class TestDeflateSpec(unittest.TestCase):
         w = Bits()
         dynamic_header(w, 1, 257, 1, [(18, 138 - 11), (18, 138 - 11)])  # 276 zeros > 258
         self.assert_rejects(w.bytes(), "repeatOverrun")
+
+    def test_repeat_after_a_run_of_zeros_repeats_zero(self) -> None:
+        # §3.2.7: 16 copies "the previous code length", which after a 17 or an 18 is 0.
+        lit = lit_lens_for({ord("A"): 1, 256: 1})
+        seq = [(18, 65 - 11), (1, 0), (18, 138 - 11), (18, 46 - 11), (17, 0), (16, 0), (1, 0), (1, 0)]
+        w = Bits()
+        dynamic_header(w, 1, len(lit), 1, seq)
+        lit_code = canonical(lit)
+        put(w, lit_code, ord("A"))
+        put(w, lit_code, 256)
+        self.assert_decodes(w.bytes(), b"A")
+
+    def test_no_end_of_block_code(self) -> None:
+        # §3.2.7: every block ends with symbol 256. Without a code for it, a block can't end,
+        # so the input runs out first, however long it is.
+        lit = lit_lens_for({ord("A"): 1, ord("B"): 1})
+        stream = dynamic_stream(lit, [1], [("lit", 65, 0), ("lit", 66, 0)])
+        self.assert_rejects(stream, "truncated")
+        self.assert_rejects(stream + bytes(range(256)) * 4, "truncated")
 
     def test_oversubscribed_code(self) -> None:
         lit = lit_lens_for({ord("A"): 1, ord("B"): 1, 256: 1})

@@ -9,3 +9,4 @@ import Deflate.Zlib
 import Deflate.Proofs.PrefixCode
 import Deflate.Proofs.Lengths
 import Deflate.Proofs.Adler
+import Deflate.Proofs.Examples
