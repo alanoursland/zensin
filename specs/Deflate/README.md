@@ -62,7 +62,7 @@ The rule behind them: match zlib, the decoder that most software uses, so that a
 
 In short, the specification rejects two kinds of stream that the RFC-strict reading accepts (most incomplete codes, and 31 or 32 distance codes), and accepts one that it rejects (length 258 as symbol 284). Streams from zlib's compressor never fall into any of them in the tests, so the departures only affect streams from other encoders and damaged data.
 
-zlib's behavior can change between versions, and forks such as zlib-ng may differ. These rows describe zlib 1.3, and the tests fail if the zlib that Python uses stops matching them.
+zlib's behavior can change between versions, and forks such as zlib-ng may differ. These rows describe zlib 1.3. The tests refuse to run against any zlib whose version isn't 1.3.x, and say why, so a different zlib can't produce misleading failures. To move to another version, check each **(zlib)** row against it, then update `ORACLE_VERSION` in the tests.
 
 ## What is proved, and what isn't yet
 

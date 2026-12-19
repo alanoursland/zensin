@@ -9,6 +9,7 @@ specification does and what zlib does.
 from __future__ import annotations
 
 import random
+import re
 import shutil
 import subprocess
 import unittest
@@ -18,6 +19,21 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BIN = ROOT_DIR / "build" / "lean" / ".lake" / "bin" / "deflate-spec"
 LAKE = shutil.which("lake")
+
+# The specification's DECISION (zlib) rules describe zlib 1.3, found by black-box tests of it.
+# Other versions, and forks such as zlib-ng (which reports versions like "1.3.0.zlib-ng"),
+# may accept different streams, so comparing against them would give misleading failures.
+ORACLE_VERSION = re.compile(r"1\.3(\.\d+)*")
+
+
+def check_oracle() -> None:
+    version = zlib.ZLIB_RUNTIME_VERSION
+    if not ORACLE_VERSION.fullmatch(version):
+        raise RuntimeError(
+            f"these tests compare against zlib 1.3.x, but Python's zlib module uses zlib {version}. "
+            "The specification's DECISION (zlib) rules were found by testing zlib 1.3, so first "
+            "check them against this version (see specs/Deflate/README.md), then update ORACLE_VERSION."
+        )
 
 
 def run_spec(stream: bytes) -> tuple[bool, bytes, str]:
@@ -157,6 +173,7 @@ def lit_lens_for(symbols: dict[int, int]) -> list[int]:
 class TestDeflateSpec(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        check_oracle()
         subprocess.run([LAKE, "build", "deflate-spec"], cwd=ROOT_DIR, check=True, capture_output=True)
 
     def assert_decodes(self, stream: bytes, expected: bytes) -> None:
