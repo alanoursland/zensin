@@ -16,6 +16,7 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Huffman.lean`](Huffman.lean) | §3.2.2 | Codes from code lengths, which code lengths are allowed, and reading a symbol |
 | [`Tables.lean`](Tables.lean) | §3.2.5–3.2.7 | Length and distance ranges, the fixed codes, the order of code-length lengths |
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
+| [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean) | §3.2.2 | Theorems: the Kraft check, prefix codes, and decoding a symbol |
 | [`Cli.lean`](Cli.lean) | | The `deflate-spec` executable that the tests run |
 
 ## Provenance
@@ -66,18 +67,25 @@ zlib's behavior can change between versions, and forks such as zlib-ng may diffe
 
 ## What is proved, and what isn't yet
 
-Proved now, in the files above:
+Proved now, in the files above. The proofs use no axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`).
 
 - §3.2.2's two worked examples give the codes that the RFC shows.
 - The fixed literal/length code gives the codes in §3.2.6's table, and both fixed codes are complete.
 - The length and distance tables have 29 and 30 rows, cover 3–258 and 1–32768 without gaps (284's and 285's ranges both contain 258), and their extra bits exactly cover their ranges.
 
+In [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean), for any code lengths of at most 15 bits:
+
+- **The Kraft check is exact.** `kraftSum lens ≤ 2^15` holds exactly when every code that §3.2.2 assigns fits in its length (`kraftSum_le_iff_codes_fit`). When it fails, some symbol's code doesn't fit (`exists_code_not_fit`), so rejecting oversubscribed lengths rejects exactly the lengths that §3.2.2's construction can't handle.
+- **The codes form a prefix code.** If the lengths aren't oversubscribed, no symbol's code is a prefix of another's (`prefixFree`).
+- **Decoding reads the right symbol.** If the bits begin with symbol `s`'s code, `decodeFrom` returns `s` and consumes exactly that code's length (`decodeFrom_ofLens`), and so does `decodeSymbol` as a decoding step (`decodeSymbol_ofLens`). Whatever `decodeFrom` returns is a symbol whose code begins the bits, with no assumption about the lengths (`decodeFrom_sound`). Together with `prefixFree`, that symbol is the only one whose code begins the bits.
+
+These are the facts every decoder proof builds on. Every code that `inflate` uses meets their assumptions: the fixed codes are complete (`fixed_complete`), and `checkedCode` rejects oversubscribed lengths. Lengths come from 3-bit fields or code-length symbols 0–15, so none exceeds 15; that is easy to see in `Inflate.lean`, though not yet stated as a theorem.
+
 To do:
 
-1. **The prefix-code check is right.** `kraftSum lens ≤ 2^15` holds exactly when no code that §3.2.2 assigns is a prefix of another. With it, `decodeSymbol` returns the unique symbol whose code begins the remaining bits.
-2. **The loop bounds never run out.** `Error.outOfFuel` is never the result, because every pass of each loop reads at least one bit.
-3. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
-4. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
+1. **The loop bounds never run out.** `Error.outOfFuel` is never the result, because every pass of each loop reads at least one bit.
+2. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
+3. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
 
 ## Running it
 

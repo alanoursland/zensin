@@ -4,3 +4,4 @@ import Deflate.Bits
 import Deflate.Huffman
 import Deflate.Tables
 import Deflate.Inflate
+import Deflate.Proofs.PrefixCode

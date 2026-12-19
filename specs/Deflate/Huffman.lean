@@ -30,7 +30,7 @@ namespace Deflate
 /-- §3.2.2 step 1: `bl_count[N]`, the number of symbols whose code length is `N`, with
     `bl_count[0] = 0`. `lens[s]` is the code length of symbol `s`, and 0 means unused. -/
 def blCount (lens : List Nat) (n : Nat) : Nat :=
-  if n = 0 then 0 else (lens.filter (· == n)).length
+  if n = 0 then 0 else lens.count n
 
 /-- §3.2.2 step 2: `next_code[bits]`, the smallest code of length `bits`.
     `code = (code + bl_count[bits-1]) << 1`, starting from `code = 0`. -/
@@ -44,7 +44,7 @@ def nextCode (lens : List Nat) : Nat → Nat
 def codeOf (lens : List Nat) (s : Nat) : Option Nat :=
   match lens[s]? with
   | none | some 0 => none
-  | some len => some (nextCode lens len + ((lens.take s).filter (· == len)).length)
+  | some len => some (nextCode lens len + (lens.take s).count len)
 
 /-- How much of the code space the lengths use, in units of 2^-15: each code of length `l`
     takes 2^(15 - l). No length in DEFLATE exceeds 15 bits.
@@ -54,7 +54,7 @@ def codeOf (lens : List Nat) (s : Nat) : Option Nat :=
     - At 2^15, the code is "complete": every sequence of bits starts with some symbol's code.
     - Below 2^15, the code is "incomplete": some bit patterns start no code. -/
 def kraftSum (lens : List Nat) : Nat :=
-  (lens.filter (· != 0)).foldl (fun acc l => acc + 2 ^ (15 - l)) 0
+  (lens.map fun l => if l = 0 then 0 else 2 ^ (15 - l)).sum
 
 /-- The three alphabets whose codes a dynamic block defines (§3.2.7). -/
 inductive Alphabet where
@@ -95,23 +95,37 @@ structure Code where
 
 def Code.ofLens (lens : List Nat) : Code where
   entries := (List.range lens.length).filterMap fun s =>
-    match codeOf lens s, lens[s]? with
-    | some code, some len => some (s, len, code)
-    | _, _ => none
+    (codeOf lens s).bind fun code => lens[s]?.map fun len => (s, len, code)
+
+/-- The number that bits spell, read from the most-significant bit. -/
+def bitsValue (bits : List Bool) : Nat :=
+  bits.foldl (fun acc b => 2 * acc + (if b then 1 else 0)) 0
 
 /-- §3.1.1: "Huffman codes are packed starting with the most-significant bit of the code."
-    Reads bits one at a time and returns the symbol whose code they spell. For a prefix code
-    at most one symbol matches, so this is the unique symbol whose code is a prefix of the
-    remaining bits. No length in DEFLATE exceeds 15 bits. -/
+    Reads bits one at a time, and returns the first symbol whose code they spell, with the
+    number of bits read. `len` bits have been read so far, and they spell `code`. No length
+    in DEFLATE exceeds 15 bits.
+
+    For a prefix code, the result is the unique symbol whose code begins the bits
+    (`Deflate.Proofs.decodeFrom_ofLens` and `Deflate.Proofs.decodeFrom_sound`). -/
+def decodeFrom (c : Code) (len code : Nat) (bits : List Bool) : Except Error (Nat × Nat) :=
+  if 15 ≤ len then .error .invalidCode else
+  match bits with
+  | [] => .error .truncated
+  | b :: rest =>
+    let code' := 2 * code + (if b then 1 else 0)
+    match c.entries.find? fun (_, l, k) => l == len + 1 && k == code' with
+    | some (s, _, _) => .ok (s, len + 1)
+    | none => decodeFrom c (len + 1) code' rest
+
+/-- Reads one symbol with `decodeFrom`. -/
 def decodeSymbol (c : Code) : Decoder Nat := do
-  let mut code := 0
-  for len in List.range' 1 15 do
-    let b ← readBit
-    code := 2 * code + (if b then 1 else 0)
-    match c.entries.find? fun (_, l, k) => l == len && k == code with
-    | some (s, _, _) => return s
-    | none => pure ()
-  fail .invalidCode
+  let r ← get
+  match decodeFrom c 0 0 r.bits with
+  | .ok (s, n) =>
+    set ({ bits := r.bits.drop n, pos := r.pos + n } : Reader)
+    pure s
+  | .error e => fail e
 
 /-- §3.2.2's example: lengths (2, 1, 3, 3) for A, B, C, D give codes 10, 0, 110, 111. -/
 theorem codeOf_example_ABCD :
