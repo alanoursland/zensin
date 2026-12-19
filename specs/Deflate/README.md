@@ -15,8 +15,10 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Bits.lean`](Bits.lean) | §3.1.1 | Errors, the bit order, and reading data elements |
 | [`Huffman.lean`](Huffman.lean) | §3.2.2 | Codes from code lengths, which code lengths are allowed, and reading a symbol |
 | [`Tables.lean`](Tables.lean) | §3.2.5–3.2.7 | Length and distance ranges, the fixed codes, the order of code-length lengths |
+| [`Progress.lean`](Progress.lean) | | Decoding steps never add input, and some always read a bit: why the loops end |
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
 | [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean) | §3.2.2 | Theorems: the Kraft check, prefix codes, and decoding a symbol |
+| [`Proofs/Lengths.lean`](Proofs/Lengths.lean) | §3.2.6–3.2.7 | Theorems: every code the decoder uses meets the prefix-code theorems' assumptions |
 | [`Cli.lean`](Cli.lean) | | The `deflate-spec` executable that the tests run |
 
 ## Provenance
@@ -79,13 +81,16 @@ In [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean), for any code lengths of a
 - **The codes form a prefix code.** If the lengths aren't oversubscribed, no symbol's code is a prefix of another's (`prefixFree`).
 - **Decoding reads the right symbol.** If the bits begin with symbol `s`'s code, `decodeFrom` returns `s` and consumes exactly that code's length (`decodeFrom_ofLens`), and so does `decodeSymbol` as a decoding step (`decodeSymbol_ofLens`). Whatever `decodeFrom` returns is a symbol whose code begins the bits, with no assumption about the lengths (`decodeFrom_sound`). Together with `prefixFree`, that symbol is the only one whose code begins the bits.
 
-These are the facts every decoder proof builds on. Every code that `inflate` uses meets their assumptions: the fixed codes are complete (`fixed_complete`), and `checkedCode` rejects oversubscribed lengths. Lengths come from 3-bit fields or code-length symbols 0–15, so none exceeds 15; that is easy to see in `Inflate.lean`, though not yet stated as a theorem.
+These are the facts every decoder proof builds on.
+
+**Every code the decoder uses meets their assumptions.** In [`Proofs/Lengths.lean`](Proofs/Lengths.lean), a code is `WellFormed` when it is built from lengths of at most 15 whose Kraft sum is at most 2^15, and `WellFormed.decodeSymbol` gives `decodeSymbol_ofLens` for it with no further assumptions. Both fixed codes are well formed (`fixedLiteral_wellFormed`, `fixedDistance_wellFormed`). In a dynamic block, the code-length code is well formed, because its lengths are 3-bit values (`codeLengthCode_wellFormed`), and so are the literal/length and distance codes, because every length that `codeLengths` gives is a code-length symbol below 16, a repeat of one, or a zero (`codeLengths_le`, `dynamicCodes_wellFormed`).
+
+**Decoding always ends.** `inflate` is a total function with no loop bound. The block loop and the compressed-data loop recur on the bits that remain, and Lean accepts them because every symbol and every block header reads at least one bit, and no step adds bits ([`Progress.lean`](Progress.lean): `decodeSymbol_readsSome`, `block_readsSome`, `compressedData_reads`). The other loops count down.
 
 To do:
 
-1. **The loop bounds never run out.** `Error.outOfFuel` is never the result, because every pass of each loop reads at least one bit.
-2. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
-3. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
+1. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
+2. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
 
 ## Running it
 
