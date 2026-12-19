@@ -72,15 +72,22 @@ inductive Alphabet where
     found by testing it:
     - a literal/length or distance code with exactly one code, of length 1;
     - a distance code with no codes at all.
-    A code-length code must be complete. (If it had one code, every literal/length length
-    would be equal, and no such literal/length code is allowed, so the case can't arise in an
-    accepted stream.)
+    A code-length code must be complete. zlib makes no exception for it, and none would change
+    which streams are accepted: with one code-length code, every literal/length length would be
+    equal, and no such literal/length code is allowed; with none, not even the first length can
+    be decoded. zlib rejects that last case later, but rejects it.
 
-    The RFC-strict reading is different. The RFC never requires a code to be complete, and
-    an incomplete code still defines a prefix code, so a strict decoder would accept any
-    incomplete code and reject only a bit pattern that starts no code. The RFC mentions just
-    the single distance code of length 1 (§3.2.7), and no distance codes (§3.2.7, erratum 8429).
-    This specification rejects streams that the strict reading accepts. -/
+    The RFC can be read two ways here.
+    (a) The RFC never requires a code to be complete, and an incomplete code still defines a
+        prefix code, so a strict decoder would accept any incomplete code and reject only a bit
+        pattern that starts no code. This specification rejects streams that this reading
+        accepts.
+    (b) §3.2.2 calls them Huffman codes, which are complete, and §3.2.7 makes one exception:
+        "If only one distance code is used, it is encoded using one bit, not zero bits; in
+        this case there is a single code length of one, with one unused code." Naming that
+        exception suggests there are no others. Under this reading the specification agrees
+        with the RFC, except that it also accepts a single literal/length code of length 1.
+    Both readings allow no distance codes (§3.2.7, erratum 8429). -/
 def allowedLengths (a : Alphabet) (lens : List Nat) : Bool :=
   let used := lens.filter (· != 0)
   kraftSum lens == 2 ^ 15 ||

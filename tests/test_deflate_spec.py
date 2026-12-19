@@ -443,6 +443,13 @@ class TestDeflateSpec(unittest.TestCase):
         stream = dynamic_stream(self.LIT4, [0, 1], [("lit", 65, 0), ("lit", 66, 0), ("copy", 257, 1), ("end", 0, 0)])
         self.assert_decodes(stream, b"ABABA")
 
+    def test_empty_code_length_code(self) -> None:
+        # All 19 code-length lengths 0: zlib rejects it only later, but rejects it.
+        w = Bits()
+        dynamic_header(w, 1, 257, 1, [], cl_lens=[0] * 19)
+        w.value(0, 3000)
+        self.assert_rejects(w.bytes(), "incompleteCode")
+
     def test_incomplete_code_length_code(self) -> None:
         stream = dynamic_stream(self.LIT4, [1, 1], [("lit", 65, 0), ("end", 0, 0)], cl_lens=[5] * 19)
         self.assert_rejects(stream, "incompleteCode")

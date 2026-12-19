@@ -2,7 +2,7 @@
 
 An audit of the specification in this directory against RFC 1951, RFC 1950 and their errata, made on 2026-12-19 at the commit after `2764019`.
 
-**This audit is not independent.** The same author, Claude working in one session, wrote the specification and audited it. A reader who wrote neither should still check it. [What a second audit should check](#what-a-second-audit-should-check) says where to start.
+There were two passes. **The first is not independent**: the same author, Claude working in one session, wrote the specification and audited it. **The second is**: a separate Claude session, given only the repository, the RFCs and zlib as a black box, audited the specification without seeing the first pass until it had its own findings. Its findings, and what was done about each, are [below](#second-audit). Neither pass is by a person, and a person should still review both.
 
 ## Method
 
@@ -31,9 +31,9 @@ An audit of the specification in this directory against RFC 1951, RFC 1950 and t
 | §3.2.6 | Fixed code lengths; 286, 287, 30 and 31 never occur | `fixedLiteralLengths`, `fixedDistanceLengths`, `lengthDistance` | Agrees. They are rejected when they occur |
 | §3.2.7 | Code-length alphabet: 0–15, and repeats 16, 17 and 18 with their extra bits | `codeLengths`, `repeatOf` | Agrees. The RFC's example is now a theorem, and 16 after a run of zeros now has a test |
 | §3.2.7 | HLIT, HDIST and HCLEN, and the order of code-length lengths | `dynamicCodes`, `codeLengthOrder` | Agrees, except the **(zlib)** limit of 30 on HDIST + 1 |
-| §3.2.7 | One distance code is encoded with one bit; "One distance code of zero bits" means no distance codes | `allowedLengths` | Agrees, with erratum 8429's reading. Any number of zero distance lengths means the same, and now has a test |
+| §3.2.7 | One distance code is encoded with one bit; "One distance code of zero bits" means no distance codes | `allowedLengths` | Agrees, with erratum 8429's reading. Any number of zero distance lengths means the same, and now has a test. Whether other incomplete codes are allowed depends on how the RFC is read; see the second audit's F2 |
 | §3.2.7 | Repeats may cross from the literal/length lengths to the distance lengths | `codeLengths` | Agrees |
-| §3.2.7 | Each block ends with symbol 256 | `compressedData` | Agrees. A block with no code for 256 can't end, so the input always runs out first; that now has a test |
+| §3.2.7 | Each block ends with symbol 256 | `compressedData` | Agrees. A block with no code for 256 can't end, so it is always rejected: usually because the input runs out, but sometimes first for another reason, such as a bad distance. That now has a test |
 | §3.3 | A decompressor must accept the full range of values, and blocks of any size | whole specification | Agrees, except HDIST + 1 of 31 and 32: the documented departure from compliance |
 
 ## RFC 1950
@@ -74,3 +74,20 @@ python3 specs/Deflate/audit/tables.py RFC_DIR
 - `allowedLengths`. It decides which incomplete codes are accepted. That is the rule most specific to zlib, and the one a hand-built stream is most likely to probe.
 - The error that the specification reports. Only acceptance, output and `consumed` must match zlib, not the reason for a rejection. A second auditor should confirm that no caller depends on the reason.
 - Anything this audit took for granted because its author wrote it.
+
+## Second audit
+
+By a separate Claude session on 2026-12-19, at commit `a64d137`, under the same clean-room rule: it read no implementation's source. It found no stream on which the specification and zlib 1.3 disagree about acceptance, output or `consumed`, across about 6,000 streams built by hand, mutated from zlib's output, or generated from random dynamic headers, and every zlib header that passes FCHECK (2,114, each with and without a dictionary). Its findings, each checked again before acting on it:
+
+| | Finding | Verdict | Done |
+|---|---|---|---|
+| F1 | Matching zlib holds with `windowBits` 15 (−15 for raw streams), not with `windowBits` 0, where zlib enforces CINFO and its answer depends on how the caller buffers output | Confirmed: a stream with CINFO 0 and a copy from 300 bytes back is accepted in one call and rejected when read 64 output bytes at a time | The README and `Zlib.decompress` say which `windowBits` the claim is about, and why `windowBits` 0 can't be matched |
+| F2 | The RFC-strict reading of incomplete codes can be argued the other way: §3.2.2 calls them Huffman codes, which are complete, and §3.2.7 names a single exception | Agreed: both readings are fair | The README's table and `allowedLengths` give both readings, and the summary says what departs from the RFC under each |
+| F3 | `codeLengthCode_wellFormed` was stated about a copy of two lines of `dynamicCodes`, so nothing proved that the code-length code `dynamicCodes` uses is well formed | Confirmed | `dynamicCodes` now calls a named `codeLengthCode`, and the theorem is about it. Still not proved: one statement that every `decodeSymbol` in `inflate` gets a well-formed code |
+| F4 | zlib doesn't reject an empty code-length code at once, though `allowedLengths`'s comment implied the rule covers every case | Confirmed; zlib rejects it later, so acceptance is unchanged | The comment covers that case, and a test checks that both reject it |
+| F5 | Under reading (b) of F2, row 284 should be marked as departing from the RFC, like HDIST | Disagreed: §3.3 requires accepting every valid stream, so accepting more can't break compliance; only rejecting can | The README says which rows break compliance under which reading, and why 284 doesn't |
+| F6 | `truncated` is also the error when the input ends inside bits that start no code, which its description didn't say | Confirmed; the reason needn't match zlib's | `Error.truncated`'s description says so |
+
+It also confirmed that every quotation is accurate, that the tables match the RFC, that the theorems in `PrefixCode.lean` and `Adler.lean` say what the README says, and that the proofs use only Lean's standard axioms.
+
+It could not check other zlib versions or forks, raw DEFLATE with a preset dictionary (the executable doesn't offer it), `windowBits` 9–14, or streams far above 100 KB.

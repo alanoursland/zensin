@@ -29,7 +29,9 @@ namespace Deflate
 /-- Why a stream is rejected. A decoder that meets this specification must reject the
     same streams, but need not report the same reason. -/
 inductive Error where
-  /-- The input ends before the final block does. -/
+  /-- The input ends before the final block does. This includes input that ends while
+      `decodeFrom` is still reading bits that start no code: it reports `invalidCode` only
+      after 15 bits. -/
   | truncated
   /-- A block header has BTYPE = 11 (§3.2.3). -/
   | reservedBlockType

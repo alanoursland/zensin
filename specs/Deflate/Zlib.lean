@@ -113,7 +113,8 @@ def presetDictionary (dictionary : Option (List UInt8)) (fdict : Bool) (rest : L
 
     DECISION (zlib): the window size that CINFO gives is not enforced. A distance farther
     back than 2^(CINFO + 8) bytes is accepted, if the DEFLATE stream allows it, as zlib 1.3
-    accepts it, found by testing it.
+    accepts it with `windowBits` 15, found by testing it. (With `windowBits` 0, zlib's answer
+    depends on how its caller buffers the output; see the README.)
 
     The RFC-strict reading: §2.2 says that "CINFO is the base-2 logarithm of the LZ77 window
     size, minus eight", and §2.3 that a decompressor must give an error if CMF has an

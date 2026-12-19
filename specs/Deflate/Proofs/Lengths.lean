@@ -134,12 +134,9 @@ theorem codeLengths_le (clCode : Code) :
       · exact hvc
       · exact hr l hl
 
-/-- The code-length code of a dynamic block is well formed, given the lengths it is read
-    with. -/
-theorem codeLengthCode_wellFormed (hclen : Nat) :
-    Ensures (do
-      let clLens ← codeLengthLengths (Array.replicate 19 0) (codeLengthOrder.take hclen)
-      checkedCode .codeLength clLens.toList) WellFormed :=
+/-- The code-length code of a dynamic block is well formed: `codeLengthCode` is the step that
+    `dynamicCodes` uses to read it. -/
+theorem codeLengthCode_wellFormed (hclen : Nat) : Ensures (codeLengthCode hclen) WellFormed :=
   (codeLengthLengths_le _ _ (by simp)).bind fun _ h =>
     checkedCode_wellFormed _ fun l hl => Nat.le_trans (h l hl) (by decide)
 
@@ -153,7 +150,7 @@ theorem dynamicCodes_wellFormed :
   · exact Ensures.fail _
   · split
     · exact Ensures.fail _
-    · refine (Ensures.trivial _).bind fun _ _ => (Ensures.trivial _).bind fun clCode _ => ?_
+    · refine (Ensures.trivial _).bind fun clCode _ => ?_
       refine (codeLengths_le clCode _ none 0 0 (by simp) (Nat.zero_le _)).bind
         fun lens hl => ?_
       refine (checkedCode_wellFormed _ fun l h => hl l (List.mem_of_mem_take h)).bind

@@ -241,6 +241,14 @@ theorem codeLengthLengths_reads : ∀ (order : List Nat) (lens : Array Nat),
   | [], _ => Reads.pure _
   | _ :: rest, _ => (readBits_reads 3).bind fun _ => codeLengthLengths_reads rest _
 
+/-- §3.2.7: the code-length code, from HCLEN + 4 code lengths of 3 bits each. -/
+def codeLengthCode (hclen : Nat) : Decoder Code := do
+  let clLens ← codeLengthLengths (Array.replicate 19 0) (codeLengthOrder.take hclen)
+  checkedCode .codeLength clLens.toList
+
+theorem codeLengthCode_reads (hclen : Nat) : Reads (codeLengthCode hclen) :=
+  (codeLengthLengths_reads _ _).bind fun _ => checkedCode_reads _ _
+
 /-- §3.2.7: the header of a dynamic block, which defines its two codes.
 
     DECISION: HLIT + 257 above 286 is rejected, since the RFC gives its range as 257-286.
@@ -269,8 +277,7 @@ def dynamicCodes : Decoder (Code × Code) := do
   if hlit > 286 then fail .tooManyLiteralLengthCodes
   else if hdist > 30 then fail .tooManyDistanceCodes
   else do
-    let clLens ← codeLengthLengths (Array.replicate 19 0) (codeLengthOrder.take hclen)
-    let clCode ← checkedCode .codeLength clLens.toList
+    let clCode ← codeLengthCode hclen
     let lens ← codeLengths clCode none (hlit + hdist) 0 0
     let lit ← checkedCode .literalLength (lens.take hlit)
     let dist ← checkedCode .distance (lens.drop hlit)
@@ -284,7 +291,7 @@ theorem dynamicCodes_reads : Reads dynamicCodes := by
   · exact Reads.fail _
   · split
     · exact Reads.fail _
-    · exact (codeLengthLengths_reads _ _).bind fun _ => (checkedCode_reads _ _).bind fun _ =>
+    · exact (codeLengthCode_reads _).bind fun _ =>
         (codeLengths_reads _ _ _ _ _).bind fun _ => (checkedCode_reads _ _).bind fun _ =>
         (checkedCode_reads _ _).bind fun _ => Reads.pure _
 
