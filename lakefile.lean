@@ -47,6 +47,16 @@ lean_lib «RattlePortProofs» where
   srcDir := "rattle_port/proofs"
   roots := rattlePortProofRoots
 
+/-- Specifications of formats and algorithms, written from public standards. -/
+lean_lib «Specs» where
+  srcDir := "specs"
+  roots := #[`Deflate]
+
+/-- Runs the DEFLATE specification on standard input; used by tests/test_deflate_spec.py. -/
+lean_exe «deflate-spec» where
+  srcDir := "specs"
+  root := `Deflate.Cli
+
 lean_lib «Gate» where
   srcDir := "build/lean"
   roots := #[]
