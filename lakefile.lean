@@ -14,6 +14,16 @@ def scanLeanStems (dirPath : FilePath) : IO (Array Lean.Name) := do
 
 def proofRoots : Array Lean.Name := run_io (scanLeanStems "proofs")
 
+/-- Proof suites for `rattle_port/zsrc`. Lean module names are global, so a stem that
+    also appears in `proofs/` would let one library's file shadow the other's. -/
+def rattlePortProofRoots : Array Lean.Name := run_io do
+  let roots ← scanLeanStems ("rattle_port" / "proofs")
+  for r in roots do
+    if proofRoots.contains r then
+      throw <| IO.userError
+        s!"rattle_port/proofs/{r}.lean has the same module name as proofs/{r}.lean; prefix it with Rattle"
+  return roots
+
 package «zensin» where
   buildDir := "build/lean/.lake"
   leanOptions := #[
@@ -32,6 +42,10 @@ lean_lib «Gen» where
 lean_lib «Proofs» where
   srcDir := "proofs"
   roots := proofRoots
+
+lean_lib «RattlePortProofs» where
+  srcDir := "rattle_port/proofs"
+  roots := rattlePortProofRoots
 
 lean_lib «Gate» where
   srcDir := "build/lean"
