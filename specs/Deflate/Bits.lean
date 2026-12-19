@@ -57,9 +57,6 @@ inductive Error where
   | invalidDistanceSymbol
   /-- A distance reaches before the start of the output (§3.2.3). -/
   | distanceTooFar
-  /-- The decoder's loop bound ran out. A theorem still to be proved says that this never
-      happens, because every step consumes input. -/
-  | outOfFuel
   deriving Repr, DecidableEq, Inhabited
 
 /-- §3.1.1: "Data elements are packed into bytes in order of increasing bit number within

@@ -25,6 +25,7 @@
    comment gives the RFC-strict reading too.
 -/
 import Deflate.Tables
+import Deflate.Progress
 
 namespace Deflate
 
@@ -50,28 +51,107 @@ def copyMatch (out : Array UInt8) (distance length : Nat) : Decoder (Array UInt8
 def readRangeValue (r : Range) : Decoder Nat := do
   pure (r.low + (← readBits r.extra))
 
+theorem readRangeValue_reads (r : Range) : Reads (readRangeValue r) :=
+  (readBits_reads _).bind fun _ => Reads.pure _
+
+theorem copyMatch_reads (out : Array UInt8) (distance length : Nat) :
+    Reads (copyMatch out distance length) := by
+  unfold copyMatch
+  split
+  · exact Reads.fail _
+  · exact Reads.pure _
+
+theorem checkedCode_reads (a : Alphabet) (lens : List Nat) : Reads (checkedCode a lens) := by
+  unfold checkedCode
+  split
+  · exact Reads.fail _
+  · split
+    · exact Reads.pure _
+    · exact Reads.fail _
+
+/-- §3.2.3: after length symbol `sym`, reads the rest of a <length, backward distance> pair
+    and copies the bytes it refers to. -/
+@[irreducible] def lengthDistance (dist : Code) (out : Array UInt8) (sym : Nat) : Decoder (Array UInt8) := do
+  -- §3.2.6: "Literal/length values 286-287 will never actually occur".
+  let some lr := lengthRanges[sym - 257]? | fail .invalidLength
+  let length ← readRangeValue lr
+  let dsym ← decodeSymbol dist
+  -- §3.2.6: "distance codes 30-31 will never actually occur".
+  let some dr := distanceRanges[dsym]? | fail .invalidDistanceSymbol
+  let distance ← readRangeValue dr
+  copyMatch out distance length
+
+theorem lengthDistance_reads (dist : Code) (out : Array UInt8) (sym : Nat) :
+    Reads (lengthDistance dist out sym) := by
+  unfold lengthDistance
+  split
+  · refine (readRangeValue_reads _).bind fun _ => (decodeSymbol_readsSome _).reads.bind fun _ => ?_
+    split
+    · exact (readRangeValue_reads _).bind fun _ => copyMatch_reads _ _ _
+    · exact Reads.fail _
+  · exact Reads.fail _
+
+-- Lean's default limit is too low for the equation compiler on this definition. The
+-- unused-variable linter misses the uses of `h` and `h'` in `decreasing_by`.
+set_option maxRecDepth 2048 in
+set_option linter.unusedVariables false in
 /-- §3.2.3, the loop of a compressed block: literals and <length, distance> pairs until the
-    end-of-block symbol, 256. Every symbol takes at least one bit, so the loop runs at most
-    once per remaining bit. -/
-def compressedData (lit dist : Code) (out : Array UInt8) : Decoder (Array UInt8) := do
-  let mut out := out
-  let bound := (← get).bits.length + 1
-  for _ in List.range bound do
-    let sym ← decodeSymbol lit
+    end-of-block symbol, 256. Every symbol takes at least one bit, so each pass reads some of
+    the input, and the loop ends. -/
+def compressedData (lit dist : Code) (out : Array UInt8) (r : Reader) :
+    Except Error (Array UInt8 × Reader) :=
+  match h : (decodeSymbol lit).run r with
+  | .error e => .error e
+  | .ok (sym, r₁) =>
     if sym < 256 then
-      out := out.push sym.toUInt8
+      compressedData lit dist (out.push sym.toUInt8) r₁
     else if sym == 256 then
-      return out
+      .ok (out, r₁)
     else
-      -- §3.2.6: "Literal/length values 286-287 will never actually occur".
-      let some lr := lengthRanges[sym - 257]? | fail .invalidLength
-      let length ← readRangeValue lr
-      let dsym ← decodeSymbol dist
-      -- §3.2.6: "distance codes 30-31 will never actually occur".
-      let some dr := distanceRanges[dsym]? | fail .invalidDistanceSymbol
-      let distance ← readRangeValue dr
-      out ← copyMatch out distance length
-  fail .outOfFuel
+      match h' : (lengthDistance dist out sym).run r₁ with
+      | .error e => .error e
+      | .ok (out', r₂) => compressedData lit dist out' r₂
+termination_by r.bits.length
+decreasing_by
+  · exact decodeSymbol_readsSome lit r sym r₁ h
+  · exact Nat.lt_of_le_of_lt (lengthDistance_reads dist out sym r₁ out' r₂ h')
+      (decodeSymbol_readsSome lit r sym r₁ h)
+
+theorem compressedData_reads' (lit dist : Code) (out : Array UInt8) (r : Reader)
+    (a : Array UInt8) (r' : Reader) (h : compressedData lit dist out r = .ok (a, r')) :
+    r'.bits.length ≤ r.bits.length := by
+  rw [compressedData] at h
+  split at h
+  · cases h
+  · rename_i sym r₁ h₁
+    have h₁' := decodeSymbol_readsSome lit r sym r₁ h₁
+    split at h
+    · exact Nat.le_trans (compressedData_reads' lit dist _ r₁ a r' h) (Nat.le_of_lt h₁')
+    · split at h
+      · cases h; exact Nat.le_of_lt h₁'
+      · split at h
+        · cases h
+        · rename_i out' r₂ h₂
+          have h₂' := lengthDistance_reads dist out sym r₁ out' r₂ h₂
+          exact Nat.le_trans (compressedData_reads' lit dist out' r₂ a r' h)
+            (Nat.le_trans h₂' (Nat.le_of_lt h₁'))
+termination_by r.bits.length
+decreasing_by
+  · exact h₁'
+  · exact Nat.lt_of_le_of_lt h₂' h₁'
+
+theorem compressedData_reads (lit dist : Code) (out : Array UInt8) :
+    Reads (compressedData lit dist out) :=
+  fun r a r' h => compressedData_reads' lit dist out r a r' h
+
+/-- Reads `n` bytes into `out`. -/
+def readBytes (out : Array UInt8) : Nat → Decoder (Array UInt8)
+  | 0 => pure out
+  | n + 1 => do readBytes (out.push (← readBits 8).toUInt8) n
+
+theorem readBytes_reads : ∀ (n : Nat) (out : Array UInt8), Reads (readBytes out n)
+  | 0, _ => Reads.pure _
+  | n + 1, _ => (readBits_reads 8).bind fun _ => readBytes_reads n _
 
 /-- §3.2.4: a stored block. LEN and NLEN are 16-bit data elements, so they are read least
     significant bit first (§3.1.1), which is the same as little-endian bytes. -/
@@ -80,35 +160,86 @@ def storedBlock (out : Array UInt8) : Decoder (Array UInt8) := do
   let len ← readBits 16
   let nlen ← readBits 16
   if nlen != 65535 - len then fail .storedLengthMismatch
-  let mut out := out
-  for _ in List.range len do
-    out := out.push (← readBits 8).toUInt8
-  pure out
+  else readBytes out len
 
-/-- §3.2.7: the HLIT + HDIST + 258 code lengths, decoded with the code-length code. Each
-    symbol adds at least one length, so the loop runs at most `total` times. -/
-def codeLengths (clCode : Code) (total : Nat) : Decoder (List Nat) := do
-  let mut lens : Array Nat := #[]
-  for _ in List.range total do
-    if lens.size ≥ total then break
+theorem storedBlock_reads (out : Array UInt8) : Reads (storedBlock out) := by
+  unfold storedBlock
+  refine skipToByte_reads.bind fun _ => (readBits_reads _).bind fun len =>
+    (readBits_reads _).bind fun _ => ?_
+  split
+  · exact Reads.fail _
+  · exact readBytes_reads _ _
+
+/-- §3.2.7: what code-length symbol 16, 17 or 18 repeats, and how many times. `prev` is the
+    length before it. -/
+def repeatOf (prev : Option Nat) (sym : Nat) : Decoder (Nat × Nat) :=
+  match sym with
+  | 16 =>
+    -- DECISION: 16 with no previous length is rejected. The RFC doesn't say.
+    match prev with
+    | some p => do pure (p, 3 + (← readBits 2))
+    | none => fail .repeatWithoutPrevious
+  | 17 => do pure (0, 3 + (← readBits 3))
+  | _ => do pure (0, 11 + (← readBits 7))
+
+theorem repeatOf_reads (prev : Option Nat) (sym : Nat) : Reads (repeatOf prev sym) := by
+  unfold repeatOf
+  split
+  · split
+    · exact (readBits_reads _).bind fun _ => Reads.pure _
+    · exact Reads.fail _
+  · exact (readBits_reads _).bind fun _ => Reads.pure _
+  · exact (readBits_reads _).bind fun _ => Reads.pure _
+
+/-- §3.2.7: the next `remaining` code lengths, decoded with the code-length code. Each call
+    gives one length. `prev` is the length before them, and a repeat may still owe `owed`
+    copies of `value`.
+
+    "All code lengths form a single sequence of HLIT + HDIST + 258 values", so a repeat may
+    cross from the literal/length lengths into the distance lengths.
+    DECISION: a repeat past the end of that sequence is rejected. -/
+def codeLengths (clCode : Code) (prev : Option Nat) :
+    (remaining : Nat) → (value owed : Nat) → Decoder (List Nat)
+  | 0, _, 0 => pure []
+  | 0, _, _ + 1 => fail .repeatOverrun
+  | n + 1, value, owed + 1 => do
+    let rest ← codeLengths clCode (some value) n value owed
+    pure (value :: rest)
+  | n + 1, _, 0 => do
     let sym ← decodeSymbol clCode
     if sym < 16 then
-      lens := lens.push sym
+      let rest ← codeLengths clCode (some sym) n 0 0
+      pure (sym :: rest)
     else
-      let (value, count) ← match sym with
-        | 16 =>
-          -- DECISION: 16 with no previous length is rejected. The RFC doesn't say.
-          match lens.back? with
-          | some prev => do pure (prev, 3 + (← readBits 2))
-          | none => fail .repeatWithoutPrevious
-        | 17 => do pure (0, 3 + (← readBits 3))
-        | _ => do pure (0, 11 + (← readBits 7))
-      -- "all code lengths form a single sequence of HLIT + HDIST + 258 values", so a
-      -- repeat may cross from the literal/length lengths into the distance lengths.
-      -- DECISION: a repeat past the end of that sequence is rejected.
-      if lens.size + count > total then fail .repeatOverrun
-      lens := lens ++ (List.replicate count value).toArray
-  pure lens.toList
+      let (value, count) ← repeatOf prev sym
+      -- `count` is at least 3. This gives the first copy, and owes the rest.
+      let rest ← codeLengths clCode (some value) n value (count - 1)
+      pure (value :: rest)
+
+theorem codeLengths_reads (clCode : Code) :
+    ∀ (n : Nat) (prev : Option Nat) (value owed : Nat), Reads (codeLengths clCode prev n value owed)
+  | 0, _, _, 0 => Reads.pure _
+  | 0, _, _, _ + 1 => Reads.fail _
+  | n + 1, _, value, owed + 1 => by
+    unfold codeLengths
+    exact (codeLengths_reads clCode n _ _ _).bind fun _ => Reads.pure _
+  | n + 1, prev, value, 0 => by
+    unfold codeLengths
+    refine (decodeSymbol_readsSome _).reads.bind fun sym => ?_
+    split
+    · exact (codeLengths_reads clCode n _ _ _).bind fun _ => Reads.pure _
+    · exact (repeatOf_reads prev sym).bind fun _ =>
+        (codeLengths_reads clCode n _ _ _).bind fun _ => Reads.pure _
+
+/-- §3.2.7: reads a 3-bit code length for each code-length symbol in `order`, into `lens`. -/
+def codeLengthLengths (lens : Array Nat) : (order : List Nat) → Decoder (Array Nat)
+  | [] => pure lens
+  | sym :: rest => do codeLengthLengths (lens.set! sym (← readBits 3)) rest
+
+theorem codeLengthLengths_reads : ∀ (order : List Nat) (lens : Array Nat),
+    Reads (codeLengthLengths lens order)
+  | [], _ => Reads.pure _
+  | _ :: rest, _ => (readBits_reads 3).bind fun _ => codeLengthLengths_reads rest _
 
 /-- §3.2.7: the header of a dynamic block, which defines its two codes.
 
@@ -135,33 +266,66 @@ def dynamicCodes : Decoder (Code × Code) := do
   let hdist := (← readBits 5) + 1
   let hclen := (← readBits 4) + 4
   if hlit > 286 then fail .tooManyLiteralLengthCodes
-  if hdist > 30 then fail .tooManyDistanceCodes
-  let mut clLens : Array Nat := Array.replicate 19 0
-  for i in List.range hclen do
-    clLens := clLens.set! codeLengthOrder[i]! (← readBits 3)
-  let clCode ← checkedCode .codeLength clLens.toList
-  let lens ← codeLengths clCode (hlit + hdist)
-  let lit ← checkedCode .literalLength (lens.take hlit)
-  let dist ← checkedCode .distance (lens.drop hlit)
-  pure (lit, dist)
+  else if hdist > 30 then fail .tooManyDistanceCodes
+  else do
+    let clLens ← codeLengthLengths (Array.replicate 19 0) (codeLengthOrder.take hclen)
+    let clCode ← checkedCode .codeLength clLens.toList
+    let lens ← codeLengths clCode none (hlit + hdist) 0 0
+    let lit ← checkedCode .literalLength (lens.take hlit)
+    let dist ← checkedCode .distance (lens.drop hlit)
+    pure (lit, dist)
 
-/-- §3.2.3: the blocks, until the one with BFINAL set. Each block takes at least three bits,
-    so the loop runs at most once per remaining bit. -/
-def blocks : Decoder (Array UInt8) := do
-  let mut out : Array UInt8 := #[]
-  let bound := (← get).bits.length + 1
-  for _ in List.range bound do
-    let final ← readBits 1
-    let btype ← readBits 2
-    out ← match btype with
-      | 0 => storedBlock out
-      | 1 => compressedData (Code.ofLens fixedLiteralLengths) (Code.ofLens fixedDistanceLengths) out
-      | 2 => do
-        let (lit, dist) ← dynamicCodes
-        compressedData lit dist out
-      | _ => fail .reservedBlockType
-    if final == 1 then return out
-  fail .outOfFuel
+theorem dynamicCodes_reads : Reads dynamicCodes := by
+  unfold dynamicCodes
+  refine (readBits_reads _).bind fun _ => (readBits_reads _).bind fun _ =>
+    (readBits_reads _).bind fun _ => ?_
+  split
+  · exact Reads.fail _
+  · split
+    · exact Reads.fail _
+    · exact (codeLengthLengths_reads _ _).bind fun _ => (checkedCode_reads _ _).bind fun _ =>
+        (codeLengths_reads _ _ _ _ _).bind fun _ => (checkedCode_reads _ _).bind fun _ =>
+        (checkedCode_reads _ _).bind fun _ => Reads.pure _
+
+/-- §3.2.3: the data of a block of type `btype`, after its header bits. -/
+def blockData (out : Array UInt8) (btype : Nat) : Decoder (Array UInt8) :=
+  match btype with
+  | 0 => storedBlock out
+  | 1 => compressedData (Code.ofLens fixedLiteralLengths) (Code.ofLens fixedDistanceLengths) out
+  | 2 => do
+    let (lit, dist) ← dynamicCodes
+    compressedData lit dist out
+  | _ => fail .reservedBlockType
+
+theorem blockData_reads (out : Array UInt8) (btype : Nat) : Reads (blockData out btype) := by
+  unfold blockData
+  split
+  · exact storedBlock_reads out
+  · exact compressedData_reads _ _ out
+  · exact dynamicCodes_reads.bind fun _ => compressedData_reads _ _ _
+  · exact Reads.fail _
+
+/-- §3.2.3: one block, from its header to its end. Returns whether it is the final block,
+    and the output so far. -/
+def block (out : Array UInt8) : Decoder (Bool × Array UInt8) := do
+  let final ← readBits 1
+  let btype ← readBits 2
+  let out ← blockData out btype
+  pure (final == 1, out)
+
+theorem block_readsSome (out : Array UInt8) : ReadsSome (block out) :=
+  (readBits_readsSome 0).bind fun _ => (readBits_reads 2).bind fun btype =>
+    (blockData_reads out btype).bind fun _ => Reads.pure _
+
+set_option linter.unusedVariables false in
+/-- §3.2.3: the blocks, until the one with BFINAL set. Each block reads some of the input, so
+    the loop ends. -/
+def blocks (out : Array UInt8) (r : Reader) : Except Error (Array UInt8 × Reader) :=
+  match h : (block out).run r with
+  | .error e => .error e
+  | .ok ((final, out'), r') => if final then .ok (out', r') else blocks out' r'
+termination_by r.bits.length
+decreasing_by exact block_readsSome out r _ r' h
 
 /-- What a DEFLATE stream decodes to. -/
 structure Decoded where
@@ -178,7 +342,7 @@ structure Decoded where
 /-- The specification: what the DEFLATE stream at the start of `input` decodes to, or why
     it is rejected. -/
 def inflate (input : List UInt8) : Except Error Decoded :=
-  match blocks.run { bits := bitsOf input, pos := 0 } with
+  match blocks #[] { bits := bitsOf input, pos := 0 } with
   | .ok (out, r) => .ok { output := out.toList, consumed := (r.pos + 7) / 8 }
   | .error e => .error e
 

@@ -1,6 +1,7 @@
 /- Deflate: a specification of the DEFLATE compressed data format (RFC 1951).
    See specs/Deflate/README.md. Copyright (c) 2026 Alan Oursland. MIT License. -/
 import Deflate.Bits
+import Deflate.Progress
 import Deflate.Huffman
 import Deflate.Tables
 import Deflate.Inflate
