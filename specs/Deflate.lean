@@ -5,5 +5,7 @@ import Deflate.Progress
 import Deflate.Huffman
 import Deflate.Tables
 import Deflate.Inflate
+import Deflate.Zlib
 import Deflate.Proofs.PrefixCode
 import Deflate.Proofs.Lengths
+import Deflate.Proofs.Adler

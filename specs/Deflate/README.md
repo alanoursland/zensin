@@ -1,9 +1,10 @@
-# DEFLATE specification
+# DEFLATE and zlib specification
 
-A specification of the DEFLATE compressed data format, [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951), in Lean. `Deflate.inflate` says what a stream decodes to, or that it is rejected, and how many bytes of the input the stream takes up.
+A specification of the DEFLATE compressed data format, [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951), and of the zlib format that wraps it, [RFC 1950](https://www.rfc-editor.org/rfc/rfc1950), in Lean. `Deflate.inflate` says what a DEFLATE stream decodes to, or that it is rejected, and how many bytes of the input the stream takes up. `Deflate.Zlib.decompress` says the same of a zlib stream, given the preset dictionary the caller knows, if any.
 
 ```lean
 def inflate (input : List UInt8) : Except Error Decoded
+def Zlib.decompress (dictionary : Option (List UInt8)) (input : List UInt8) : Except Zlib.Error Zlib.Decompressed
 ```
 
 It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same way. Where that differs from the RFC's text, the specification follows zlib, and says so. It is written to be read and checked against the RFC, not to be fast. A decoder written in Zensin is meant to be proved to agree with it.
@@ -19,23 +20,27 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
 | [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean) | §3.2.2 | Theorems: the Kraft check, prefix codes, and decoding a symbol |
 | [`Proofs/Lengths.lean`](Proofs/Lengths.lean) | §3.2.6–3.2.7 | Theorems: every code the decoder uses meets the prefix-code theorems' assumptions |
-| [`Cli.lean`](Cli.lean) | | The `deflate-spec` executable that the tests run |
+| [`Zlib.lean`](Zlib.lean) | RFC 1950 §2 | The zlib header, preset dictionaries, and Adler-32 |
+| [`Proofs/Adler.lean`](Proofs/Adler.lean) | RFC 1950 §2.2 | Theorem: the Adler-32 that `decompress` computes is the RFC's definition |
+| [`Cli.lean`](Cli.lean) | | The `deflate-spec` executable that the tests run, for DEFLATE or zlib streams |
 
 ## Provenance
 
-This specification is written from RFC 1951, [its errata](https://www.rfc-editor.org/errata/rfc1951), and black-box tests of zlib 1.3. No other implementation or specification of DEFLATE was consulted while writing it, and no source code was read, including Rattle's, lean-zip's, zlib's and libdeflate's.
+This specification is written from RFC 1951, [its errata](https://www.rfc-editor.org/errata/rfc1951), §2 of RFC 1950 (which has [no errata](https://www.rfc-editor.org/errata/rfc1950)), and black-box tests of zlib 1.3. No other implementation or specification of DEFLATE or zlib was consulted while writing it, and no source code was read, including Rattle's, lean-zip's, zlib's and libdeflate's, and RFC 1950's own sample code in its §9.
 
-Three decisions below follow zlib's behavior instead of the RFC's text. That behavior was found only by running zlib, through Python's `zlib` module, on streams built for the purpose, as [the tests](../../tests/test_deflate_spec.py) do. Behavior isn't covered by copyright, so following it carries no license obligation, and zlib's own license is permissive in any case.
+Four decisions below follow zlib's behavior instead of the RFC's text. That behavior was found only by running zlib, through Python's `zlib` module, on streams built for the purpose, as the tests ([DEFLATE](../../tests/test_deflate_spec.py), [zlib](../../tests/test_zlib_spec.py)) do. Behavior isn't covered by copyright, so following it carries no license obligation, and zlib's own license is permissive in any case.
 
 It depends only on Lean's core library.
 
 ## License
 
-The Lean files are under the MIT License in the repository's [`LICENSE`](../../LICENSE). They are also a translation of parts of RFC 1951, so each one carries the RFC's notice, which allows translations if it is kept and if substantive changes are marked:
+The Lean files are under the MIT License in the repository's [`LICENSE`](../../LICENSE). They are also a translation of parts of RFC 1951, or of RFC 1950 in `Zlib.lean`, so each one carries the notice of the RFC it translates. Both notices allow translations if they are kept and if substantive changes are marked:
 
 > Copyright (c) 1996 L. Peter Deutsch
 >
 > Permission is granted to copy and distribute this document for any purpose and without charge, including translations into other languages and incorporation into compilations, provided that the copyright notice and this notice are preserved, and that any substantive changes or deletions from the original are clearly marked.
+
+RFC 1950's notice is the same, with "Copyright (c) 1996 L. Peter Deutsch and Jean-Loup Gailly".
 
 Each choice below is marked `DECISION` where the code makes it, and each that follows zlib instead of the RFC is marked `DECISION (zlib)`.
 
@@ -43,7 +48,7 @@ Each choice below is marked `DECISION` where the code makes it, and each that fo
 
 The RFC leaves these cases open, or contradicts itself. Each row is tested in [`tests/test_deflate_spec.py`](../../tests/test_deflate_spec.py), which checks that zlib 1.3 accepts or rejects each test stream as the specification does.
 
-The rule behind them: match zlib, the decoder that most software uses, so that a verified decoder and zlib never disagree about whether a stream is valid or what it decodes to. A disagreement between two decoders is a known source of security bugs. In three rows, marked **(zlib)**, matching zlib means departing from the RFC's text, and the "RFC-strict reading" column shows what following the text would mean instead.
+The rule behind them: match zlib, the decoder that most software uses, so that a verified decoder and zlib never disagree about whether a stream is valid or what it decodes to. A disagreement between two decoders is a known source of security bugs. In three rows of the DEFLATE table, and one of the zlib table, marked **(zlib)**, matching zlib means departing from the RFC's text, and the "RFC-strict reading" column shows what following the text would mean instead.
 
 | Case | RFC 1951 | RFC-strict reading | This specification, matching zlib 1.3 |
 |---|---|---|---|
@@ -65,7 +70,28 @@ The rule behind them: match zlib, the decoder that most software uses, so that a
 
 In short, the specification rejects two kinds of stream that the RFC-strict reading accepts (most incomplete codes, and 31 or 32 distance codes), and accepts one that it rejects (length 258 as symbol 284). Streams from zlib's compressor never fall into any of them in the tests, so the departures only affect streams from other encoders and damaged data.
 
-zlib's behavior can change between versions, and forks such as zlib-ng may differ. These rows describe zlib 1.3. The tests refuse to run against any zlib whose version isn't 1.3.x, and say why, so a different zlib can't produce misleading failures. To move to another version, check each **(zlib)** row against it, then update `ORACLE_VERSION` in the tests.
+### The zlib wrapper (RFC 1950)
+
+Each row is tested in [`tests/test_zlib_spec.py`](../../tests/test_zlib_spec.py), the same way.
+
+| Case | RFC 1950 | RFC-strict reading | This specification, matching zlib 1.3 |
+|---|---|---|---|
+| CM other than 8 | Must be rejected (§2.3) | Rejected | The same |
+| CINFO above 7 | "not allowed" (§2.2) | Rejected | The same |
+| FCHECK | CMF * 256 + FLG must be a multiple of 31 (§2.2) | Rejected otherwise | The same. FCHECK is checked first, since it covers both bytes, then CM, then CINFO |
+| FLEVEL | "may ignore" (§2.3) | Ignored | The same |
+| **(zlib)** A distance farther back than CINFO's window | CINFO is "the base-2 logarithm of the LZ77 window size, minus eight" (§2.2); incorrect CMF values must be rejected (§2.3) | Rejected, since CINFO is then incorrect | Accepted, if DEFLATE allows the distance |
+| FDICT set, no dictionary known | Must be rejected (§2.3) | Rejected | The same; the caller passes `none` |
+| FDICT set, DICTID not the dictionary's Adler-32 | Must be rejected (§2.3) | Rejected | The same |
+| A dictionary given, FDICT clear | Not covered | Ignored | The same |
+| Copies into the dictionary | Allowed (RFC 1951 §3.2.3) | Allowed | The same, as far back as 32768 bytes, which can go past the start of the output into the dictionary |
+| ADLER32 | Over the data, "excluding any dictionary data" (§2.2); must be checked (§2.3) | Rejected if wrong | The same |
+| Input after ADLER32 | "not part of the zlib stream" (§2.2) | Not part of the stream | The same; `consumed` ends at ADLER32 |
+| Input that ends before ADLER32 | Not covered | Rejected | The same |
+
+The one **(zlib)** row accepts streams that the strict reading rejects. zlib's compressor never writes such a stream, since it declares a window at least as large as the distances it uses.
+
+zlib's behavior can change between versions, and forks such as zlib-ng may differ. These rows, in both tables, describe zlib 1.3, used with its default 32K window. The tests refuse to run against any zlib whose version isn't 1.3.x, and say why, so a different zlib can't produce misleading failures. To move to another version, check each **(zlib)** row against it, then update `ORACLE_VERSION` in the tests.
 
 ## What is proved, and what isn't yet
 
@@ -85,6 +111,8 @@ These are the facts every decoder proof builds on.
 
 **Every code the decoder uses meets their assumptions.** In [`Proofs/Lengths.lean`](Proofs/Lengths.lean), a code is `WellFormed` when it is built from lengths of at most 15 whose Kraft sum is at most 2^15, and `WellFormed.decodeSymbol` gives `decodeSymbol_ofLens` for it with no further assumptions. Both fixed codes are well formed (`fixedLiteral_wellFormed`, `fixedDistance_wellFormed`). In a dynamic block, the code-length code is well formed, because its lengths are 3-bit values (`codeLengthCode_wellFormed`), and so are the literal/length and distance codes, because every length that `codeLengths` gives is a code-length symbol below 16, a repeat of one, or a zero (`codeLengths_le`, `dynamicCodes_wellFormed`).
 
+**Adler-32 is the RFC's.** `Zlib.adler32` computes the checksum a byte at a time, reducing modulo 65521 as it goes. In [`Proofs/Adler.lean`](Proofs/Adler.lean), `adler32_eq_sums` proves it equal to §2.2's definition taken word for word: s1 is 1 plus the sum of all bytes, s2 is the sum of all s1 values, and each is reduced modulo 65521 only at the end.
+
 **Decoding always ends.** `inflate` is a total function with no loop bound. The block loop and the compressed-data loop recur on the bits that remain, and Lean accepts them because every symbol and every block header reads at least one bit, and no step adds bits ([`Progress.lean`](Progress.lean): `decodeSymbol_readsSome`, `block_readsSome`, `compressedData_reads`). The other loops count down.
 
 To do:
@@ -97,7 +125,9 @@ To do:
 ```sh
 lake build Specs deflate-spec
 build/lean/.lake/bin/deflate-spec < stream.deflate > output.bin
-python3 -m unittest discover -s tests -p test_deflate_spec.py -v
+build/lean/.lake/bin/deflate-spec --zlib < stream.zlib > output.bin
+build/lean/.lake/bin/deflate-spec --zlib --dictionary dictionary.bin < stream.zlib > output.bin
+python3 -m unittest discover -s tests -p "test_*_spec.py" -v
 ```
 
-The executable reads a raw DEFLATE stream with no zlib or gzip wrapper. It writes the decoded data to standard output and `consumed N` to standard error, or `error NAME` to standard error with exit status 1. It reads the input as a list of bits, so it is meant for test inputs of up to a few hundred kilobytes.
+With no options, the executable reads a raw DEFLATE stream with no wrapper; with `--zlib`, a zlib stream, with the preset dictionary in a file if one is given. It writes the decoded data to standard output and `consumed N` to standard error, or `error NAME` to standard error with exit status 1. It reads the input as a list of bits, so it is meant for test inputs of up to a few hundred kilobytes.

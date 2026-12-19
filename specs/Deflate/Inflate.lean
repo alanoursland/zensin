@@ -339,11 +339,23 @@ structure Decoded where
   consumed : Nat
   deriving Repr, DecidableEq
 
+/-- What the DEFLATE stream at the start of `input` decodes to, when the bytes of `history`
+    come before its output, or why it is rejected. Copies may reach back into `history`, but
+    the output doesn't include it.
+
+    §3.2.3: "a distance cannot refer past the beginning of the output stream. (An
+    application using a preset dictionary might discard part of the output stream; a
+    distance can refer to that part of the output stream anyway)". A zlib stream (RFC 1950)
+    with a preset dictionary is such a case: the dictionary is the history. -/
+def inflateAfter (history : List UInt8) (input : List UInt8) : Except Error Decoded :=
+  match blocks history.toArray { bits := bitsOf input, pos := 0 } with
+  | .ok (out, r) =>
+    .ok { output := out.toList.drop history.length, consumed := (r.pos + 7) / 8 }
+  | .error e => .error e
+
 /-- The specification: what the DEFLATE stream at the start of `input` decodes to, or why
     it is rejected. -/
 def inflate (input : List UInt8) : Except Error Decoded :=
-  match blocks #[] { bits := bitsOf input, pos := 0 } with
-  | .ok (out, r) => .ok { output := out.toList, consumed := (r.pos + 7) / 8 }
-  | .error e => .error e
+  inflateAfter [] input
 
 end Deflate
