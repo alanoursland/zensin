@@ -303,7 +303,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             rel = Path(*imp_name.split(".")).with_suffix(".lean")
             return any(
                 (base / rel).is_file()
-                for base in (LEAN_DIR, PROOFS_DIR, BUILD_DIR / "lean")
+                for base in (LEAN_DIR, PROOFS_DIR, BUILD_DIR / "lean", ROOT_DIR / "specs")
             )
 
         for lf in lean_files:
@@ -312,7 +312,7 @@ class TestLeanAndBinaryObjectIntegrity(unittest.TestCase):
             with self.subTest(lean_file=str(lf.relative_to(ROOT_DIR))):
                 clean = _strip_lean_comments_and_literals(lf.read_text(encoding="utf-8"))
 
-                # 1. Every local `import Foo.Bar` resolves inside `{lean/, proofs/, build/lean/}`
+                # 1. Every local `import Foo.Bar` resolves inside `{lean/, proofs/, build/lean/, specs/}`
                 for imp_m in re.finditer(r"(?m)^\s*import\s+([A-Za-z0-9_.]+)", clean):
                     imp_name = imp_m.group(1)
                     if imp_name.split(".")[0] in ("Std", "Init", "Lean"):
