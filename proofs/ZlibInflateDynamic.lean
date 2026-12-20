@@ -321,4 +321,344 @@ theorem dyn_loop15 (v stop : Nat) (hstop : stop ≤ 316) : ∀ k j fuel (m : Mem
       have : i ≠ w j := hi j (Nat.le_refl _) (by omega)
       simp [MemState.set_lens, this]
 
+/-! ## The code lengths -/
+
+/-- What `dynamic.__loop_9` keeps while it reads the code lengths `P`. -/
+structure LoopAt (m : MemState) (inp : List UInt8) (base : Nat) (r : Reader) (cl P : List Nat) :
+    Prop where
+  read : Reading m inp base r
+  table : TableFor m 2 cl
+  lens : LensAt m 0 P
+  le15 : ∀ l ∈ P, l ≤ 15
+
+/-- What the loop leaves alone. -/
+structure Frame (m m' : MemState) : Prop where
+  io : SameIO m m'
+  hcount : m'.hcount = m.hcount
+  hsym : m'.hsym = m.hsym
+
+theorem Frame.refl (m : MemState) : Frame m m := ⟨SameIO.refl m, rfl, rfl⟩
+
+theorem Frame.trans {a b c : MemState} (h1 : Frame a b) (h2 : Frame b c) : Frame a c :=
+  ⟨h1.io.trans h2.io, h2.hcount.trans h1.hcount, h2.hsym.trans h1.hsym⟩
+
+theorem cons_replicate (P ls : List Nat) (v k : Nat) :
+    P ++ v :: (List.replicate k v ++ ls) = P ++ List.replicate (k + 1) v ++ ls := by
+  simp [List.replicate_succ]
+
+theorem dyn_loop9 {inp : List UInt8} {base : Nat} {cl : List Nat} (hu : Usable cl)
+    (hcl : cl.length = 19) (total : Nat) (ht : total ≤ 316) :
+    ∀ k (P : List Nat) (r : Reader) (m : MemState) (fuel : Nat), P.length + k = total →
+    k + 300 < fuel → LoopAt m inp base r cl P →
+    (∀ ls r', (codeLengths huffman (Code.ofLens cl) P.getLast? k 0 0).run r = .ok (ls, r') →
+      ∃ m', dynamic.__loop_9 (w total) fuel m (w P.length) = some (.next (m', w total)) ∧
+        LoopAt m' inp base r' cl (P ++ ls) ∧ Frame m m') ∧
+    (∀ e, (codeLengths huffman (Code.ofLens cl) P.getLast? k 0 0).run r = .error e →
+      ∃ m', dynamic.__loop_9 (w total) fuel m (w P.length) = some (.done (ERR, m'))) := by
+  intro k
+  induction k using Nat.strongRecOn with
+  | _ k ih =>
+  intro P r m fuel hP hf hL
+  obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
+  rw [dynamic.__loop_9.eq_2]
+  cases k with
+  | zero =>
+    have hstop : ¬ (w P.length < w total) := by
+      rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; omega
+    simp only [hstop, ite_False_eq_True, Bool.false_eq_true]
+    refine ⟨fun ls r' h => ?_, fun e h => by simp [codeLengths] at h; cases h⟩
+    simp only [codeLengths, StateT.run_pure, Pure.pure, Except.pure, run_StateT_pure,
+      Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    refine ⟨m, ?_, by simpa using hL, Frame.refl m⟩
+    rw [show P.length = total by omega]
+  | succ n =>
+    have hgo : w P.length < w total := by
+      rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; omega
+    simp only [hgo, ite_true]
+    rw [codeLengths_step, show huffman.read = decodeSymbol from rfl]
+    cases hs : (decodeSymbol (Code.ofLens cl)).run r with
+    | error e =>
+      obtain ⟨m', hd⟩ := decode_fail hu hL.table hL.read (fuel := f) (by omega) hs
+      simp only [show (2#64) = w 2 from rfl, hd, beq_self_eq_true, ite_true]
+      exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨m', rfl⟩⟩
+    | ok p =>
+      obtain ⟨sym, r₁⟩ := p
+      obtain ⟨hd, hR₁⟩ := decode_ok hu hL.table hL.read (fuel := f) (by omega) hs
+      have hsym : sym < 19 := hcl ▸ decodeSymbol_lt hs
+      simp only [show (2#64) = w 2 from rfl, hd, ne_ERR (show sym < 2 ^ 63 by omega),
+        Bool.false_eq_true, ite_false]
+      by_cases h16 : sym < 16
+      · have hlt : w sym < 16#64 := by
+          rw [show (16#64) = w 16 from rfl, BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]
+          exact h16
+        simp only [hlt, ite_True_eq_True, h16, ite_true, show (1#64) = w 1 from rfl, w_add]
+        have hlast : (P ++ [sym]).getLast? = some sym := by simp
+        have hlen' : (P ++ [sym]).length = P.length + 1 := by simp
+        have hL' : LoopAt ((atPos m (base + r₁.pos)).set_lens (w P.length) (w sym)) inp base r₁ cl
+            (P ++ [sym]) := by
+          refine ⟨⟨hR₁.input.of_eq rfl rfl, hR₁.bits, hR₁.pos, hR₁.le⟩,
+            hL.table.of_eq rfl rfl, fun s hs => ?_, fun l hl => ?_⟩
+          · rw [hlen'] at hs
+            rw [Nat.zero_add]
+            by_cases hsP : s < P.length
+            · have hne : w s ≠ w P.length := w_ne (by omega) (by omega) (by omega)
+              simp only [MemState.set_lens, MemState.set_bitpos,
+                beq_w (show s < 2 ^ 64 by omega) (show P.length < 2 ^ 64 by omega),
+                show s ≠ P.length by omega, decide_false, Bool.false_eq_true, ite_false,
+                List.getElem_append_left hsP]
+              have := hL.lens s hsP
+              rw [Nat.zero_add] at this
+              exact this
+            · have hsE : s = P.length := by omega
+              subst hsE
+              simp [MemState.set_lens]
+          · rcases List.mem_append.mp hl with hl | hl
+            · exact hL.le15 l hl
+            · simp at hl; omega
+        obtain ⟨hok, herr⟩ := ih n (by omega) (P ++ [sym]) r₁ _ f (by rw [hlen']; omega)
+          (by omega) hL'
+        rw [hlast, hlen'] at hok herr
+        cases hcl : (codeLengths huffman (Code.ofLens cl) (some sym) n 0 0).run r₁ with
+        | error e =>
+          obtain ⟨m', hm'⟩ := herr e hcl
+          exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨m', hm'⟩⟩
+        | ok q =>
+          obtain ⟨ls, r'⟩ := q
+          obtain ⟨m', hm', hL'', hF⟩ := hok ls r' hcl
+          refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
+          simp only [Except.ok.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
+          refine ⟨m', hm', by simpa using hL'', ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+      · have hnlt : ¬ (w sym < 16#64) := by
+          rw [show (16#64) = w 16 from rfl, BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]
+          exact h16
+        simp only [hnlt, ite_False_eq_True, h16, ite_false]
+        rcases (by omega : sym = 16 ∨ sym = 17 ∨ sym = 18) with rfl | rfl | rfl
+        · rw [repeatOf_16]
+          simp only [show w 16 = 16#64 from rfl, beq_self_eq_true, ite_true]
+          by_cases hp0 : P.length = 0
+          · have hPn : P = [] := List.eq_nil_of_length_eq_zero hp0
+            subst hPn
+            simp only [List.length_nil, show w 0 = 0#64 from rfl, beq_self_eq_true, ite_true,
+              List.getLast?_nil]
+            exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+          · have hne0 : (w P.length == 0#64) = false := by
+              rw [show (0#64) = w 0 from rfl, w_beq (by omega) (by omega)]; simp [hp0]
+            have hlast : P.getLast? = some P[P.length - 1] := by
+              rw [List.getLast?_eq_getElem?]; simp
+            have hval : (atPos m (base + r₁.pos)).lens (w P.length - 1#64) = w P[P.length - 1] := by
+              rw [show (1#64) = w 1 from rfl, w_sub (by omega) (by omega)]
+              have := hL.lens (P.length - 1) (by omega)
+              rw [Nat.zero_add] at this
+              exact this
+            simp only [hne0, Bool.false_eq_true, ite_false, hval, hlast]
+            cases hx : (readBits 2).run r₁ with
+            | error e =>
+              rw [read_bits_fail hR₁ (by decide) (show 2 < f by omega) hx]
+              simp only [beq_self_eq_true, ite_true]
+              exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+            | ok q =>
+              obtain ⟨x, r₂⟩ := q
+              obtain ⟨hrb, hR₂⟩ := read_bits_ok hR₁ (by decide) (show 2 < f by omega) hx
+              have hx' : x < 2 ^ 2 := readBits_lt hx
+              simp only [hrb, ne_ERR (show x < 2 ^ 63 by omega), Bool.false_eq_true, ite_false,
+                show (3#64) = w 3 from rfl, w_add]
+              have hc3 : 3 ≤ (3 + x) := by omega
+              have hc138 : (3 + x) ≤ 138 := by omega
+              have hv15 : P[P.length - 1] ≤ 15 := hL.le15 _ (List.getElem_mem _)
+              rw [w_sub (a := total) (b := P.length) (by omega) (by omega), show total - P.length = n + 1 by omega]
+              by_cases hk : n + 1 < (3 + x)
+              · have hlt : w (n + 1) < w ((3 + x)) := by
+                  rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; exact hk
+                simp only [hlt, ite_True_eq_True]
+                refine ⟨fun ls r' h => ?_, fun _ _ => ⟨_, rfl⟩⟩
+                rw [show (3 + x) - 1 = ((3 + x) - 2) + 1 by omega, codeLengths_owed] at h
+                simp [show ¬ ((3 + x) - 2 + 1 ≤ n) by omega] at h
+              · have hnlt : ¬ (w (n + 1) < w ((3 + x))) := by
+                  rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; exact hk
+                simp only [hnlt, ite_False_eq_True, w_add]
+                obtain ⟨L, hloop, hL1, hL2⟩ := dyn_loop15 P[P.length - 1] (P.length + (3 + x)) (by omega) (3 + x) P.length f ((atPos m (base + r₁.pos)).set_bitpos 0#64 (w (base + r₂.pos)))
+                  rfl (by omega)
+                rw [hloop]
+                have hlast : (P ++ List.replicate (3 + x) P[P.length - 1]).getLast? = some P[P.length - 1] := by
+                  rw [List.getLast?_append, List.getLast?_replicate]; simp [show (3 + x) ≠ 0 by omega]
+                have hlen' : (P ++ List.replicate (3 + x) P[P.length - 1]).length = P.length + (3 + x) := by simp
+                have hL' : LoopAt { ((atPos m (base + r₁.pos)).set_bitpos 0#64 (w (base + r₂.pos))) with lens := L } inp base r₂ cl (P ++ List.replicate (3 + x) P[P.length - 1]) := by
+                  refine ⟨⟨hR₂.input.of_eq rfl rfl, hR₂.bits, hR₂.pos, hR₂.le⟩,
+                    hL.table.of_eq rfl rfl, fun s hs => ?_, fun l hl => ?_⟩
+                  · rw [hlen'] at hs
+                    rw [Nat.zero_add]
+                    show L (w s) = _
+                    by_cases hsP : s < P.length
+                    · rw [hL2 (w s) (fun t h1 h2 => w_ne (by omega) (by omega) (by omega)), List.getElem_append_left hsP]
+                      have := hL.lens s hsP
+                      rw [Nat.zero_add] at this
+                      exact this
+                    · rw [hL1 s (by omega) (by omega), List.getElem_append_right (by omega)]
+                      simp
+                  · rcases List.mem_append.mp hl with hl | hl
+                    · exact hL.le15 l hl
+                    · rw [List.eq_of_mem_replicate hl]; exact hv15
+                obtain ⟨hok, herr⟩ := ih (n + 1 - (3 + x)) (by omega) (P ++ List.replicate (3 + x) P[P.length - 1]) r₂ _ f
+                  (by rw [hlen']; omega) (by omega) hL'
+                rw [hlast, codeLengths_value huffman _ _ _ 0 P[P.length - 1], hlen'] at hok herr
+                rw [show (3 + x) - 1 = ((3 + x) - 2) + 1 by omega, codeLengths_owed,
+                  show n - ((3 + x) - 2 + 1) = n + 1 - (3 + x) by omega]
+                simp only [show (3 + x) - 2 + 1 ≤ n by omega, ite_true]
+                cases hcl : (codeLengths huffman (Code.ofLens cl) (some P[P.length - 1]) (n + 1 - (3 + x)) P[P.length - 1] 0).run r₂ with
+                | error e =>
+                  obtain ⟨m', hm'⟩ := herr e hcl
+                  exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨m', hm'⟩⟩
+                | ok q =>
+                  obtain ⟨ls, r'⟩ := q
+                  obtain ⟨m', hm', hL'', hF⟩ := hok ls r' hcl
+                  refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
+                  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+                  obtain ⟨rfl, rfl⟩ := h
+                  refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+                  have : P ++ P[P.length - 1] :: (List.replicate ((3 + x) - 2 + 1) P[P.length - 1] ++ ls) = P ++ List.replicate (3 + x) P[P.length - 1] ++ ls := by
+                    rw [cons_replicate, show (3 + x) - 2 + 1 + 1 = (3 + x) by omega]
+                  rw [this]; exact hL''
+        · rw [repeatOf_17]
+          simp only [show w 17 = 17#64 from rfl, beq_self_eq_true, ite_true,
+            show (17#64 == 16#64) = false from rfl, Bool.false_eq_true, ite_false]
+          cases hx : (readBits 3).run r₁ with
+          | error e =>
+            rw [read_bits_fail hR₁ (by decide) (show 3 < f by omega) hx]
+            simp only [beq_self_eq_true, ite_true]
+            exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+          | ok q =>
+            obtain ⟨x, r₂⟩ := q
+            obtain ⟨hrb, hR₂⟩ := read_bits_ok hR₁ (by decide) (show 3 < f by omega) hx
+            have hx' : x < 2 ^ 3 := readBits_lt hx
+            simp only [hrb, ne_ERR (show x < 2 ^ 63 by omega), Bool.false_eq_true, ite_false,
+              show (3#64) = w 3 from rfl, w_add, show (0#64) = w 0 from rfl]
+            have hc3 : 3 ≤ (3 + x) := by omega
+            have hc138 : (3 + x) ≤ 138 := by omega
+            have hv15 : 0 ≤ 15 := by omega
+            rw [w_sub (a := total) (b := P.length) (by omega) (by omega), show total - P.length = n + 1 by omega]
+            by_cases hk : n + 1 < (3 + x)
+            · have hlt : w (n + 1) < w ((3 + x)) := by
+                rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; exact hk
+              simp only [hlt, ite_True_eq_True]
+              refine ⟨fun ls r' h => ?_, fun _ _ => ⟨_, rfl⟩⟩
+              rw [show (3 + x) - 1 = ((3 + x) - 2) + 1 by omega, codeLengths_owed] at h
+              simp [show ¬ ((3 + x) - 2 + 1 ≤ n) by omega] at h
+            · have hnlt : ¬ (w (n + 1) < w ((3 + x))) := by
+                rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; exact hk
+              simp only [hnlt, ite_False_eq_True, w_add]
+              obtain ⟨L, hloop, hL1, hL2⟩ := dyn_loop15 0 (P.length + (3 + x)) (by omega) (3 + x) P.length f ((atPos m (base + r₁.pos)).set_bitpos 0#64 (w (base + r₂.pos)))
+                rfl (by omega)
+              rw [hloop]
+              have hlast : (P ++ List.replicate (3 + x) 0).getLast? = some 0 := by
+                rw [List.getLast?_append, List.getLast?_replicate]; simp [show (3 + x) ≠ 0 by omega]
+              have hlen' : (P ++ List.replicate (3 + x) 0).length = P.length + (3 + x) := by simp
+              have hL' : LoopAt { ((atPos m (base + r₁.pos)).set_bitpos 0#64 (w (base + r₂.pos))) with lens := L } inp base r₂ cl (P ++ List.replicate (3 + x) 0) := by
+                refine ⟨⟨hR₂.input.of_eq rfl rfl, hR₂.bits, hR₂.pos, hR₂.le⟩,
+                  hL.table.of_eq rfl rfl, fun s hs => ?_, fun l hl => ?_⟩
+                · rw [hlen'] at hs
+                  rw [Nat.zero_add]
+                  show L (w s) = _
+                  by_cases hsP : s < P.length
+                  · rw [hL2 (w s) (fun t h1 h2 => w_ne (by omega) (by omega) (by omega)), List.getElem_append_left hsP]
+                    have := hL.lens s hsP
+                    rw [Nat.zero_add] at this
+                    exact this
+                  · rw [hL1 s (by omega) (by omega), List.getElem_append_right (by omega)]
+                    simp
+                · rcases List.mem_append.mp hl with hl | hl
+                  · exact hL.le15 l hl
+                  · rw [List.eq_of_mem_replicate hl]; exact hv15
+              obtain ⟨hok, herr⟩ := ih (n + 1 - (3 + x)) (by omega) (P ++ List.replicate (3 + x) 0) r₂ _ f
+                (by rw [hlen']; omega) (by omega) hL'
+              rw [hlast, codeLengths_value huffman _ _ _ 0 0, hlen'] at hok herr
+              rw [show (3 + x) - 1 = ((3 + x) - 2) + 1 by omega, codeLengths_owed,
+                show n - ((3 + x) - 2 + 1) = n + 1 - (3 + x) by omega]
+              simp only [show (3 + x) - 2 + 1 ≤ n by omega, ite_true]
+              cases hcl : (codeLengths huffman (Code.ofLens cl) (some 0) (n + 1 - (3 + x)) 0 0).run r₂ with
+              | error e =>
+                obtain ⟨m', hm'⟩ := herr e hcl
+                exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨m', hm'⟩⟩
+              | ok q =>
+                obtain ⟨ls, r'⟩ := q
+                obtain ⟨m', hm', hL'', hF⟩ := hok ls r' hcl
+                refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
+                simp only [Except.ok.injEq, Prod.mk.injEq] at h
+                obtain ⟨rfl, rfl⟩ := h
+                refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+                have : P ++ 0 :: (List.replicate ((3 + x) - 2 + 1) 0 ++ ls) = P ++ List.replicate (3 + x) 0 ++ ls := by
+                  rw [cons_replicate, show (3 + x) - 2 + 1 + 1 = (3 + x) by omega]
+                rw [this]; exact hL''
+        · rw [repeatOf_18]
+          simp only [show w 18 = 18#64 from rfl, Bool.false_eq_true, ite_false,
+            show (18#64 == 16#64) = false from rfl, show (18#64 == 17#64) = false from rfl]
+          cases hx : (readBits 7).run r₁ with
+          | error e =>
+            rw [read_bits_fail hR₁ (by decide) (show 7 < f by omega) hx]
+            simp only [beq_self_eq_true, ite_true]
+            exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+          | ok q =>
+            obtain ⟨x, r₂⟩ := q
+            obtain ⟨hrb, hR₂⟩ := read_bits_ok hR₁ (by decide) (show 7 < f by omega) hx
+            have hx' : x < 2 ^ 7 := readBits_lt hx
+            simp only [hrb, ne_ERR (show x < 2 ^ 63 by omega), Bool.false_eq_true, ite_false,
+              show (11#64) = w 11 from rfl, w_add, show (0#64) = w 0 from rfl]
+            have hc3 : 3 ≤ (11 + x) := by omega
+            have hc138 : (11 + x) ≤ 138 := by omega
+            have hv15 : 0 ≤ 15 := by omega
+            rw [w_sub (a := total) (b := P.length) (by omega) (by omega), show total - P.length = n + 1 by omega]
+            by_cases hk : n + 1 < (11 + x)
+            · have hlt : w (n + 1) < w ((11 + x)) := by
+                rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; exact hk
+              simp only [hlt, ite_True_eq_True]
+              refine ⟨fun ls r' h => ?_, fun _ _ => ⟨_, rfl⟩⟩
+              rw [show (11 + x) - 1 = ((11 + x) - 2) + 1 by omega, codeLengths_owed] at h
+              simp [show ¬ ((11 + x) - 2 + 1 ≤ n) by omega] at h
+            · have hnlt : ¬ (w (n + 1) < w ((11 + x))) := by
+                rw [BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; exact hk
+              simp only [hnlt, ite_False_eq_True, w_add]
+              obtain ⟨L, hloop, hL1, hL2⟩ := dyn_loop15 0 (P.length + (11 + x)) (by omega) (11 + x) P.length f ((atPos m (base + r₁.pos)).set_bitpos 0#64 (w (base + r₂.pos)))
+                rfl (by omega)
+              rw [hloop]
+              have hlast : (P ++ List.replicate (11 + x) 0).getLast? = some 0 := by
+                rw [List.getLast?_append, List.getLast?_replicate]; simp [show (11 + x) ≠ 0 by omega]
+              have hlen' : (P ++ List.replicate (11 + x) 0).length = P.length + (11 + x) := by simp
+              have hL' : LoopAt { ((atPos m (base + r₁.pos)).set_bitpos 0#64 (w (base + r₂.pos))) with lens := L } inp base r₂ cl (P ++ List.replicate (11 + x) 0) := by
+                refine ⟨⟨hR₂.input.of_eq rfl rfl, hR₂.bits, hR₂.pos, hR₂.le⟩,
+                  hL.table.of_eq rfl rfl, fun s hs => ?_, fun l hl => ?_⟩
+                · rw [hlen'] at hs
+                  rw [Nat.zero_add]
+                  show L (w s) = _
+                  by_cases hsP : s < P.length
+                  · rw [hL2 (w s) (fun t h1 h2 => w_ne (by omega) (by omega) (by omega)), List.getElem_append_left hsP]
+                    have := hL.lens s hsP
+                    rw [Nat.zero_add] at this
+                    exact this
+                  · rw [hL1 s (by omega) (by omega), List.getElem_append_right (by omega)]
+                    simp
+                · rcases List.mem_append.mp hl with hl | hl
+                  · exact hL.le15 l hl
+                  · rw [List.eq_of_mem_replicate hl]; exact hv15
+              obtain ⟨hok, herr⟩ := ih (n + 1 - (11 + x)) (by omega) (P ++ List.replicate (11 + x) 0) r₂ _ f
+                (by rw [hlen']; omega) (by omega) hL'
+              rw [hlast, codeLengths_value huffman _ _ _ 0 0, hlen'] at hok herr
+              rw [show (11 + x) - 1 = ((11 + x) - 2) + 1 by omega, codeLengths_owed,
+                show n - ((11 + x) - 2 + 1) = n + 1 - (11 + x) by omega]
+              simp only [show (11 + x) - 2 + 1 ≤ n by omega, ite_true]
+              cases hcl : (codeLengths huffman (Code.ofLens cl) (some 0) (n + 1 - (11 + x)) 0 0).run r₂ with
+              | error e =>
+                obtain ⟨m', hm'⟩ := herr e hcl
+                exact ⟨fun ls r' h => by simp at h, fun _ _ => ⟨m', hm'⟩⟩
+              | ok q =>
+                obtain ⟨ls, r'⟩ := q
+                obtain ⟨m', hm', hL'', hF⟩ := hok ls r' hcl
+                refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
+                simp only [Except.ok.injEq, Prod.mk.injEq] at h
+                obtain ⟨rfl, rfl⟩ := h
+                refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+                have : P ++ 0 :: (List.replicate ((11 + x) - 2 + 1) 0 ++ ls) = P ++ List.replicate (11 + x) 0 ++ ls := by
+                  rw [cons_replicate, show (11 + x) - 2 + 1 + 1 = (11 + x) by omega]
+                rw [this]; exact hL''
+
 end Proofs.ZlibInflate
