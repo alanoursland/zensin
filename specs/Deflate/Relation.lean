@@ -32,8 +32,8 @@ the same thing as rules: each rule says how a part of a valid stream is made of 
 and which bits it is. There are no loops, no reader state and no errors. A stream is valid if
 the rules can build it, and invalid if they can't.
 
-The rules are meant to be read beside the RFC. `Proofs/Relation.lean` proves that they and
-`inflate` agree.
+The rules are meant to be read beside the RFC. `Proofs/Soundness.lean` and
+`Proofs/Completeness.lean` prove that they and `inflate` agree: `inflateAfter_iff`.
 -/
 
 namespace Deflate.Relation

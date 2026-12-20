@@ -13,3 +13,4 @@ import Deflate.Proofs.WellFormedCodes
 import Deflate.Proofs.Adler
 import Deflate.Proofs.Examples
 import Deflate.Proofs.Soundness
+import Deflate.Proofs.Completeness
