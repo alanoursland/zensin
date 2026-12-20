@@ -6,7 +6,9 @@ import Deflate.Huffman
 import Deflate.Tables
 import Deflate.Inflate
 import Deflate.Relation
+import Deflate.Checksum
 import Deflate.Zlib
+import Deflate.ZlibRelation
 import Deflate.Proofs.PrefixCode
 import Deflate.Proofs.Lengths
 import Deflate.Proofs.WellFormedCodes
@@ -14,3 +16,4 @@ import Deflate.Proofs.Adler
 import Deflate.Proofs.Examples
 import Deflate.Proofs.Soundness
 import Deflate.Proofs.Completeness
+import Deflate.Proofs.ZlibAgreement

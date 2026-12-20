@@ -26,6 +26,7 @@
    comment gives the RFC-strict reading too.
 -/
 import Deflate.Inflate
+import Deflate.Checksum
 
 namespace Deflate.Zlib
 
@@ -49,29 +50,6 @@ inductive Error where
   /-- ADLER32 isn't the Adler-32 of the decompressed data (§2.3). -/
   | dataCheck
   deriving Repr, DecidableEq
-
-/-- §2.2: "Both sums are done modulo 65521". -/
-def adlerModulus : Nat := 65521
-
-/-- One byte of Adler-32: add the byte to s1, then add s1 to s2. -/
-def adlerStep (s : Nat × Nat) (b : UInt8) : Nat × Nat :=
-  let s1 := (s.1 + b.toNat) % adlerModulus
-  (s1, (s.2 + s1) % adlerModulus)
-
-/-- §2.2: "Adler-32 is composed of two sums accumulated per byte: s1 is the sum of all
-    bytes, s2 is the sum of all s1 values. Both sums are done modulo 65521. s1 is initialized
-    to 1, s2 to zero. The Adler-32 checksum is stored as s2*65536 + s1".
-
-    This computes it a byte at a time; `adler32_eq_sums` proves it equal to the sums as the
-    RFC states them. -/
-def adler32 (data : List UInt8) : Nat :=
-  let s := data.foldl adlerStep (1, 0)
-  s.2 * 65536 + s.1
-
-/-- §2.1: "All multi-byte numbers in the format described here are stored with the
-    MOST-significant byte first". -/
-def bigEndian (bytes : List UInt8) : Nat :=
-  bytes.foldl (fun n b => n * 256 + b.toNat) 0
 
 /-- What a zlib stream decompresses to. -/
 structure Decompressed where

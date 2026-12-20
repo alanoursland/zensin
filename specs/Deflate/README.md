@@ -25,7 +25,10 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Proofs/Examples.lean`](Proofs/Examples.lean) | §3.2.7 | Theorem: the RFC's example of repeat code 16 |
 | [`Proofs/Soundness.lean`](Proofs/Soundness.lean) | §3.2.3–3.2.7 | Theorem: whatever `inflate` decodes, the rules in `Relation.lean` derive |
 | [`Proofs/Completeness.lean`](Proofs/Completeness.lean) | §3.2.3–3.2.7 | Theorems: whatever the rules derive, `inflate` decodes; so the two agree exactly |
-| [`Zlib.lean`](Zlib.lean) | RFC 1950 §2 | The zlib header, preset dictionaries, and Adler-32 |
+| [`Checksum.lean`](Checksum.lean) | RFC 1950 §2.1–2.2 | Adler-32 and big-endian numbers, shared by the zlib decoder and its rules |
+| [`Zlib.lean`](Zlib.lean) | RFC 1950 §2 | The zlib decoder: the header, preset dictionaries, and the checksum |
+| [`ZlibRelation.lean`](ZlibRelation.lean) | RFC 1950 §2.2 | The same format as rules over bytes: `Zlib.Relation.Decodes` |
+| [`Proofs/ZlibAgreement.lean`](Proofs/ZlibAgreement.lean) | RFC 1950 §2.2 | Theorem: `decompress` accepts exactly what the zlib rules derive (`decompress_iff`) |
 | [`Proofs/Adler.lean`](Proofs/Adler.lean) | RFC 1950 §2.2 | Theorem: the Adler-32 that `decompress` computes is the RFC's definition |
 | [`AUDIT.md`](AUDIT.md) | | An audit of the specification against both RFCs |
 | [`audit/`](audit) | | The audit's scripts: quotations and tables checked against the RFCs' text |
@@ -43,7 +46,7 @@ It depends only on Lean's core library.
 
 ## License
 
-The Lean files are under the MIT License in the repository's [`LICENSE`](../../LICENSE). They are also a translation of parts of RFC 1951, or of RFC 1950 in `Zlib.lean`, so each one carries the notice of the RFC it translates. Both notices allow translations if they are kept and if substantive changes are marked:
+The Lean files are under the MIT License in the repository's [`LICENSE`](../../LICENSE). They are also a translation of parts of RFC 1951, or of RFC 1950 in `Checksum.lean`, `Zlib.lean` and `ZlibRelation.lean`, so each one carries the notice of the RFC it translates. Both notices allow translations if they are kept and if substantive changes are marked:
 
 > Copyright (c) 1996 L. Peter Deutsch
 >
@@ -136,6 +139,8 @@ Two corollaries make the "exactly" precise. The rules derive at most one output 
 - the tests against zlib.
 
 **Bytes after the stream don't matter.** `inflateAfter_append`: if `inflateAfter history input` succeeds, then `inflateAfter history (input ++ extra)` gives the same output and the same `consumed`, whatever `extra` is. It follows from the two directions, since the rules never look past the stream's last bit.
+
+**The zlib wrapper has rules too.** [`ZlibRelation.lean`](ZlibRelation.lean) states what a valid zlib stream is, field by field as RFC 1950 §2.2 lays it out: the header bytes, DICTID when FDICT is set, a DEFLATE stream that the rules in `Relation.lean` derive with the dictionary as history, and ADLER32 after it. In [`Proofs/ZlibAgreement.lean`](Proofs/ZlibAgreement.lean), `decompress_iff` proves that `Zlib.decompress` accepts exactly the streams the rules derive, with the same output and the same `consumed`. The rules share only `adler32` and `bigEndian` with the decoder, in [`Checksum.lean`](Checksum.lean). Each of four wrong changes to the rules breaks the proof: allowing CINFO 8, accepting a DICTID below the dictionary's checksum, looking for ADLER32 one byte later, or counting `consumed` one byte short.
 
 **Adler-32 is the RFC's.** `Zlib.adler32` computes the checksum a byte at a time, reducing modulo 65521 as it goes. In [`Proofs/Adler.lean`](Proofs/Adler.lean), `adler32_eq_sums` proves it equal to §2.2's definition taken word for word: s1 is 1 plus the sum of all bytes, s2 is the sum of all s1 values, and each is reduced modulo 65521 only at the end.
 
