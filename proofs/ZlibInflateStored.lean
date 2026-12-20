@@ -12,6 +12,7 @@ open Gen.ZlibInflate Deflate Deflate.Proofs Deflate.Relation
 structure Keeps' (m m' : MemState) : Prop where
   hcount : m'.hcount = m.hcount
   hsym : m'.hsym = m.hsym
+  out_start : m'.out_start = m.out_start
 
 /-! ## Byte boundaries -/
 
@@ -285,7 +286,7 @@ theorem stored_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader} 
             have hlb : (List.flatMap (fun b => lsbBits 8 b.toNat) ((inp.drop S).take len)).length =
                 8 * len := by
               have := length_bitsOf ((inp.drop S).take len); rw [hd] at this; exact this
-            refine ⟨_, rfl, ⟨hR₂'.input.of_eq rfl rfl, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩, ⟨rfl, rfl⟩⟩
+            refine ⟨_, rfl, ⟨hR₂'.input.of_eq rfl rfl, ?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩, ⟨rfl, rfl, rfl⟩⟩
             · show bitsOf (inp.drop (S + len)) = (bitsOf inp).drop (base + (r₂.pos + _))
               rw [hlb, show base + (r₂.pos + 8 * len) = 8 * (S + len) by omega, drop_bitsOf]
             · show _ = w (base + (r₂.pos + _))

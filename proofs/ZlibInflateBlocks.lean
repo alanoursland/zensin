@@ -111,19 +111,21 @@ theorem blocks_grows : ∀ n (out : Array UInt8) (r : Reader) o r', r.bits.lengt
 /-- The code agrees with the specification, up to the output cap: when the specification
     accepts with output that fits, the code accepts with the same output and position; in every
     other case it rejects. -/
-def Agr (inp : List UInt8) (base : Nat) (spec : Except Error (Array UInt8 × Reader))
+def Agr (inp : List UInt8) (base : Nat) (S : Word → Word)
+    (spec : Except Error (Array UInt8 × Reader))
     (V : Option (ExecStep (Word × MemState) MemState)) : Prop :=
   (∀ o r', spec = .ok (o, r') →
-    (o.size ≤ 2 ^ 23 → ∃ m', V = some (.done (0#64, m')) ∧ Reading m' inp base r' ∧ OutIs m' o) ∧
+    (o.size ≤ 2 ^ 23 → ∃ m', V = some (.done (0#64, m')) ∧ Reading m' inp base r' ∧ OutIs m' o ∧
+      m'.out_start = S) ∧
     (2 ^ 23 < o.size → ∃ m', V = some (.done (ERR, m')))) ∧
   (∀ e, spec = .error e → ∃ m', V = some (.done (ERR, m')))
 
 /-- A block whose output is already past the cap: whatever follows, the code is right to
     reject. -/
-theorem agr_big {inp : List UInt8} {base fin : Nat} {o : Array UInt8} {r₃ : Reader}
+theorem agr_big {inp : List UInt8} {base fin : Nat} {S : Word → Word} {o : Array UInt8} {r₃ : Reader}
     {V : Option (ExecStep (Word × MemState) MemState)} (hbig : 2 ^ 23 < o.size) {m' : MemState}
     (hV : V = some (.done (ERR, m'))) :
-    Agr inp base (if (fin == 1) = true then .ok (o, r₃) else Deflate.blocks huffman o r₃) V := by
+    Agr inp base S (if (fin == 1) = true then .ok (o, r₃) else Deflate.blocks huffman o r₃) V := by
   refine ⟨fun o' r' h => ⟨fun ho => ?_, fun _ => ⟨m', hV⟩⟩, fun _ _ => ⟨m', hV⟩⟩
   split at h
   · simp only [Except.ok.injEq, Prod.mk.injEq] at h; rw [← h.1] at ho; omega
@@ -132,30 +134,31 @@ theorem agr_big {inp : List UInt8} {base fin : Nat} {o : Array UInt8} {r₃ : Re
 /-- A block that the code decoded: the stream ends if it was the final block, and goes on
     otherwise. -/
 theorem agr_tail {inp : List UInt8} {base fin : Nat} {o : Array UInt8} {r₃ : Reader}
-    {m₃ : MemState} (hR : Reading m₃ inp base r₃) (hO : OutIs m₃ o)
+    {m₃ : MemState} {S : Word → Word} (hR : Reading m₃ inp base r₃) (hO : OutIs m₃ o)
+    (hS : m₃.out_start = S)
     {V : Option (ExecStep (Word × MemState) MemState)}
     (h1 : fin = 1 → V = some (.done (0#64, m₃)))
-    (h0 : fin ≠ 1 → Agr inp base (Deflate.blocks huffman o r₃) V) :
-    Agr inp base (if (fin == 1) = true then .ok (o, r₃) else Deflate.blocks huffman o r₃) V := by
+    (h0 : fin ≠ 1 → Agr inp base S (Deflate.blocks huffman o r₃) V) :
+    Agr inp base S (if (fin == 1) = true then .ok (o, r₃) else Deflate.blocks huffman o r₃) V := by
   by_cases hf : fin = 1
   · subst hf
     simp only [beq_self_eq_true, ite_true]
     refine ⟨fun o' r' h => ?_, fun e h => (nomatch h)⟩
     simp only [Except.ok.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    exact ⟨fun _ => ⟨m₃, h1 rfl, hR, hO⟩, fun hb => absurd hO.cap (by omega)⟩
+    exact ⟨fun _ => ⟨m₃, h1 rfl, hR, hO, hS⟩, fun hb => absurd hO.cap (by omega)⟩
   · have : (fin == 1) = false := by simp [hf]
     simp only [this, Bool.false_eq_true, ite_false]
     exact h0 hf
 
-theorem blocks_loop {inp : List UInt8} {base : Nat} (hb8 : base % 8 = 0) :
+theorem blocks_loop {inp : List UInt8} {base : Nat} {S : Word → Word} (hb8 : base % 8 = 0) :
     ∀ n (r : Reader) (out : Array UInt8) (m : MemState) (fuel : Nat),
     r.bits.length ≤ n → r.bits.length + 70000 < fuel → Reading m inp base r → OutIs m out →
-    Agr inp base (Deflate.blocks huffman out r) (Gen.ZlibInflate.blocks.__loop_0 fuel m) := by
+    m.out_start = S → Agr inp base S (Deflate.blocks huffman out r) (Gen.ZlibInflate.blocks.__loop_0 fuel m) := by
   intro n
   induction n using Nat.strongRecOn with
   | _ n ih =>
-  intro r out m fuel hn hf hR hO
+  intro r out m fuel hn hf hR hO hS
   obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
   rw [Gen.ZlibInflate.blocks.__loop_0.eq_2, blocks_eq, block_run]
   simp only [ite_true]
@@ -199,17 +202,17 @@ theorem blocks_loop {inp : List UInt8} {base : Nat} (hb8 : base % 8 = 0) :
       have hr₃ : r₃.bits.length ≤ r₂.bits.length := storedBlock_reads out r₂ o r₃ hs
       simp only
       by_cases hcap : o.size ≤ 2 ^ 23
-      · obtain ⟨m₃, hst, hR₃, hO₃, -⟩ := ((stored_spec hb8 hR₂ hO₂ (fuel := f) (by omega)).1 o r₃ hs).1 hcap
+      · obtain ⟨m₃, hst, hR₃, hO₃, hk₃⟩ := ((stored_spec hb8 hR₂ hO₂ (fuel := f) (by omega)).1 o r₃ hs).1 hcap
         simp only [hst, ne_ERR (show 0 < 2 ^ 63 by omega), show (0#64) = w 0 from rfl,
           Bool.false_eq_true, ite_false]
         by_cases hf1 : fin = 1
         · subst hf1
           simp only [beq_self_eq_true, ite_true]
-          exact agr_tail hR₃ hO₃ (fun _ => rfl) (fun h => absurd rfl h)
+          exact agr_tail hR₃ hO₃ (hk₃.out_start.trans hS) (fun _ => rfl) (fun h => absurd rfl h)
         · have hb : (w fin == w 1) = false := by rw [w_beq (by omega) (by omega)]; simp [hf1]
           simp only [hb, Bool.false_eq_true, ite_false]
-          exact agr_tail hR₃ hO₃ (fun h => absurd h hf1)
-            (fun _ => ih r₃.bits.length (by omega) r₃ o _ f (Nat.le_refl _) (by omega) hR₃ hO₃)
+          exact agr_tail hR₃ hO₃ (hk₃.out_start.trans hS) (fun h => absurd h hf1)
+            (fun _ => ih r₃.bits.length (by omega) r₃ o _ f (Nat.le_refl _) (by omega) hR₃ hO₃ (hk₃.out_start.trans hS))
       · obtain ⟨m₃, hst⟩ := ((stored_spec hb8 hR₂ hO₂ (fuel := f) (by omega)).1 o r₃ hs).2 (by omega)
         simp only [hst, beq_self_eq_true, ite_true]
         exact agr_big (by omega) rfl
@@ -221,8 +224,8 @@ theorem blocks_loop {inp : List UInt8} {base : Nat} (hb8 : base % 8 = 0) :
     obtain ⟨m₄, hfx, hT0, hT1, hk⟩ := fixed_spec ((m.set_bitpos 0#64 (w (base + r₁.pos))).set_bitpos
       0#64 (w (base + r₂.pos))) (fuel := f) (by omega)
     simp only [hfx]
-    have hcA : CodesAt m₄ inp base r₂ out fixedLiteralLengths fixedDistanceLengths :=
-      ⟨hR₂.of_io hk, hO₂.of_io hk, hT0, hT1⟩
+    have hcA : CodesAt m₄ inp base r₂ out fixedLiteralLengths fixedDistanceLengths S :=
+      ⟨hR₂.of_io hk, hO₂.of_io hk, hT0, hT1, hk.out_start.trans hS⟩
     cases hs : StateT.run (compressedData huffman (Code.ofLens fixedLiteralLengths) (Code.ofLens fixedDistanceLengths) out) r₂ with
     | error e =>
       obtain ⟨m', hm'⟩ := (codes_spec usable_fixedLit usable_fixedDist (fuel := f) (by omega) hcA).2 e hs
@@ -239,11 +242,11 @@ theorem blocks_loop {inp : List UInt8} {base : Nat} (hb8 : base % 8 = 0) :
         by_cases hf1 : fin = 1
         · subst hf1
           simp only [beq_self_eq_true, ite_true]
-          exact agr_tail hc₃.read hc₃.out (fun _ => rfl) (fun h => absurd rfl h)
+          exact agr_tail hc₃.read hc₃.out hc₃.start (fun _ => rfl) (fun h => absurd rfl h)
         · have hb : (w fin == w 1) = false := by rw [w_beq (by omega) (by omega)]; simp [hf1]
           simp only [hb, Bool.false_eq_true, ite_false]
-          exact agr_tail hc₃.read hc₃.out (fun h => absurd h hf1)
-            (fun _ => ih r₃.bits.length (by omega) r₃ o _ f (Nat.le_refl _) (by omega) hc₃.read hc₃.out)
+          exact agr_tail hc₃.read hc₃.out hc₃.start (fun h => absurd h hf1)
+            (fun _ => ih r₃.bits.length (by omega) r₃ o _ f (Nat.le_refl _) (by omega) hc₃.read hc₃.out hc₃.start)
       · obtain ⟨m₃, hst⟩ := ((codes_spec usable_fixedLit usable_fixedDist (fuel := f) (by omega) hcA).1 o r₃ hs).2 (by omega)
         simp only [hst, beq_self_eq_true, ite_true]
         exact agr_big (by omega) rfl
@@ -264,8 +267,8 @@ theorem blocks_loop {inp : List UInt8} {base : Nat} (hb8 : base % 8 = 0) :
     obtain ⟨m₄, litL, distL, hdy, rfl, rfl, hul, hud, hT0, hT1, hR₄, hio⟩ :=
       (dynamic_spec hR₂ (fuel := f) (by omega)).1 lit dist r₂' hd
     simp only [hdy, show (0#64 != ERR) = true from rfl, ite_true]
-    have hcA : CodesAt m₄ inp base r₂' out litL distL :=
-      ⟨hR₄, hO₂.of_eq hio.out_len hio.window, hT0, hT1⟩
+    have hcA : CodesAt m₄ inp base r₂' out litL distL S :=
+      ⟨hR₄, hO₂.of_eq hio.out_len hio.window, hT0, hT1, hio.out_start.trans hS⟩
     cases hs : StateT.run (compressedData huffman (Code.ofLens litL) (Code.ofLens distL) out) r₂' with
     | error e =>
       obtain ⟨m', hm'⟩ := (codes_spec hul hud (fuel := f) (by omega) hcA).2 e hs
@@ -282,11 +285,11 @@ theorem blocks_loop {inp : List UInt8} {base : Nat} (hb8 : base % 8 = 0) :
         by_cases hf1 : fin = 1
         · subst hf1
           simp only [beq_self_eq_true, ite_true]
-          exact agr_tail hc₃.read hc₃.out (fun _ => rfl) (fun h => absurd rfl h)
+          exact agr_tail hc₃.read hc₃.out hc₃.start (fun _ => rfl) (fun h => absurd rfl h)
         · have hb : (w fin == w 1) = false := by rw [w_beq (by omega) (by omega)]; simp [hf1]
           simp only [hb, Bool.false_eq_true, ite_false]
-          exact agr_tail hc₃.read hc₃.out (fun h => absurd h hf1)
-            (fun _ => ih r₃.bits.length (by omega) r₃ o _ f (Nat.le_refl _) (by omega) hc₃.read hc₃.out)
+          exact agr_tail hc₃.read hc₃.out hc₃.start (fun h => absurd h hf1)
+            (fun _ => ih r₃.bits.length (by omega) r₃ o _ f (Nat.le_refl _) (by omega) hc₃.read hc₃.out hc₃.start)
       · obtain ⟨m₃, hst⟩ := ((codes_spec hul hud (fuel := f) (by omega) hcA).1 o r₃ hs).2 (by omega)
         simp only [hst, beq_self_eq_true, ite_true]
         exact agr_big (by omega) rfl
@@ -304,15 +307,15 @@ theorem blocks_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader}
     (hf : r.bits.length + 70000 < fuel) :
     (∀ o r', Deflate.blocks huffman out r = .ok (o, r') →
       (o.size ≤ 2 ^ 23 → ∃ m', Gen.ZlibInflate.blocks m start fuel = some (0#64, m') ∧
-        Reading m' inp base r' ∧ OutIs m' o) ∧
+        Reading m' inp base r' ∧ OutIs m' o ∧ m'.out_start = m.out_start) ∧
       (2 ^ 23 < o.size → ∃ m', Gen.ZlibInflate.blocks m start fuel = some (ERR, m'))) ∧
     (∀ e, Deflate.blocks huffman out r = .error e →
       ∃ m', Gen.ZlibInflate.blocks m start fuel = some (ERR, m')) := by
   obtain ⟨hok, herr⟩ := blocks_loop hb8 r.bits.length r out _ fuel (Nat.le_refl _) hf hR
-    (hO.of_eq rfl rfl)
+    (hO.of_eq rfl rfl) rfl
   refine ⟨fun o r' h => ⟨fun ho => ?_, fun ho => ?_⟩, fun e h => ?_⟩
-  · obtain ⟨m', hl, hR', hO'⟩ := (hok o r' h).1 ho
-    exact ⟨m', by unfold Gen.ZlibInflate.blocks; simp only [hl], hR', hO'⟩
+  · obtain ⟨m', hl, hR', hO', hS'⟩ := (hok o r' h).1 ho
+    exact ⟨m', by unfold Gen.ZlibInflate.blocks; simp only [hl], hR', hO', hS'⟩
   · obtain ⟨m', hl⟩ := (hok o r' h).2 ho
     exact ⟨m', by unfold Gen.ZlibInflate.blocks; simp only [hl]⟩
   · obtain ⟨m', hl⟩ := herr e h

@@ -16,12 +16,13 @@ structure Keeps (m m' : MemState) : Prop where
   bitpos : m'.bitpos = m.bitpos
   hcount : m'.hcount = m.hcount
   hsym : m'.hsym = m.hsym
+  out_start : m'.out_start = m.out_start
 
-theorem Keeps.refl (m : MemState) : Keeps m m := ⟨rfl, rfl, rfl, rfl, rfl⟩
+theorem Keeps.refl (m : MemState) : Keeps m m := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem Keeps.trans {a b c : MemState} (h1 : Keeps a b) (h2 : Keeps b c) : Keeps a c :=
   ⟨h2.input.trans h1.input, h2.in_len.trans h1.in_len, h2.bitpos.trans h1.bitpos,
-    h2.hcount.trans h1.hcount, h2.hsym.trans h1.hsym⟩
+    h2.hcount.trans h1.hcount, h2.hsym.trans h1.hsym, h2.out_start.trans h1.out_start⟩
 
 theorem Reading.of_keeps {m m' : MemState} {inp : List UInt8} {base : Nat} {r : Reader}
     (h : Reading m inp base r) (k : Keeps m m') : Reading m' inp base r :=
@@ -68,7 +69,7 @@ theorem put_ok {m : MemState} {out : Array UInt8} {v : Nat} (h : OutIs m out) (h
     rw [show OUT_CAP = w (2 ^ 23) from rfl, BitVec.le_def, w_toNat (by omega), w_toNat (by omega)]
     omega
   refine ⟨(m.set_window (w out.size) (w v)).set_out_len 0#64 (w (out.size + 1)), ?_, ⟨?_, ?_, ?_⟩,
-    ⟨rfl, rfl, rfl, rfl, rfl⟩⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
   · unfold put
     simp only [h.len, hcap, ite_False_eq_True, decide_false, Bool.false_eq_true, ite_false]
     rw [show (1#64) = w 1 from rfl, w_add]
@@ -181,7 +182,7 @@ theorem copy_ok {m : MemState} {out : Array UInt8} {d len fuel : Nat} (h : OutIs
   obtain ⟨W, hloop, hW⟩ := copy_loop out rfl hd1 hd hcap len 0 fuel m (by omega) hf
     (by unfold copied; exact h.win)
   refine ⟨({ m with window := W } : MemState).set_out_len 0#64 (w (out.size + len)), ?_, ⟨?_, ?_, ?_⟩,
-    ⟨rfl, rfl, rfl, rfl, rfl⟩⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
   · unfold copy
     simp only [h.len, h0, hnf, hnc, hnl, Bool.false_or, Bool.or_false, decide_false,
       Bool.false_eq_true, ite_false, ite_False_eq_True, w_add]

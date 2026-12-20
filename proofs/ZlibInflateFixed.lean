@@ -17,10 +17,11 @@ structure KeepsIO (m m' : MemState) : Prop where
   bitpos : m'.bitpos = m.bitpos
   window : m'.window = m.window
   out_len : m'.out_len = m.out_len
+  out_start : m'.out_start = m.out_start
 
 theorem KeepsIO.trans {a b c : MemState} (h1 : KeepsIO a b) (h2 : KeepsIO b c) : KeepsIO a c :=
   ⟨h2.input.trans h1.input, h2.in_len.trans h1.in_len, h2.bitpos.trans h1.bitpos,
-    h2.window.trans h1.window, h2.out_len.trans h1.out_len⟩
+    h2.window.trans h1.window, h2.out_len.trans h1.out_len, h2.out_start.trans h1.out_start⟩
 
 theorem Reading.of_io {m m' : MemState} {inp : List UInt8} {base : Nat} {r : Reader}
     (h : Reading m inp base r) (k : KeepsIO m m') : Reading m' inp base r :=
@@ -196,7 +197,7 @@ theorem fixed_spec (m : MemState) {fuel : Nat} (hf : 300 < fuel) :
     (fuel := fuel) (by omega)
   rw [if_pos allowed_fixedDist] at hb4
   obtain ⟨H4, N4, Y4, rfl, hT4', hH4, hY4⟩ := hT4 allowed_fixedDist
-  refine ⟨_, ?_, ?_, hT4', ⟨rfl, rfl, rfl, rfl, rfl⟩⟩
+  refine ⟨_, ?_, ?_, hT4', ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
   · unfold fixed
     have hl0' : fixed.__loop_0 fuel m 0#64 = some (.next ({ m with lens := L }, w 288)) := hl0
     have hb2' : build { m with lens := L } 0#64 0#64 0x120#64 KIND_LIT fuel =

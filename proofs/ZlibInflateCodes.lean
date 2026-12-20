@@ -189,21 +189,24 @@ theorem compressedData_grows (L D : Code) : ∀ n (out : Array UInt8) (r : Reade
 /-- What `codes` works with: the input it reads, the output so far, and the tables that
     `build` made for the literal/length code (row 0) and the distance code (row 1). -/
 structure CodesAt (m : MemState) (inp : List UInt8) (base : Nat) (r : Reader) (out : Array UInt8)
-    (lit dist : List Nat) : Prop where
+    (lit dist : List Nat) (S : Word → Word) : Prop where
   read : Reading m inp base r
   out : OutIs m out
   lit : TableFor m 0 lit
   dist : TableFor m 1 dist
+  start : m.out_start = S
 
 theorem CodesAt.keeps {m m' : MemState} {inp : List UInt8} {base : Nat} {r : Reader}
-    {out out' : Array UInt8} {lit dist : List Nat} (h : CodesAt m inp base r out lit dist)
-    (k : Keeps m m') (ho : OutIs m' out') : CodesAt m' inp base r out' lit dist :=
-  ⟨h.read.of_keeps k, ho, h.lit.of_keeps k, h.dist.of_keeps k⟩
+    {out out' : Array UInt8} {lit dist : List Nat} {S : Word → Word}
+    (h : CodesAt m inp base r out lit dist S)
+    (k : Keeps m m') (ho : OutIs m' out') : CodesAt m' inp base r out' lit dist S :=
+  ⟨h.read.of_keeps k, ho, h.lit.of_keeps k, h.dist.of_keeps k, k.out_start.trans h.start⟩
 
 theorem CodesAt.atPos {m : MemState} {inp : List UInt8} {base : Nat} {r r' : Reader}
-    {out : Array UInt8} {lit dist : List Nat} (h : CodesAt m inp base r out lit dist) {q : Nat}
-    (hr : Reading (atPos m q) inp base r') : CodesAt (atPos m q) inp base r' out lit dist :=
-  ⟨hr, h.out.atPos q, h.lit.of_eq rfl rfl, h.dist.of_eq rfl rfl⟩
+    {out : Array UInt8} {lit dist : List Nat} {S : Word → Word}
+    (h : CodesAt m inp base r out lit dist S) {q : Nat}
+    (hr : Reading (atPos m q) inp base r') : CodesAt (atPos m q) inp base r' out lit dist S :=
+  ⟨hr, h.out.atPos q, h.lit.of_eq rfl rfl, h.dist.of_eq rfl rfl, h.start⟩
 
 theorem ne_ERR {s : Nat} (h : s < 2 ^ 63) : (w s == ERR) = false := by
   rw [show ERR = w (2 ^ 64 - 1) from rfl, w_beq (by omega) (by omega)]; simp; omega
@@ -226,12 +229,13 @@ theorem close_err {spec : Except Error (Array UInt8 × Reader)}
     (∀ e, spec = .error e → ∃ m', impl = some (.done (ERR, m'))) :=
   ⟨fun o r' h => ⟨fun ho => absurd (hs o r' h) (by omega), fun _ => ⟨m', hi⟩⟩, fun _ _ => ⟨m', hi⟩⟩
 
-theorem codes_loop {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : Usable lit)
+theorem codes_loop {inp : List UInt8} {base : Nat} {lit dist : List Nat} {S : Word → Word}
+    (hul : Usable lit)
     (hud : Usable dist) : ∀ n (r : Reader) (out : Array UInt8) (m : MemState) (fuel : Nat),
-    r.bits.length ≤ n → r.bits.length + 300 < fuel → CodesAt m inp base r out lit dist →
+    r.bits.length ≤ n → r.bits.length + 300 < fuel → CodesAt m inp base r out lit dist S →
     (∀ o r', compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .ok (o, r') →
       (o.size ≤ 2 ^ 23 →
-        ∃ m', codes.__loop_0 fuel m = some (.done (0#64, m')) ∧ CodesAt m' inp base r' o lit dist) ∧
+        ∃ m', codes.__loop_0 fuel m = some (.done (0#64, m')) ∧ CodesAt m' inp base r' o lit dist S) ∧
       (2 ^ 23 < o.size → ∃ m', codes.__loop_0 fuel m = some (.done (ERR, m')))) ∧
     (∀ e, compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .error e →
       ∃ m', codes.__loop_0 fuel m = some (.done (ERR, m'))) := by
@@ -385,11 +389,12 @@ theorem codes_loop {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : 
 
 /-- `codes` decodes a compressed block's data as `Deflate.compressedData` does: it accepts what
     the specification accepts, when the output fits, and rejects what it rejects. -/
-theorem codes_spec {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : Usable lit)
+theorem codes_spec {inp : List UInt8} {base : Nat} {lit dist : List Nat} {S : Word → Word}
+    (hul : Usable lit)
     (hud : Usable dist) {r : Reader} {out : Array UInt8} {m : MemState} {fuel : Nat}
-    (hf : r.bits.length + 300 < fuel) (hc : CodesAt m inp base r out lit dist) :
+    (hf : r.bits.length + 300 < fuel) (hc : CodesAt m inp base r out lit dist S) :
     (∀ o r', compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .ok (o, r') →
-      (o.size ≤ 2 ^ 23 → ∃ m', codes m fuel = some (0#64, m') ∧ CodesAt m' inp base r' o lit dist) ∧
+      (o.size ≤ 2 ^ 23 → ∃ m', codes m fuel = some (0#64, m') ∧ CodesAt m' inp base r' o lit dist S) ∧
       (2 ^ 23 < o.size → ∃ m', codes m fuel = some (ERR, m'))) ∧
     (∀ e, compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .error e →
       ∃ m', codes m fuel = some (ERR, m')) := by

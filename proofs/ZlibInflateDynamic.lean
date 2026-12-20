@@ -166,12 +166,13 @@ structure SameIO (m m' : MemState) : Prop where
   in_len : m'.in_len = m.in_len
   window : m'.window = m.window
   out_len : m'.out_len = m.out_len
+  out_start : m'.out_start = m.out_start
 
-theorem SameIO.refl (m : MemState) : SameIO m m := ⟨rfl, rfl, rfl, rfl⟩
+theorem SameIO.refl (m : MemState) : SameIO m m := ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 theorem SameIO.trans {a b c : MemState} (h1 : SameIO a b) (h2 : SameIO b c) : SameIO a c :=
   ⟨h2.input.trans h1.input, h2.in_len.trans h1.in_len, h2.window.trans h1.window,
-    h2.out_len.trans h1.out_len⟩
+    h2.out_len.trans h1.out_len, h2.out_start.trans h1.out_start⟩
 
 theorem getD_set! (A : Array Nat) (j s v : Nat) (hj : j < A.size) :
     (A.set! j v).toList.getD s 0 = if j = s then v else A.toList.getD s 0 := by
@@ -283,7 +284,7 @@ theorem dyn_loop5 {inp : List UInt8} {base : Nat} (hclen : Nat) (hh : hclen ≤ 
       obtain ⟨hok, herr⟩ := ih (i + 1) f _ _ r₁ (by omega) (by omega) hA' hl' hR₁'
       refine ⟨fun A' r' h => ?_, fun e h => ?_⟩
       · obtain ⟨m', hloop, h1, h2, h3, h4⟩ := hok A' r' h
-        exact ⟨m', by rw [hloop], h1, h2, h3, ⟨h4.input, h4.in_len, h4.window, h4.out_len⟩⟩
+        exact ⟨m', by rw [hloop], h1, h2, h3, ⟨h4.input, h4.in_len, h4.window, h4.out_len, h4.out_start⟩⟩
       · obtain ⟨m', hloop⟩ := herr e h
         exact ⟨m', by rw [hloop]⟩
 
@@ -429,7 +430,7 @@ theorem dyn_loop9 {inp : List UInt8} {base : Nat} {cl : List Nat} (hu : Usable c
           refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
           simp only [Except.ok.injEq, Prod.mk.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
-          refine ⟨m', hm', by simpa using hL'', ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+          refine ⟨m', hm', by simpa using hL'', ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len, hF.io.out_start⟩, hF.hcount, hF.hsym⟩⟩
       · have hnlt : ¬ (w sym < 16#64) := by
           rw [show (16#64) = w 16 from rfl, BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]
           exact h16
@@ -516,7 +517,7 @@ theorem dyn_loop9 {inp : List UInt8} {base : Nat} {cl : List Nat} (hu : Usable c
                   refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
                   simp only [Except.ok.injEq, Prod.mk.injEq] at h
                   obtain ⟨rfl, rfl⟩ := h
-                  refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+                  refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len, hF.io.out_start⟩, hF.hcount, hF.hsym⟩⟩
                   have : P ++ P[P.length - 1] :: (List.replicate ((3 + x) - 2 + 1) P[P.length - 1] ++ ls) = P ++ List.replicate (3 + x) P[P.length - 1] ++ ls := by
                     rw [cons_replicate, show (3 + x) - 2 + 1 + 1 = (3 + x) by omega]
                   rw [this]; exact hL''
@@ -586,7 +587,7 @@ theorem dyn_loop9 {inp : List UInt8} {base : Nat} {cl : List Nat} (hu : Usable c
                 refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
                 simp only [Except.ok.injEq, Prod.mk.injEq] at h
                 obtain ⟨rfl, rfl⟩ := h
-                refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+                refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len, hF.io.out_start⟩, hF.hcount, hF.hsym⟩⟩
                 have : P ++ 0 :: (List.replicate ((3 + x) - 2 + 1) 0 ++ ls) = P ++ List.replicate (3 + x) 0 ++ ls := by
                   rw [cons_replicate, show (3 + x) - 2 + 1 + 1 = (3 + x) by omega]
                 rw [this]; exact hL''
@@ -656,7 +657,7 @@ theorem dyn_loop9 {inp : List UInt8} {base : Nat} {cl : List Nat} (hu : Usable c
                 refine ⟨fun ls' r'' h => ?_, fun e h => by simp at h⟩
                 simp only [Except.ok.injEq, Prod.mk.injEq] at h
                 obtain ⟨rfl, rfl⟩ := h
-                refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len⟩, hF.hcount, hF.hsym⟩⟩
+                refine ⟨m', hm', ?_, ⟨⟨hF.io.input, hF.io.in_len, hF.io.window, hF.io.out_len, hF.io.out_start⟩, hF.hcount, hF.hsym⟩⟩
                 have : P ++ 0 :: (List.replicate ((11 + x) - 2 + 1) 0 ++ ls) = P ++ List.replicate (11 + x) 0 ++ ls := by
                   rw [cons_replicate, show (11 + x) - 2 + 1 + 1 = (11 + x) by omega]
                 rw [this]; exact hL''
@@ -869,6 +870,7 @@ theorem dynamic_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader}
     hT8'.of_frame (by decide) (by omega) (c' := 1) (by decide) (by decide) hH9 hY9, hT9',
     ⟨hL7.read.input.of_eq rfl rfl, hL7.read.bits, hL7.read.pos, hL7.read.le⟩,
     ⟨hF7.io.input.trans hio5.input, hF7.io.in_len.trans hio5.in_len,
-      hF7.io.window.trans hio5.window, hF7.io.out_len.trans hio5.out_len⟩⟩
+      hF7.io.window.trans hio5.window, hF7.io.out_len.trans hio5.out_len,
+      hF7.io.out_start.trans hio5.out_start⟩⟩
 
 end Proofs.ZlibInflate

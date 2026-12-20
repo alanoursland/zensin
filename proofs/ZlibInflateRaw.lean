@@ -54,7 +54,7 @@ theorem inflate_raw_spec {m : MemState} {inp : List UInt8} (hsmall : inp.length 
     · simp only [Except.ok.injEq] at h
       subst h
       simp only [Array.length_toList] at hd
-      obtain ⟨m', hm', hR', hO'⟩ := (hok out r' hb).1 hd
+      obtain ⟨m', hm', hR', hO', -⟩ := (hok out r' hb).1 hd
       have hpos := hR'.pos
       have hle := hR'.le
       simp only [hm', ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true, ite_false]
