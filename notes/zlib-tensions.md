@@ -158,3 +158,52 @@ host may use.
 
 The block loop and the symbol loop end only by `return`. Zs-0 needs a statement after the
 loop on every path, so both functions end with an unreachable `return ERR`.
+
+# Tensions found while proving the generated Lean
+
+The tensions above came from writing the Zensin code. These came from proving that the
+generated Lean (`build/lean/Gen/ZlibInflate.lean`) matches the specification, in
+`proofs/ZlibInflate*.lean`. Proofs are written by AIs too, so their length counts as well.
+
+## 12. The order of a loop's captured variables isn't documented
+
+**What hurt.** Each `while` becomes `let rec __loop_k` whose first arguments are the locals
+the loop reads but doesn't assign. Their order has to be found with `#check`: `build`'s
+loop over the lengths takes `base n row`, `copy`'s loop takes `dist stop`, and `stored`'s
+takes `len src p`. A guessed order fails with an error far from its cause.
+
+**Relief.** Document the order (or generate named arguments), and emit an equation lemma
+for each loop step with the step's body already unfolded.
+
+## 13. Conditions become Prop-valued `if`s over `= true`
+
+**What hurt.** `if x < y` is generated as `if (x < y) = true then`, where `x < y` is a
+`Prop` coerced with `decide`. `rw` can't rewrite the condition (the `Decidable` instance
+depends on it), so every proof step that settles a test uses `simp only [fact,
+ite_True_eq_True, ite_False_eq_True, decide_true, Bool.false_eq_true, ...]`. Those lists
+are a large share of every proof's tokens.
+
+**Relief.** Generate `if decide (x < y) then` (or `bif`), or ship simp lemmas for the
+generated shapes with the generated file.
+
+## 14. Every cell is a `Word → Word` function
+
+**What hurt.** `mem out_len[1]` is a whole function, and a read is `m.out_len 0#64`. Each
+write is `{ m with out_len := fun i => if i == 0#64 then v else m.out_len i }`, so `simp`
+turns states into large nested record literals that won't match lemmas stated about the
+compact form. Several proofs restate a hypothesis with `replace h : ... := h` just to get
+a form that matches the goal again.
+
+**Relief.** One-cell `mem`s could become plain `Word` fields of the state. More generally,
+generate `@[simp]` lemmas `(m.set_x i v).x j = if j = i then v else m.x j` and keep
+`set_x` itself opaque.
+
+## 15. Nested calls get the caller's remaining fuel
+
+**What hurt.** The Lean model gives each loop a fuel budget, and a call inside a loop gets
+whatever is left. The final theorem has to pick a fuel large enough for the longest chain
+of nested loops (blocks, then symbols, then a copy). Every lemma carries a fuel hypothesis
+like `r.bits.length + 300 < fuel`, and the bound is threaded by hand through each call.
+
+**Relief.** A `decreasing` or `bound` annotation on `while`, giving the loop a measure,
+would let the generated Lean be structurally recursive and drop fuel from every theorem.
