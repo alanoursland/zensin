@@ -18,6 +18,7 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Tables.lean`](Tables.lean) | §3.2.5–3.2.7 | Length and distance ranges, the fixed codes, the order of code-length lengths |
 | [`Progress.lean`](Progress.lean) | | Decoding steps never add input, and some always read a bit: why the loops end |
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
+| [`Relation.lean`](Relation.lean) | §3.2.2–3.2.7 | The same format as rules over bits, with no loops or state: `Relation.Decodes` |
 | [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean) | §3.2.2 | Theorems: the Kraft check, prefix codes, and decoding a symbol |
 | [`Proofs/Lengths.lean`](Proofs/Lengths.lean) | §3.2.6–3.2.7 | Theorems: every code the decoder uses meets the prefix-code theorems' assumptions |
 | [`Proofs/WellFormedCodes.lean`](Proofs/WellFormedCodes.lean) | §3.2.2 | Theorem: the decoder reads every symbol with a well-formed code |
@@ -127,7 +128,7 @@ These are the facts every decoder proof builds on.
 
 To do:
 
-1. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
+1. **The relational form agrees with `inflate`.** [`Relation.lean`](Relation.lean) states what a valid stream is as rules over blocks and symbols, `Relation.Decodes history input output consumed`, meant to be read beside the RFC. So far two streams are proved to satisfy it, a stored block and §3.2.3's overlapping copy (`decodes_stored_example`, `decodes_overlap_example`). Still to prove: that `inflate` returns exactly what the rules allow, in both directions.
 2. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
 
 ## Running it
