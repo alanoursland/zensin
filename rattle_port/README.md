@@ -4,6 +4,8 @@ This folder holds Zensin translations of code from [Rattle](https://github.com/a
 
 Ported so far: exprc, Rattle's compiler from expressions to x86-64 Linux programs, and chunks, its parallel work on the chunks of a slice. See [the ported files table](#ported-files).
 
+Not ported: Rattle's zlib, because Zensin has its own clean-room zlib in `examples/zlib_inflate.zs`, written and proved without reading Rattle's or any other implementation. Rattle's rounding and ray_tracer examples need floating point, which Zensin does not have yet.
+
 ## Layout and licenses
 
 | Path | Contents | License |
