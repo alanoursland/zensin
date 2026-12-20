@@ -207,3 +207,44 @@ like `r.bits.length + 300 < fuel`, and the bound is threaded by hand through eac
 
 **Relief.** A `decreasing` or `bound` annotation on `while`, giving the loop a measure,
 would let the generated Lean be structurally recursive and drop fuel from every theorem.
+
+## 16. Every layer re-proves what it leaves alone
+
+**What hurt.** Nothing in the generated Lean says which cells a function writes. `blocks`
+never touches `out_start`, but to use that at the top, `Keeps`, `Keeps'`, `KeepsIO`,
+`SameIO` and `CodesAt` each grew an `out_start` field, and every lemma from `put` up to
+`blocks` had to carry it. Adding one fact about one cell touched six files. Each layer has
+its own frame record, because each layer leaves a slightly different set alone.
+
+**Relief.** The compiler knows which `mem`s a function writes, and could say so: a
+`writes` clause, checked by the compiler, or a generated lemma
+`f m ... = some (r, m') → m'.x = m.x` for every `mem` `x` that `f` and its callees never
+assign. Then frame conditions would cost nothing to state and nothing to prove.
+
+## 17. The tail of a function can't be named, so proofs of it are copied
+
+**What hurt.** `zlib_decompress` has two ways into the same tail: with a preset dictionary
+and without. The tail (decode the blocks, check the trailer, compare checksums) is about
+100 lines of proof. It could not be proved once as a lemma, because stating the lemma means
+writing out the generated `match` and the Prop-valued `if`s (tension 13), and what one writes
+elaborates to different matchers and `Decidable` instances from the generated code. So the
+proof was written once as a Python template and stamped out twice. `dynamic` and the codes
+loop had the same problem earlier.
+
+**Relief.** When a function has a long tail after a branch, the programmer would naturally
+split it into a helper function, and that helper is the lemma's subject. Zensin could make
+that cheap: a local `fn` or a labeled block that compiles to its own Lean definition.
+Separately, generating `if c then` instead of `if (c = true) = True then` would make the
+generated code restatable by hand.
+
+## 18. Two jobs that build the same program write to the same files
+
+**What hurt.** A differential fuzz run was using `build/zlib/zlib-inflate` while the unit
+test rebuilt it in place (`zensin build` writes `build/c/`, `build/lean/` and the test links
+into `build/zlib/`). The fuzz crashed partway. It was a collision between two of my jobs,
+not a decoder bug, but it looked like one until the cause was found, and the run had to be
+repeated (20,000 cases, no divergences).
+
+**Relief.** Let `zensin build` take an output directory, or build into a fresh directory and
+rename it into place, so a running binary is never overwritten. Tests could then build into
+a temporary directory of their own.
