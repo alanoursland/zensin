@@ -253,3 +253,28 @@ repeated (20,000 cases, no divergences).
 **Relief.** Let `zensin build` take an output directory, or build into a fresh directory and
 rename it into place, so a running binary is never overwritten. Tests could then build into
 a temporary directory of their own.
+
+## 19. The proofs and the verified C are about two different models
+
+**What hurt.** One checked AST goes down two paths. `EmitLean.lean` prints
+`Gen.ZlibInflate` as Lean text: fuel-bounded loops over a `MemState`. Every zlib proof is
+about that model. Separately, `lowerToModuleIR` builds a `ModuleIR`, and `compileModule`
+turns it into C. That step is verified: `compileStmt_simulation` and
+`verified_c_compilation_sound` relate `ModuleIR` under `CoreSemantics` to a C11 semantics in
+Lean.
+
+Nothing connects the two. No theorem says that a `Gen` function computes what its
+`ModuleIR` counterpart computes under `CoreSemantics`. The gate proves
+`Gen.ZlibInflate.ProofSuite`, not `ModuleVerified (lowerToModuleIR …)`, so the C theorem is
+never applied to this module. So the zlib theorems stop at the printed Lean model, and "the C
+matches the model" is trusted. The independent audit (finding 4) checked shifts, byte masking,
+bounds and fuel by hand and found no mismatch, but that is a review, not a proof.
+
+Trusted either way: the C printer (`renderCStmt`), how faithfully the Lean C semantics models
+real C11, and the C compiler.
+
+**Relief.** A theorem for each function: with enough fuel, the `Gen` function returns what
+executing the lowered `ModuleIR` function returns. Either prove `EmitLean` correct once, or
+have the compiler emit and prove the theorem for each module (translation validation), and
+have the gate check it like any obligation. Then the refinement proofs flow through the
+verified lowering down to the C syntax tree.
