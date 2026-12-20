@@ -133,4 +133,439 @@ theorem be32_spec {m : MemState} {inp : List UInt8} (hi : InputIs m inp) {p : Na
     w_or _ _ (Nat.or_lt_two_pow (Nat.or_lt_two_pow (by omega) (by omega)) (by omega)) (by omega),
     nat_or4 _ _ _ _ h1 h2 h3]
 
+/-! ## Bit fields -/
+
+theorem w_and_low (x k : Nat) (hx : x < 2 ^ 64) (hk : k < 64) :
+    w x &&& w (2 ^ k - 1) = w (x % 2 ^ k) := by
+  have hp : 2 ^ k ≤ 2 ^ 63 := Nat.pow_le_pow_right (by decide) (by omega)
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_and, w_toNat hx, w_toNat (by omega),
+    w_toNat (by have := Nat.mod_le x (2 ^ k); omega), Nat.and_two_pow_sub_one_eq_mod]
+
+theorem w_shr (q k : Nat) (hq : q < 2 ^ 64) (hk : k < 64) : w q >>> w k = w (q / 2 ^ k) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.ushiftRight_eq', BitVec.toNat_ushiftRight, w_toNat hq, w_toNat (by omega),
+    w_toNat (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hq), Nat.shiftRight_eq_div_pow]
+
+
+/-! ## The zlib stream -/
+
+/-- How the caller gives `zlib_decompress` the preset dictionary it knows: `have_dict` is 1,
+    `dict_n` is its length and the window holds it; or `have_dict` isn't 1 and there is none. -/
+def DictIs (m : MemState) (dict_n have_dict : Word) : Option (List UInt8) → Prop
+  | none => have_dict ≠ 1#64
+  | some d => have_dict = 1#64 ∧ dict_n = w d.length ∧ d.length ≤ 2 ^ 23 ∧ WinAt m 0 d
+
+/-- A result that isn't `OK`. -/
+def NonOK (V : Option (Word × MemState)) : Prop := ∃ c m', V = some (c, m') ∧ c ≠ OK
+
+/-- `zlib_decompress` agrees with `Deflate.Zlib.decompress`, up to the output cap: what the
+    specification accepts with output that fits, the code accepts, leaving that output in the
+    window after the `hl` bytes of history that copies may reach into; and it rejects everything
+    else. -/
+def ZAgr (dict? : Option (List UInt8)) (spec : Except Zlib.Error Decompressed)
+    (V : Option (Word × MemState)) : Prop :=
+  (∀ e, spec = .error e → NonOK V) ∧
+  (∀ d, spec = .ok d → ∃ hl, hl ≤ (dict?.getD []).length ∧
+    (hl + d.output.length ≤ 2 ^ 23 → ∃ m' o, V = some (OK, m') ∧ OutIs m' o ∧
+      o.toList.drop hl = d.output ∧ hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧
+      m'.consumed 0#64 = w d.consumed) ∧
+    (2 ^ 23 < hl + d.output.length → NonOK V))
+
+theorem zagr_of_error {dict? : Option (List UInt8)} {spec : Except Zlib.Error Decompressed}
+    {V : Option (Word × MemState)} (e : Zlib.Error) (hs : spec = .error e) (hV : NonOK V) :
+    ZAgr dict? spec V :=
+  ⟨fun _ _ => hV, fun d h => by rw [hs] at h; cases h⟩
+
+theorem zagr_nonok {dict? : Option (List UInt8)} {spec : Except Zlib.Error Decompressed}
+    {V : Option (Word × MemState)} (hV : NonOK V) (hl : Nat) (hle : hl ≤ (dict?.getD []).length)
+    (hbig : ∀ d, spec = .ok d → 2 ^ 23 < hl + d.output.length) : ZAgr dict? spec V :=
+  ⟨fun _ _ => hV, fun d h => ⟨hl, hle, fun hfit => absurd (hbig d h) (by omega), fun _ => hV⟩⟩
+
+theorem foldl_be_lt : ∀ (l : List UInt8) (a : Nat),
+    l.foldl (fun n b => n * 256 + b.toNat) a < (a + 1) * 256 ^ l.length
+  | [], a => by simp
+  | b :: l, a => by
+    have hb := UInt8.toNat_lt b
+    have ih := foldl_be_lt l (a * 256 + b.toNat)
+    have h1 : (a * 256 + b.toNat + 1) * 256 ^ l.length ≤ ((a + 1) * 256) * 256 ^ l.length :=
+      Nat.mul_le_mul_right _ (by omega)
+    simp only [List.foldl_cons, List.length_cons, Nat.pow_succ]
+    rw [Nat.mul_comm (256 ^ l.length) 256, ← Nat.mul_assoc]
+    omega
+
+theorem bigEndian_take4_lt (l : List UInt8) : bigEndian (l.take 4) < 2 ^ 32 := by
+  have h := foldl_be_lt (l.take 4) 0
+  have hp : 256 ^ (l.take 4).length ≤ 256 ^ 4 :=
+    Nat.pow_le_pow_right (by decide) (List.length_take_le 4 l)
+  unfold bigEndian; simp only [Nat.zero_add, Nat.one_mul] at h
+  have : (256 : Nat) ^ 4 = 2 ^ 32 := by decide
+  omega
+
+theorem adler32_lt (l : List UInt8) : adler32 l < 2 ^ 32 := by
+  have := foldl_adlerStep_lt l (1, 0) (by decide) (by decide)
+  simp only [adler32]; omega
+
+theorem bad_ne_OK : BAD ≠ OK := by decide
+
+theorem w_bne {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : (w a != w b) = (a != b) := by
+  by_cases h : a = b <;> simp [bne, w_beq ha hb, h]
+
+theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
+    {dict_n have_dict : Word} (hsmall : inp.length ≤ 2 ^ 20)
+    (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
+    (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
+    (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel) :
+    ZAgr dict? (decompress dict? inp) (zlib_decompress m (w inp.length) dict_n have_dict fuel) := by
+  unfold zlib_decompress decompress
+  rcases inp with _ | ⟨cmf, _ | ⟨flg, rest⟩⟩
+  · have : w 0 < 2#64 := by decide
+    simp only [List.length_nil, this, ite_True_eq_True]
+    exact zagr_of_error .truncated rfl ⟨_, _, rfl, bad_ne_OK⟩
+  · have : w 1 < 2#64 := by decide
+    simp only [List.length_singleton, this, ite_True_eq_True]
+    exact zagr_of_error .truncated rfl ⟨_, _, rfl, bad_ne_OK⟩
+  have hn : (cmf :: flg :: rest).length = rest.length + 2 := rfl
+  have hlen : rest.length + 2 ≤ 2 ^ 20 := hsmall
+  have h2 : ¬ (w (rest.length + 2) < 2#64) := by
+    rw [show (2#64) = w 2 from rfl, BitVec.lt_def, w_toNat (by omega), w_toNat (by omega)]; omega
+  simp only [hn, h2, ite_False_eq_True]
+  have hc0 : ((((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64).input 0#64 &&& 255#64 = w cmf.toNat :=
+    hbyte 0 (by simp)
+  have hf0 : ((((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64).input 1#64 &&& 255#64 = w flg.toNat :=
+    hbyte 1 (by simp)
+  have hc := UInt8.toNat_lt cmf
+  have hfl := UInt8.toNat_lt flg
+  have hI : InputIs ((((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64) (cmf :: flg :: rest) :=
+    ⟨hsmall, by simp [MemState.set_out_start, MemState.set_out_len, MemState.set_full,
+      MemState.set_in_len], hbyte⟩
+  have hOL : ((((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64).out_len 0#64 = 0#64 := by simp
+  have hOS : ((((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64).out_start 0#64 = 0#64 := by simp
+  have hWin : ((((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64).window = m.window := rfl
+  generalize (((m.set_in_len 0#64 (w (rest.length + 2))).set_full 0#64 0#64).set_out_len 0#64
+    0#64).set_out_start 0#64 0#64 = M0 at hc0 hf0 hI hOL hOS hWin ⊢
+  simp only [hc0, hf0]
+  have hhdr : (w cmf.toNat <<< 8#64 ||| w flg.toNat) % 31#64 =
+      w ((cmf.toNat * 256 + flg.toNat) % 31) := by
+    rw [show (8#64) = w 8 from rfl, w_shl _ _ (by decide), w_or_add _ _ 8 hfl (by omega),
+      show (31#64) = w 31 from rfl, w_mod _ _ (by omega) (by decide)]
+  have hcm : w cmf.toNat &&& 15#64 = w (cmf.toNat % 16) := w_and_low _ 4 (by omega) (by decide)
+  have hci : w cmf.toNat >>> 4#64 = w (cmf.toNat / 16) := w_shr _ 4 (by omega) (by decide)
+  have hfd : w flg.toNat >>> 5#64 &&& 1#64 = w (flg.toNat / 32 % 2) := by
+    rw [show (5#64) = w 5 from rfl, w_shr _ 5 (by omega) (by decide),
+      show (1#64) = w (2 ^ 1 - 1) from rfl, w_and_low _ 1 (by omega) (by decide)]
+  simp only [hhdr, hcm, hci, hfd]
+  by_cases h31 : (cmf.toNat * 256 + flg.toNat) % 31 ≠ 0
+  · have e1 : (w ((cmf.toNat * 256 + flg.toNat) % 31) != 0#64) = true := by
+      rw [show (0#64) = w 0 from rfl, w_bne (by omega) (by omega)]; simpa using h31
+    have e2 : ((cmf.toNat * 256 + flg.toNat) % 31 != 0) = true := by simpa using h31
+    simp only [e1, e2, ite_true]
+    exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+  have e1 : (w ((cmf.toNat * 256 + flg.toNat) % 31) != 0#64) = false := by
+    rw [show (0#64) = w 0 from rfl, w_bne (by omega) (by omega)]; simpa using h31
+  have e2 : ((cmf.toNat * 256 + flg.toNat) % 31 != 0) = false := by simpa using h31
+  simp only [e1, e2, Bool.false_eq_true, ite_false]
+  by_cases h8 : cmf.toNat % 16 ≠ 8
+  · have e1 : (w (cmf.toNat % 16) != 8#64) = true := by
+      rw [show (8#64) = w 8 from rfl, w_bne (by omega) (by omega)]; simpa using h8
+    have e2 : (cmf.toNat % 16 != 8) = true := by simpa using h8
+    simp only [e1, e2, ite_true]
+    exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+  have e3 : (w (cmf.toNat % 16) != 8#64) = false := by
+    rw [show (8#64) = w 8 from rfl, w_bne (by omega) (by omega)]; simpa using h8
+  have e4 : (cmf.toNat % 16 != 8) = false := by simpa using h8
+  simp only [e3, e4, Bool.false_eq_true, ite_false]
+  by_cases h7 : cmf.toNat / 16 > 7
+  · have e5 : (7#64 < w (cmf.toNat / 16)) := (w_lt_iff (a := 7) (by omega) (by omega)).mpr h7
+    simp only [e5, h7, ite_True_eq_True, ite_true]
+    exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+  have e5 : ¬ (7#64 < w (cmf.toNat / 16)) := fun h => h7 ((w_lt_iff (a := 7) (by omega) (by omega)).mp h)
+  simp only [e5, h7, ite_False_eq_True, ite_false]
+  by_cases hfd1 : flg.toNat / 32 % 2 = 1
+  · have hb1 : (w (flg.toNat / 32 % 2) == 1#64) = true := by
+      rw [show (1#64) = w 1 from rfl, w_beq (by omega) (by omega)]; simp [hfd1]
+    have hs1 : (flg.toNat / 32 % 2 == 1) = true := by simp [hfd1]
+    simp only [hb1, hs1, ite_true]
+    by_cases hsh : rest.length < 4
+    · have e6 : w (rest.length + 2) < 6#64 := (w_lt_iff (b := 6) (by omega) (by omega)).mpr (by omega)
+      simp only [e6, ite_True_eq_True]
+      rw [show presetDictionary dict? true rest = .error .truncated by simp [presetDictionary, hsh]]
+      exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+    have e6 : ¬ (w (rest.length + 2) < 6#64) := fun h =>
+      hsh (by have := (w_lt_iff (b := 6) (by omega) (by omega)).mp h; omega)
+    simp only [e6, ite_False_eq_True]
+    cases dict? with
+    | none =>
+      have e7 : (have_dict != 1#64) = true := by simpa [bne, DictIs] using hd
+      simp only [e7, ite_true]
+      rw [show presetDictionary none true rest = .error .needDictionary by simp [presetDictionary, hsh]]
+      exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+    | some D =>
+      obtain ⟨rfl, rfl, hDl, hW⟩ := hd
+      simp only [bne_self_eq_false, Bool.false_eq_true, ite_false]
+      have hB : be32 M0 2#64 = some (w (bigEndian (rest.take 4)), M0) :=
+        be32_spec hI (p := 2) (by simp only [List.length_cons]; omega)
+      have hW0 : WinAt M0 0 D := fun k hk => hWin ▸ hW k hk
+      have hA : adler M0 0#64 (w D.length) fuel = some (w (adler32 D), M0) := by
+        have := adler_spec hW0 (by omega) (fuel := fuel) (by omega)
+        rw [Nat.zero_add] at this; exact this
+      simp only [hB, hA]
+      rw [w_bne (by have := bigEndian_take4_lt rest; omega) (by have := adler32_lt D; omega)]
+      by_cases hdk : bigEndian (rest.take 4) = adler32 D
+      · simp only [hdk, bne_self_eq_false, Bool.false_eq_true, ite_false]
+        rw [show presetDictionary (some D) true rest = .ok (D, rest.drop 4) by
+          simp [presetDictionary, hsh, hdk]]
+        dsimp only
+        have hIM : InputIs ((M0.set_out_len 0#64 (w D.length)).set_out_start 0#64 (w D.length))
+            (cmf :: flg :: rest) := hI.of_eq rfl rfl
+        have hOM : OutIs ((M0.set_out_len 0#64 (w D.length)).set_out_start 0#64 (w D.length))
+            D.toArray := by
+          refine ⟨by simp [MemState.set_out_start, MemState.set_out_len], by simp; omega, ?_⟩
+          intro i hi
+          show M0.window (w i) = _
+          have := hW i (by simpa using hi)
+          rw [Nat.zero_add] at this
+          rw [hWin, this]; simp
+        have hSM : ((M0.set_out_len 0#64 (w D.length)).set_out_start 0#64 (w D.length)).out_start
+            0#64 = w D.length := by simp [MemState.set_out_start]
+        have hHL : D.length ≤ ((some D).getD []).length := Nat.le_refl _
+        have hR : Reading (((M0.set_out_len 0#64 (w D.length)).set_out_start 0#64 (w D.length)).set_bitpos 0#64 (w (8 * 6))) (cmf :: flg :: rest) (8 * 6)
+            ⟨bitsOf (List.drop 4 rest), 0⟩ :=
+          ⟨hIM.of_eq rfl rfl, by rw [Nat.add_zero, drop_bitsOf]; rfl, by simp [MemState.set_bitpos],
+            by simp only [List.length_cons]; omega⟩
+        have hbl : (bitsOf (List.drop 4 rest)).length + 70000 < fuel := by
+          rw [length_bitsOf]; simp only [List.length_cons] at hf; (try simp only [List.length_drop]); omega
+        obtain ⟨hok, herr⟩ := blocks_spec (base := 8 * 6) (by omega) hR hOM (fuel := fuel) hbl
+        rw [show (6#64) * 8#64 = w (8 * 6) from rfl]
+        unfold inflateAfter
+        cases hb : Deflate.blocks huffman (D).toArray ⟨bitsOf (List.drop 4 rest), 0⟩ with
+        | error e =>
+          obtain ⟨m', hm'⟩ := herr e hb
+          obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
+          simp only [hm', beq_self_eq_true, ite_true, hc]
+          exact zagr_of_error _ rfl ⟨c, m', rfl, hne⟩
+        | ok p =>
+          obtain ⟨o, r'⟩ := p
+          have hgrow : (D).toArray.size ≤ o.size := blocks_grows _ _ _ o r' (Nat.le_refl _) hb
+          simp only [List.size_toArray] at hgrow
+          dsimp only
+          by_cases hfit : o.size ≤ 2 ^ 23
+          · obtain ⟨m', hm', hR', hO', hS'⟩ := (hok o r' hb).1 hfit
+            have hpos := hR'.pos
+            have hle := hR'.le
+            simp only [hm', ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true, ite_false, hpos,
+              show (7#64) = w 7 from rfl, w_add]
+            rw [w_shr3 _ (by omega), show (8 * 6 + r'.pos + 7) / 8 = 6 + (r'.pos + 7) / 8 by omega]
+            have hdrop : List.drop ((r'.pos + 7) / 8) (List.drop 4 rest) =
+                List.drop (6 + (r'.pos + 7) / 8) (cmf :: flg :: rest) := by rw [← List.drop_drop]; rfl
+            have hL : 6 + (r'.pos + 7) / 8 ≤ rest.length + 2 := by
+              simp only [List.length_cons] at hle; omega
+            have hdl : (List.drop (6 + (r'.pos + 7) / 8) (cmf :: flg :: rest)).length =
+                rest.length + 2 - (6 + (r'.pos + 7) / 8) := by simp
+            have hnlt : ¬ (w (rest.length + 2) < w (6 + (r'.pos + 7) / 8)) := by
+              rw [w_lt_iff (by omega) (by omega)]; omega
+            have hlt4 : (w (rest.length + 2 - (6 + (r'.pos + 7) / 8)) < w 4) ↔
+                (rest.length + 2 - (6 + (r'.pos + 7) / 8) < 4) := w_lt_iff (by omega) (by omega)
+            rw [hdrop, hdl, show (4#64) = w 4 from rfl, w_sub (by omega) hL]
+            simp only [hnlt, hlt4, decide_false, Bool.false_or]
+            by_cases htr : rest.length + 2 - (6 + (r'.pos + 7) / 8) < 4
+            · simp only [htr, decide_true, ite_true]
+              exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+            · simp only [htr, decide_false, Bool.false_eq_true, ite_false]
+              have hnc : ¬ (OUT_CAP < m'.out_len 0#64) := by
+                rw [hO'.len, show OUT_CAP = w (2 ^ 23) from rfl, w_lt_iff (by omega) (by omega)]; omega
+              simp only [hnc, ite_False_eq_True]
+              rw [be32_spec hR'.input (p := 6 + (r'.pos + 7) / 8) (by simp only [List.length_cons]; omega)]
+              dsimp only
+              have hwin : WinAt m' (D).length (o.toList.drop (D).length) := by
+                intro k hk
+                simp only [List.length_drop, Array.length_toList] at hk
+                rw [List.getElem_drop, Array.getElem_toList]
+                exact hO'.win _ (by omega)
+              have hsz : (D).length + (o.toList.drop (D).length).length = o.size := by
+                simp only [List.length_drop, Array.length_toList]; omega
+              rw [hS', hSM, hO'.len, ← hsz, adler_spec hwin (by omega) (by omega)]
+              dsimp only
+              rw [w_bne (by have := bigEndian_take4_lt (List.drop (6 + (r'.pos + 7) / 8) (cmf :: flg :: rest)); omega)
+                (by have := adler32_lt (o.toList.drop (D).length); omega)]
+              by_cases hck : bigEndian (List.take 4 (List.drop (6 + (r'.pos + 7) / 8) (cmf :: flg :: rest))) =
+                  adler32 (o.toList.drop (D).length)
+              · simp only [hck, bne_self_eq_false, Bool.false_eq_true, ite_false]
+                refine ⟨fun e h => (nomatch h), fun d h => ?_⟩
+                cases h
+                refine ⟨(D).length, hHL, fun _ => ⟨_, o, rfl, hO'.of_eq rfl rfl, rfl, by omega,
+                  ?_, ?_⟩, fun hbig => absurd hbig (by rw [hsz]; omega)⟩
+                · show m'.out_start 0#64 = _
+                  rw [hS', hSM]
+                · simp only [MemState.set_consumed, beq_self_eq_true, ite_true, w_add]
+                  congr 1
+                  (try simp only [List.length_drop])
+                  omega
+              · have hne : (bigEndian (List.take 4 (List.drop (6 + (r'.pos + 7) / 8) (cmf :: flg :: rest))) !=
+                    adler32 (o.toList.drop (D).length)) = true := by simpa [bne] using hck
+                simp only [hne, ite_true]
+                exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+          · obtain ⟨m', hm'⟩ := (hok o r' hb).2 (by omega)
+            obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
+            simp only [hm', beq_self_eq_true, ite_true, hc]
+            refine zagr_nonok ⟨c, m', rfl, hne⟩ (D).length hHL ?_
+            intro d h
+            split at h
+            · cases h
+            · split at h
+              · cases h
+              · cases h; simp only [List.length_drop, Array.length_toList]; omega
+      · have hne : (bigEndian (rest.take 4) != adler32 D) = true := by simpa [bne] using hdk
+        simp only [hne, ite_true]
+        rw [show presetDictionary (some D) true rest = .error .wrongDictionary by
+          simp [presetDictionary, hsh, hdk]]
+        exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+  · have hb1 : (w (flg.toNat / 32 % 2) == 1#64) = false := by
+      rw [show (1#64) = w 1 from rfl, w_beq (by omega) (by omega)]; simp [hfd1]
+    have hs1 : (flg.toNat / 32 % 2 == 1) = false := by simp [hfd1]
+    simp only [hb1, hs1, Bool.false_eq_true, ite_false]
+    rw [show presetDictionary dict? false rest = .ok ([], rest) from rfl]
+    dsimp only
+    have hIM : InputIs M0 (cmf :: flg :: rest) := hI
+    have hOM : OutIs M0 ([] : List UInt8).toArray :=
+      ⟨by rw [hOL]; rfl, by simp, fun i h => absurd h (by simp)⟩
+    have hSM : M0.out_start 0#64 = w ([] : List UInt8).length := hOS
+    have hHL : ([] : List UInt8).length ≤ (dict?.getD []).length := Nat.zero_le _
+    have hR : Reading ((M0).set_bitpos 0#64 (w (8 * 2))) (cmf :: flg :: rest) (8 * 2)
+        ⟨bitsOf (rest), 0⟩ :=
+      ⟨hIM.of_eq rfl rfl, by rw [Nat.add_zero, drop_bitsOf]; rfl, by simp [MemState.set_bitpos],
+        by simp only [List.length_cons]; omega⟩
+    have hbl : (bitsOf (rest)).length + 70000 < fuel := by
+      rw [length_bitsOf]; simp only [List.length_cons] at hf; (try simp only [List.length_drop]); omega
+    obtain ⟨hok, herr⟩ := blocks_spec (base := 8 * 2) (by omega) hR hOM (fuel := fuel) hbl
+    rw [show (2#64) * 8#64 = w (8 * 2) from rfl]
+    unfold inflateAfter
+    cases hb : Deflate.blocks huffman (([] : List UInt8)).toArray ⟨bitsOf (rest), 0⟩ with
+    | error e =>
+      obtain ⟨m', hm'⟩ := herr e hb
+      obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
+      simp only [hm', beq_self_eq_true, ite_true, hc]
+      exact zagr_of_error _ rfl ⟨c, m', rfl, hne⟩
+    | ok p =>
+      obtain ⟨o, r'⟩ := p
+      have hgrow : (([] : List UInt8)).toArray.size ≤ o.size := blocks_grows _ _ _ o r' (Nat.le_refl _) hb
+      simp only [List.size_toArray] at hgrow
+      dsimp only
+      by_cases hfit : o.size ≤ 2 ^ 23
+      · obtain ⟨m', hm', hR', hO', hS'⟩ := (hok o r' hb).1 hfit
+        have hpos := hR'.pos
+        have hle := hR'.le
+        simp only [hm', ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true, ite_false, hpos,
+          show (7#64) = w 7 from rfl, w_add]
+        rw [w_shr3 _ (by omega), show (8 * 2 + r'.pos + 7) / 8 = 2 + (r'.pos + 7) / 8 by omega]
+        have hdrop : List.drop ((r'.pos + 7) / 8) (rest) =
+            List.drop (2 + (r'.pos + 7) / 8) (cmf :: flg :: rest) := by rw [← List.drop_drop]; rfl
+        have hL : 2 + (r'.pos + 7) / 8 ≤ rest.length + 2 := by
+          simp only [List.length_cons] at hle; omega
+        have hdl : (List.drop (2 + (r'.pos + 7) / 8) (cmf :: flg :: rest)).length =
+            rest.length + 2 - (2 + (r'.pos + 7) / 8) := by simp
+        have hnlt : ¬ (w (rest.length + 2) < w (2 + (r'.pos + 7) / 8)) := by
+          rw [w_lt_iff (by omega) (by omega)]; omega
+        have hlt4 : (w (rest.length + 2 - (2 + (r'.pos + 7) / 8)) < w 4) ↔
+            (rest.length + 2 - (2 + (r'.pos + 7) / 8) < 4) := w_lt_iff (by omega) (by omega)
+        rw [hdrop, hdl, show (4#64) = w 4 from rfl, w_sub (by omega) hL]
+        simp only [hnlt, hlt4, decide_false, Bool.false_or]
+        by_cases htr : rest.length + 2 - (2 + (r'.pos + 7) / 8) < 4
+        · simp only [htr, decide_true, ite_true]
+          exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+        · simp only [htr, decide_false, Bool.false_eq_true, ite_false]
+          have hnc : ¬ (OUT_CAP < m'.out_len 0#64) := by
+            rw [hO'.len, show OUT_CAP = w (2 ^ 23) from rfl, w_lt_iff (by omega) (by omega)]; omega
+          simp only [hnc, ite_False_eq_True]
+          rw [be32_spec hR'.input (p := 2 + (r'.pos + 7) / 8) (by simp only [List.length_cons]; omega)]
+          dsimp only
+          have hwin : WinAt m' (([] : List UInt8)).length (o.toList.drop (([] : List UInt8)).length) := by
+            intro k hk
+            simp only [List.length_drop, Array.length_toList] at hk
+            rw [List.getElem_drop, Array.getElem_toList]
+            exact hO'.win _ (by omega)
+          have hsz : (([] : List UInt8)).length + (o.toList.drop (([] : List UInt8)).length).length = o.size := by
+            simp only [List.length_drop, Array.length_toList]; omega
+          rw [hS', hSM, hO'.len, ← hsz, adler_spec hwin (by omega) (by omega)]
+          dsimp only
+          rw [w_bne (by have := bigEndian_take4_lt (List.drop (2 + (r'.pos + 7) / 8) (cmf :: flg :: rest)); omega)
+            (by have := adler32_lt (o.toList.drop (([] : List UInt8)).length); omega)]
+          by_cases hck : bigEndian (List.take 4 (List.drop (2 + (r'.pos + 7) / 8) (cmf :: flg :: rest))) =
+              adler32 (o.toList.drop (([] : List UInt8)).length)
+          · simp only [hck, bne_self_eq_false, Bool.false_eq_true, ite_false]
+            refine ⟨fun e h => (nomatch h), fun d h => ?_⟩
+            cases h
+            refine ⟨(([] : List UInt8)).length, hHL, fun _ => ⟨_, o, rfl, hO'.of_eq rfl rfl, rfl, by omega,
+              ?_, ?_⟩, fun hbig => absurd hbig (by rw [hsz]; omega)⟩
+            · show m'.out_start 0#64 = _
+              rw [hS', hSM]
+            · simp only [MemState.set_consumed, beq_self_eq_true, ite_true, w_add]
+              congr 1
+              (try simp only [List.length_drop])
+              omega
+          · have hne : (bigEndian (List.take 4 (List.drop (2 + (r'.pos + 7) / 8) (cmf :: flg :: rest))) !=
+                adler32 (o.toList.drop (([] : List UInt8)).length)) = true := by simpa [bne] using hck
+            simp only [hne, ite_true]
+            exact zagr_of_error _ rfl ⟨_, _, rfl, bad_ne_OK⟩
+      · obtain ⟨m', hm'⟩ := (hok o r' hb).2 (by omega)
+        obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
+        simp only [hm', beq_self_eq_true, ite_true, hc]
+        refine zagr_nonok ⟨c, m', rfl, hne⟩ (([] : List UInt8)).length hHL ?_
+        intro d h
+        split at h
+        · cases h
+        · split at h
+          · cases h
+          · cases h; simp only [List.length_drop, Array.length_toList]; omega
+
+/-- What `zlib_decompress` reports as decompressed is what the specification decompresses:
+    an `OK` result is always right. The output is the window from `out_start` to `out_len`. -/
+theorem zlib_decompress_sound {m m' : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
+    {dict_n have_dict : Word} (hsmall : inp.length ≤ 2 ^ 20)
+    (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
+    (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
+    (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel)
+    (h : zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m')) :
+    ∃ d, decompress dict? inp = .ok d ∧ ∃ hl o, OutIs m' o ∧ o.toList.drop hl = d.output ∧
+      hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧ m'.consumed 0#64 = w d.consumed := by
+  obtain ⟨herr, hok⟩ := zlib_agr hsmall hbyte hd hf
+  cases hs : decompress dict? inp with
+  | error e =>
+    obtain ⟨c, m'', hc, hne⟩ := herr e hs
+    rw [h] at hc; cases hc; exact absurd rfl hne
+  | ok d =>
+    obtain ⟨hl, -, hfit, hbig⟩ := hok d hs
+    by_cases hd' : hl + d.output.length ≤ 2 ^ 23
+    · obtain ⟨m'', o, hc, hO, hout, hle, hS, hC⟩ := hfit hd'
+      rw [h] at hc; cases hc
+      exact ⟨d, rfl, hl, o, hO, hout, hle, hS, hC⟩
+    · obtain ⟨c, m'', hc, hne⟩ := hbig (by omega)
+      rw [h] at hc; cases hc; exact absurd rfl hne
+
+/-- What the specification decompresses, `zlib_decompress` decompresses, when the output and
+    the dictionary fit in the window together. -/
+theorem zlib_decompress_complete {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
+    {dict_n have_dict : Word} (hsmall : inp.length ≤ 2 ^ 20)
+    (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
+    (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
+    (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel) {d : Decompressed}
+    (hs : decompress dict? inp = .ok d)
+    (hfit : (dict?.getD []).length + d.output.length ≤ 2 ^ 23) :
+    ∃ m' hl o, zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m') ∧
+      OutIs m' o ∧ o.toList.drop hl = d.output ∧ hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧
+      m'.consumed 0#64 = w d.consumed := by
+  obtain ⟨hl, hle, hok, -⟩ := (zlib_agr hsmall hbyte hd hf).2 d hs
+  obtain ⟨m', o, hc, hO, hout, hlo, hS, hC⟩ := hok (by omega)
+  exact ⟨m', hl, o, hc, hO, hout, hlo, hS, hC⟩
+
+/-- What the specification rejects, `zlib_decompress` rejects. -/
+theorem zlib_decompress_rejects {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
+    {dict_n have_dict : Word} (hsmall : inp.length ≤ 2 ^ 20)
+    (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
+    (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
+    (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel) {e : Zlib.Error}
+    (hs : decompress dict? inp = .error e) :
+    ∃ c m', zlib_decompress m (w inp.length) dict_n have_dict fuel = some (c, m') ∧ c ≠ OK :=
+  (zlib_agr hsmall hbyte hd hf).1 e hs
+
 end Proofs.ZlibInflate
