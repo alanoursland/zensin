@@ -34,21 +34,22 @@ theorem inflate_raw_correct {m : MemState} {inp : List UInt8} (hsmall : inp.leng
     {fuel : Nat} (hf : 8 * inp.length + 70000 < fuel) :
     (∀ d, Deflate.inflate inp = .ok d → d.output.length ≤ 2 ^ 23 →
       ∃ m', inflate_raw m (w inp.length) fuel = some (OK, m') ∧ OutIs m' d.output.toArray ∧
-        m'.consumed 0#64 = w d.consumed) ∧
+        m'.out_start 0#64 = 0#64 ∧ m'.consumed 0#64 = w d.consumed) ∧
     (∀ d, Deflate.inflate inp = .ok d → 2 ^ 23 < d.output.length →
       ∃ c m', inflate_raw m (w inp.length) fuel = some (c, m') ∧ c ≠ OK) ∧
     (∀ e, Deflate.inflate inp = .error e →
       ∃ c m', inflate_raw m (w inp.length) fuel = some (c, m') ∧ c ≠ OK) :=
   inflate_raw_spec hsmall hbyte hf
 
-/-- Raw DEFLATE: an `OK` from `inflate_raw` is always right. -/
+/-- Raw DEFLATE: an `OK` from `inflate_raw` is always right. The output is the window from
+    `out_start`, which is 0, to `out_len`. -/
 theorem inflate_raw_ok_is_right {m m' : MemState} {inp : List UInt8}
     (hsmall : inp.length ≤ 2 ^ 20)
     (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
     {fuel : Nat} (hf : 8 * inp.length + 70000 < fuel)
     (h : inflate_raw m (w inp.length) fuel = some (OK, m')) :
     ∃ d, Deflate.inflate inp = .ok d ∧ OutIs m' d.output.toArray ∧
-      m'.consumed 0#64 = w d.consumed :=
+      m'.out_start 0#64 = 0#64 ∧ m'.consumed 0#64 = w d.consumed :=
   inflate_raw_sound hsmall hbyte hf h
 
 /-- zlib (RFC 1950): an `OK` from `zlib_decompress` is always right. The output is the
@@ -59,21 +60,23 @@ theorem zlib_ok_is_right {m m' : MemState} {inp : List UInt8} {dict? : Option (L
     (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
     (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel)
     (h : zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m')) :
-    ∃ d, decompress dict? inp = .ok d ∧ ∃ hl o, OutIs m' o ∧ o.toList.drop hl = d.output ∧
-      hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧ m'.consumed 0#64 = w d.consumed :=
+    ∃ d, decompress dict? inp = .ok d ∧ ∃ o, OutIs m' o ∧
+      o.toList.drop (historyLength dict? inp) = d.output ∧ historyLength dict? inp ≤ o.size ∧
+      m'.out_start 0#64 = w (historyLength dict? inp) ∧ m'.consumed 0#64 = w d.consumed :=
   zlib_decompress_sound hsmall hbyte hd hf h
 
 /-- zlib: what the specification decompresses, `zlib_decompress` decompresses, when the
-    output and the dictionary fit in the window together. -/
+    output fits in the window after the history: the dictionary if FDICT is set, else none. -/
 theorem zlib_accepts_what_spec_accepts {m : MemState} {inp : List UInt8}
     {dict? : Option (List UInt8)} {dict_n have_dict : Word} (hsmall : inp.length ≤ 2 ^ 20)
     (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
     (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
     (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel) {d : Decompressed}
     (hs : decompress dict? inp = .ok d)
-    (hfit : (dict?.getD []).length + d.output.length ≤ 2 ^ 23) :
-    ∃ m' hl o, zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m') ∧
-      OutIs m' o ∧ o.toList.drop hl = d.output ∧ hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧
+    (hfit : historyLength dict? inp + d.output.length ≤ 2 ^ 23) :
+    ∃ m' o, zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m') ∧
+      OutIs m' o ∧ o.toList.drop (historyLength dict? inp) = d.output ∧
+      historyLength dict? inp ≤ o.size ∧ m'.out_start 0#64 = w (historyLength dict? inp) ∧
       m'.consumed 0#64 = w d.consumed :=
   zlib_decompress_complete hsmall hbyte hd hf hs hfit
 

@@ -163,24 +163,30 @@ def NonOK (V : Option (Word × MemState)) : Prop := ∃ c m', V = some (c, m') �
     specification accepts with output that fits, the code accepts, leaving that output in the
     window after the `hl` bytes of history that copies may reach into; and it rejects everything
     else. -/
-def ZAgr (dict? : Option (List UInt8)) (spec : Except Zlib.Error Decompressed)
+def ZAgr (hl : Nat) (spec : Except Zlib.Error Decompressed)
     (V : Option (Word × MemState)) : Prop :=
   (∀ e, spec = .error e → NonOK V) ∧
-  (∀ d, spec = .ok d → ∃ hl, hl ≤ (dict?.getD []).length ∧
+  (∀ d, spec = .ok d →
     (hl + d.output.length ≤ 2 ^ 23 → ∃ m' o, V = some (OK, m') ∧ OutIs m' o ∧
       o.toList.drop hl = d.output ∧ hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧
       m'.consumed 0#64 = w d.consumed) ∧
     (2 ^ 23 < hl + d.output.length → NonOK V))
 
-theorem zagr_of_error {dict? : Option (List UInt8)} {spec : Except Zlib.Error Decompressed}
+theorem zagr_of_error {hl : Nat} {spec : Except Zlib.Error Decompressed}
     {V : Option (Word × MemState)} (e : Zlib.Error) (hs : spec = .error e) (hV : NonOK V) :
-    ZAgr dict? spec V :=
+    ZAgr hl spec V :=
   ⟨fun _ _ => hV, fun d h => by rw [hs] at h; cases h⟩
 
-theorem zagr_nonok {dict? : Option (List UInt8)} {spec : Except Zlib.Error Decompressed}
-    {V : Option (Word × MemState)} (hV : NonOK V) (hl : Nat) (hle : hl ≤ (dict?.getD []).length)
-    (hbig : ∀ d, spec = .ok d → 2 ^ 23 < hl + d.output.length) : ZAgr dict? spec V :=
-  ⟨fun _ _ => hV, fun d h => ⟨hl, hle, fun hfit => absurd (hbig d h) (by omega), fun _ => hV⟩⟩
+theorem zagr_nonok {spec : Except Zlib.Error Decompressed}
+    {V : Option (Word × MemState)} (hV : NonOK V) (hl : Nat)
+    (hbig : ∀ d, spec = .ok d → 2 ^ 23 < hl + d.output.length) : ZAgr hl spec V :=
+  ⟨fun _ _ => hV, fun d h => ⟨fun hfit => absurd (hbig d h) (by omega), fun _ => hV⟩⟩
+
+/-- How many bytes of history come before the output: the preset dictionary's, when FDICT
+    is set, and none otherwise. -/
+def historyLength (dict? : Option (List UInt8)) : List UInt8 → Nat
+  | _ :: flg :: _ => if flg.toNat / 32 % 2 = 1 then (dict?.getD []).length else 0
+  | _ => 0
 
 theorem foldl_be_lt : ∀ (l : List UInt8) (a : Nat),
     l.foldl (fun n b => n * 256 + b.toNat) a < (a + 1) * 256 ^ l.length
@@ -216,7 +222,7 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
     (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
     (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
     (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel) :
-    ZAgr dict? (decompress dict? inp) (zlib_decompress m (w inp.length) dict_n have_dict fuel) := by
+    ZAgr (historyLength dict? inp) (decompress dict? inp) (zlib_decompress m (w inp.length) dict_n have_dict fuel) := by
   unfold zlib_decompress decompress
   rcases inp with _ | ⟨cmf, _ | ⟨flg, rest⟩⟩
   · have : w 0 < 2#64 := by decide
@@ -328,7 +334,9 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
           rw [hWin, this]; simp
         have hSM : ((M0.set_out_len 0#64 (w D.length)).set_out_start 0#64 (w D.length)).out_start
             0#64 = w D.length := by simp [MemState.set_out_start]
-        have hHL : D.length ≤ ((some D).getD []).length := Nat.le_refl _
+        have hH : historyLength (some D) (cmf :: flg :: rest) = D.length := by
+          simp [historyLength, hfd1]
+        rw [hH]
         have hR : Reading (((M0.set_out_len 0#64 (w D.length)).set_out_start 0#64 (w D.length)).set_bitpos 0#64 (w (8 * 6))) (cmf :: flg :: rest) (8 * 6)
             ⟨bitsOf (List.drop 4 rest), 0⟩ :=
           ⟨hIM.of_eq rfl rfl, by rw [Nat.add_zero, drop_bitsOf]; rfl, by simp [MemState.set_bitpos],
@@ -393,7 +401,7 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
               · simp only [hck, bne_self_eq_false, Bool.false_eq_true, ite_false]
                 refine ⟨fun e h => (nomatch h), fun d h => ?_⟩
                 cases h
-                refine ⟨(D).length, hHL, fun _ => ⟨_, o, rfl, hO'.of_eq rfl rfl, rfl, by omega,
+                refine ⟨fun _ => ⟨_, o, rfl, hO'.of_eq rfl rfl, rfl, by omega,
                   ?_, ?_⟩, fun hbig => absurd hbig (by rw [hsz]; omega)⟩
                 · show m'.out_start 0#64 = _
                   rw [hS', hSM]
@@ -408,7 +416,7 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
           · obtain ⟨m', hm'⟩ := (hok o r' hb).2 (by omega)
             obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
             simp only [hm', beq_self_eq_true, ite_true, hc]
-            refine zagr_nonok ⟨c, m', rfl, hne⟩ (D).length hHL ?_
+            refine zagr_nonok ⟨c, m', rfl, hne⟩ (D).length ?_
             intro d h
             split at h
             · cases h
@@ -430,7 +438,9 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
     have hOM : OutIs M0 ([] : List UInt8).toArray :=
       ⟨by rw [hOL]; rfl, by simp, fun i h => absurd h (by simp)⟩
     have hSM : M0.out_start 0#64 = w ([] : List UInt8).length := hOS
-    have hHL : ([] : List UInt8).length ≤ (dict?.getD []).length := Nat.zero_le _
+    have hH : historyLength dict? (cmf :: flg :: rest) = ([] : List UInt8).length := by
+      simp [historyLength, hfd1]
+    rw [hH]
     have hR : Reading ((M0).set_bitpos 0#64 (w (8 * 2))) (cmf :: flg :: rest) (8 * 2)
         ⟨bitsOf (rest), 0⟩ :=
       ⟨hIM.of_eq rfl rfl, by rw [Nat.add_zero, drop_bitsOf]; rfl, by simp [MemState.set_bitpos],
@@ -495,7 +505,7 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
           · simp only [hck, bne_self_eq_false, Bool.false_eq_true, ite_false]
             refine ⟨fun e h => (nomatch h), fun d h => ?_⟩
             cases h
-            refine ⟨(([] : List UInt8)).length, hHL, fun _ => ⟨_, o, rfl, hO'.of_eq rfl rfl, rfl, by omega,
+            refine ⟨fun _ => ⟨_, o, rfl, hO'.of_eq rfl rfl, rfl, by omega,
               ?_, ?_⟩, fun hbig => absurd hbig (by rw [hsz]; omega)⟩
             · show m'.out_start 0#64 = _
               rw [hS', hSM]
@@ -510,7 +520,7 @@ theorem zlib_agr {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
       · obtain ⟨m', hm'⟩ := (hok o r' hb).2 (by omega)
         obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
         simp only [hm', beq_self_eq_true, ite_true, hc]
-        refine zagr_nonok ⟨c, m', rfl, hne⟩ (([] : List UInt8)).length hHL ?_
+        refine zagr_nonok ⟨c, m', rfl, hne⟩ (([] : List UInt8)).length ?_
         intro d h
         split at h
         · cases h
@@ -526,37 +536,37 @@ theorem zlib_decompress_sound {m m' : MemState} {inp : List UInt8} {dict? : Opti
     (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
     (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel)
     (h : zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m')) :
-    ∃ d, decompress dict? inp = .ok d ∧ ∃ hl o, OutIs m' o ∧ o.toList.drop hl = d.output ∧
-      hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧ m'.consumed 0#64 = w d.consumed := by
+    ∃ d, decompress dict? inp = .ok d ∧ ∃ o, OutIs m' o ∧
+      o.toList.drop (historyLength dict? inp) = d.output ∧ historyLength dict? inp ≤ o.size ∧
+      m'.out_start 0#64 = w (historyLength dict? inp) ∧ m'.consumed 0#64 = w d.consumed := by
   obtain ⟨herr, hok⟩ := zlib_agr hsmall hbyte hd hf
   cases hs : decompress dict? inp with
   | error e =>
     obtain ⟨c, m'', hc, hne⟩ := herr e hs
     rw [h] at hc; cases hc; exact absurd rfl hne
   | ok d =>
-    obtain ⟨hl, -, hfit, hbig⟩ := hok d hs
-    by_cases hd' : hl + d.output.length ≤ 2 ^ 23
+    obtain ⟨hfit, hbig⟩ := hok d hs
+    by_cases hd' : historyLength dict? inp + d.output.length ≤ 2 ^ 23
     · obtain ⟨m'', o, hc, hO, hout, hle, hS, hC⟩ := hfit hd'
       rw [h] at hc; cases hc
-      exact ⟨d, rfl, hl, o, hO, hout, hle, hS, hC⟩
+      exact ⟨d, rfl, o, hO, hout, hle, hS, hC⟩
     · obtain ⟨c, m'', hc, hne⟩ := hbig (by omega)
       rw [h] at hc; cases hc; exact absurd rfl hne
 
-/-- What the specification decompresses, `zlib_decompress` decompresses, when the output and
-    the dictionary fit in the window together. -/
+/-- What the specification decompresses, `zlib_decompress` decompresses, when the output fits
+    in the window after the history: the dictionary if FDICT is set, nothing otherwise. -/
 theorem zlib_decompress_complete {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}
     {dict_n have_dict : Word} (hsmall : inp.length ≤ 2 ^ 20)
     (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
     (hd : DictIs m dict_n have_dict dict?) {fuel : Nat}
     (hf : 8 * inp.length + 2 ^ 24 + 70000 < fuel) {d : Decompressed}
     (hs : decompress dict? inp = .ok d)
-    (hfit : (dict?.getD []).length + d.output.length ≤ 2 ^ 23) :
-    ∃ m' hl o, zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m') ∧
-      OutIs m' o ∧ o.toList.drop hl = d.output ∧ hl ≤ o.size ∧ m'.out_start 0#64 = w hl ∧
-      m'.consumed 0#64 = w d.consumed := by
-  obtain ⟨hl, hle, hok, -⟩ := (zlib_agr hsmall hbyte hd hf).2 d hs
-  obtain ⟨m', o, hc, hO, hout, hlo, hS, hC⟩ := hok (by omega)
-  exact ⟨m', hl, o, hc, hO, hout, hlo, hS, hC⟩
+    (hfit : historyLength dict? inp + d.output.length ≤ 2 ^ 23) :
+    ∃ m' o, zlib_decompress m (w inp.length) dict_n have_dict fuel = some (OK, m') ∧
+      OutIs m' o ∧ o.toList.drop (historyLength dict? inp) = d.output ∧
+      historyLength dict? inp ≤ o.size ∧ m'.out_start 0#64 = w (historyLength dict? inp) ∧
+      m'.consumed 0#64 = w d.consumed :=
+  ((zlib_agr hsmall hbyte hd hf).2 d hs).1 hfit
 
 /-- What the specification rejects, `zlib_decompress` rejects. -/
 theorem zlib_decompress_rejects {m : MemState} {inp : List UInt8} {dict? : Option (List UInt8)}

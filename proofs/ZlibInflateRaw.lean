@@ -24,7 +24,7 @@ theorem inflate_raw_spec {m : MemState} {inp : List UInt8} (hsmall : inp.length 
     {fuel : Nat} (hf : 8 * inp.length + 70000 < fuel) :
     (∀ d, Deflate.inflate inp = .ok d → d.output.length ≤ 2 ^ 23 →
       ∃ m', inflate_raw m (w inp.length) fuel = some (OK, m') ∧ OutIs m' d.output.toArray ∧
-        m'.consumed 0#64 = w d.consumed) ∧
+        m'.out_start 0#64 = 0#64 ∧ m'.consumed 0#64 = w d.consumed) ∧
     (∀ d, Deflate.inflate inp = .ok d → 2 ^ 23 < d.output.length →
       ∃ c m', inflate_raw m (w inp.length) fuel = some (c, m') ∧ c ≠ OK) ∧
     (∀ e, Deflate.inflate inp = .error e →
@@ -54,11 +54,12 @@ theorem inflate_raw_spec {m : MemState} {inp : List UInt8} (hsmall : inp.length 
     · simp only [Except.ok.injEq] at h
       subst h
       simp only [Array.length_toList] at hd
-      obtain ⟨m', hm', hR', hO', -⟩ := (hok out r' hb).1 hd
+      obtain ⟨m', hm', hR', hO', hS'⟩ := (hok out r' hb).1 hd
       have hpos := hR'.pos
       have hle := hR'.le
       simp only [hm', ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true, ite_false]
-      refine ⟨_, rfl, by rw [Array.toArray_toList]; exact hO'.of_eq rfl rfl, ?_⟩
+      refine ⟨_, rfl, by rw [Array.toArray_toList]; exact hO'.of_eq rfl rfl,
+        by show m'.out_start 0#64 = 0#64; rw [hS']; simp, ?_⟩
       simp only [MemState.set_consumed, beq_self_eq_true, ite_true, hpos, show (7#64) = w 7 from rfl, w_add,
         Nat.zero_add]
       rw [w_shr3 _ (by omega)]
@@ -77,7 +78,7 @@ theorem inflate_raw_sound {m m' : MemState} {inp : List UInt8} (hsmall : inp.len
     {fuel : Nat} (hf : 8 * inp.length + 70000 < fuel)
     (h : inflate_raw m (w inp.length) fuel = some (OK, m')) :
     ∃ d, Deflate.inflate inp = .ok d ∧ OutIs m' d.output.toArray ∧
-      m'.consumed 0#64 = w d.consumed := by
+      m'.out_start 0#64 = 0#64 ∧ m'.consumed 0#64 = w d.consumed := by
   obtain ⟨hok, hbig, herr⟩ := inflate_raw_spec hsmall hbyte hf
   cases hi : Deflate.inflate inp with
   | error e =>
@@ -85,9 +86,9 @@ theorem inflate_raw_sound {m m' : MemState} {inp : List UInt8} (hsmall : inp.len
     rw [h] at hc; cases hc; exact absurd rfl hne
   | ok d =>
     by_cases hd : d.output.length ≤ 2 ^ 23
-    · obtain ⟨m'', hc, hO, hcons⟩ := hok d hi hd
+    · obtain ⟨m'', hc, hO, hS, hcons⟩ := hok d hi hd
       rw [h] at hc; cases hc
-      exact ⟨d, rfl, hO, hcons⟩
+      exact ⟨d, rfl, hO, hS, hcons⟩
     · obtain ⟨c, m'', hc, hne⟩ := hbig d hi (by omega)
       rw [h] at hc; cases hc; exact absurd rfl hne
 
