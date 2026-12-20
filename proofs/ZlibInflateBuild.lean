@@ -345,4 +345,140 @@ theorem build_loop8 (c base : Nat) (ls : List Nat) (hc3 : c < 3) (hbase : base +
       have : i ≠ w (288 * c + (offs ls ls[S] + (ls.take S).count ls[S])) := hi _ (by omega)
       simp [m₁, MemState.set_next, MemState.set_hsym, this]
 
+/-! ## The whole of `build` -/
+
+theorem filter_len (ls : List Nat) (h15 : ∀ l ∈ ls, l ≤ 15) :
+    (ls.filter (· != 0)).length = offs ls 16 := by
+  unfold offs
+  rw [← List.countP_eq_length_filter]
+  apply List.countP_congr
+  intro x hx
+  have := h15 x hx
+  simp; omega
+
+theorem filter_count1 (ls : List Nat) : (ls.filter (· != 0)).count 1 = ls.count 1 := by
+  induction ls with
+  | nil => rfl
+  | cons x xs ih => by_cases hx : x = 0 <;> simp [List.filter_cons, hx, List.count_cons, ih]
+
+theorem filter_one (ls : List Nat) (h15 : ∀ l ∈ ls, l ≤ 15) :
+    ls.filter (· != 0) = [1] ↔ offs ls 16 = 1 ∧ ls.count 1 = 1 := by
+  rw [← filter_len ls h15, ← filter_count1]
+  constructor
+  · intro h; rw [h]; simp
+  · rintro ⟨h1, h2⟩
+    obtain ⟨x, hx⟩ := List.length_eq_one_iff.mp h1
+    rw [hx] at h2 ⊢
+    simp [List.count_cons] at h2
+    simp; omega
+
+theorem filter_nil (ls : List Nat) (h15 : ∀ l ∈ ls, l ≤ 15) :
+    ls.filter (· != 0) = [] ↔ offs ls 16 = 0 := by
+  rw [← filter_len ls h15, List.length_eq_zero_iff]
+
+/-- The word that names an alphabet in `build`'s `kind`. -/
+def kindW : Alphabet → Word
+  | .codeLength => KIND_CL
+  | .literalLength => KIND_LIT
+  | .distance => KIND_DIST
+
+/-- `build` accepts exactly the lengths that `checkedCode` accepts, and then leaves the table
+    that `decode` reads in row `c`, changing nothing else but `next`. -/
+theorem build_spec {m : MemState} {c base : Nat} {ls : List Nat} (a : Alphabet)
+    (hc3 : c < 3) (hbase : base + ls.length ≤ 320) (hsize : ls.length ≤ 288)
+    (h15 : ∀ l ∈ ls, l ≤ 15) (hl : LensAt m base ls) {fuel : Nat} (hf : 288 < fuel) :
+    ∃ m', build m (w c) (w base) (w ls.length) (kindW a) fuel =
+        (if kraftSum ls ≤ 2 ^ 15 ∧ allowedLengths a ls = true then some (0#64, m')
+          else some (ERR, m')) ∧
+      (kraftSum ls ≤ 2 ^ 15 ∧ allowedLengths a ls = true →
+        ∃ H N Y, m' = { m with hcount := H, next := N, hsym := Y } ∧ TableFor m' c ls ∧
+          (∀ i, (∀ j, j < 16 → i ≠ w (16 * c + j)) → H i = m.hcount i) ∧
+          (∀ i, (∀ j, j < 288 → i ≠ w (288 * c + j)) → Y i = m.hsym i)) := by
+  have hrow : w c * 0x10#64 = w (16 * c) := by
+    rw [show (0x10#64) = w 16 from rfl, w_mul, Nat.mul_comm]
+  have hK : kraftUpTo ls 16 = kraftSum ls := kraftUpTo_16 ls h15
+  have hKb := kraftUpTo_le ls 16
+  have hU := offs_le ls 16
+  obtain ⟨H0, hl0, hz0, hu0⟩ := build_loop0 (16 * c) (by omega) 16 0 fuel m (by omega) (by omega)
+  obtain ⟨H2, hl2, hc2, hu2⟩ := build_loop2 (16 * c) base ls (by omega) hbase h15 ls.length 0 fuel
+    { m with hcount := H0 } (by omega) (by omega) hl
+    (fun j hj => by simp only [List.take_zero, List.count_nil]; rw [hz0 j (by omega) hj]; rfl)
+  replace hl2 : build.__loop_2 (w base) (w ls.length) (w (16 * c)) fuel { m with hcount := H0 } (w 0) =
+      some (.next ({ m with hcount := H2 }, w ls.length)) := hl2
+  let m3 : MemState := ({ m with hcount := H2 } : MemState).set_hcount (w (16 * c)) (w 0)
+  have hc3' : ∀ j, 1 ≤ j → j < 16 → m3.hcount (w (16 * c + j)) = w (ls.count j) := by
+    intro j h1 h2
+    have : w (16 * c + j) ≠ w (16 * c) := w_ne (by omega) (by omega) (by omega)
+    simp [m3, MemState.set_hcount, this, hc2 j h2]
+  have hl4 := build_loop4 (16 * c) ls m3 hc3' 15 1 fuel (by omega) (Nat.le_refl _) (by omega)
+  rw [show kraftUpTo ls 1 = 0 by simp [kraftUpTo], offs_one, hK] at hl4
+  replace hl4 : build.__loop_4 (w (16 * c)) fuel
+      (({ m with hcount := H2 } : MemState).set_hcount (w (16 * c)) (w 0)) (1#64) (w 0) (w 0) =
+      some (.next (m3, w 16, w (kraftSum ls), w (offs ls 16))) := hl4
+  -- The rest of the way, once the lengths are accepted.
+  let m4 : MemState := (m3.set_next (w 0) (w 0)).set_next (1#64) (w 0)
+  obtain ⟨N6, hl6, hN6⟩ := build_loop6 (16 * c) ls (by omega) hsize 14 1 fuel m4 (by omega)
+    (Nat.le_refl _) (by omega) hc3' (fun j h1 h2 => by
+      obtain rfl : j = 1 := by omega
+      simp [m4, MemState.set_next, offs_one])
+  let m5 : MemState := { m4 with next := N6 }
+  obtain ⟨N8, Y8, hl8, hY8, hu8⟩ := build_loop8 c base ls hc3 hbase hsize h15 ls.length 0 fuel m5
+    (by omega) (by omega) hl
+    (fun l h1 h2 => by simp [m5, hN6 l h1 h2])
+    (fun t l ht => absurd ht (by omega))
+  have hcount1 : m3.hcount (w (16 * c) + 1#64) = w (ls.count 1) := by
+    rw [show (1#64) = w 1 from rfl, w_add]; exact hc3' 1 (Nat.le_refl _) (by omega)
+  replace hl6 : build.__loop_6 (w (16 * c)) fuel ((m3.set_next (w 0) (w 0)).set_next (w 1) (w 0)) (w 1) =
+      some (.next (m5, w 15)) := hl6
+  replace hl8 : build.__loop_8 (w c) (w base) (w ls.length) fuel m5 (w 0) =
+      some (.next ({ m5 with next := N8, hsym := Y8 }, w ls.length)) := hl8
+  have hKs : kraftSum ls < 2 ^ 64 := by omega
+  have lt1 : (w 32768 < w (kraftSum ls)) = decide (32768 < kraftSum ls) := w_lt (by decide) hKs
+  have lt2 : (w (kraftSum ls) < w 32768) = decide (kraftSum ls < 32768) := w_lt hKs (by decide)
+  have eq1 : (w (offs ls 16) == w 1) = decide (offs ls 16 = 1) := w_beq (by omega) (by decide)
+  have eq0 : (w (offs ls 16) == w 0) = decide (offs ls 16 = 0) := w_beq (by omega) (by decide)
+  have eqc : (w (ls.count 1) == w 1) = decide (ls.count 1 = 1) :=
+    w_beq (by have := List.count_le_length (a := 1) (l := ls); omega) (by decide)
+  unfold build
+  simp only [hrow, show (0#64) = w 0 from rfl, hl0, hl2, hl4, hcount1]
+  simp only [show (32768#64) = w 32768 from rfl, show (1#64) = w 1 from rfl, lt1, lt2, eq1, eqc, bne,
+    eq0, decide_eq_true_eq]
+  have f1 := filter_one ls h15
+  have f0 := filter_nil ls h15
+  have k0 : KIND_CL = w 0 := rfl
+  have k1 : KIND_LIT = w 1 := rfl
+  have k2 : KIND_DIST = w 2 := rfl
+  have k20 : (w 2 = w 0) = False := by decide
+  have k21 : (w 2 = w 1) = False := by decide
+  have k12 : (w 1 = w 2) = False := by decide
+  have k10 : (w 1 = w 0) = False := by decide
+  by_cases hacc : kraftSum ls ≤ 2 ^ 15 ∧ allowedLengths a ls = true
+  · refine ⟨{ m5 with next := N8, hsym := Y8 }, ?_, fun _ => ?_⟩
+    · have hn : ¬ 32768 < kraftSum ls := by omega
+      rw [ite_cond_eq_true _ _ (eq_true hacc)]
+      simp only [hn, decide_false, Bool.false_eq_true, ite_False_eq_True]
+      obtain ⟨_, hal⟩ := hacc
+      simp at hl6
+      by_cases hk : kraftSum ls < 32768
+      · have hne : kraftSum ls ≠ 32768 := by omega
+        cases a <;> simp [allowedLengths, f1, f0, hne, hk, kindW, k0, k1, k2, k20, k21, k12, k10] at hal ⊢
+        all_goals (rw [ite_cond_eq_false _ _ (eq_false (by omega))]; simp [hl6, hl8])
+      · cases a <;> simp [hk, kindW, hl6, hl8, k0, k1, k2, k20, k21, k12, k10]
+    · refine ⟨m3.hcount, N8, Y8, rfl, ⟨fun l h1 h2 => hc3' l h1 (by omega), hY8⟩, fun i hi => ?_,
+        fun i hi => hu8 i hi⟩
+      have : i ≠ w (16 * c) := by simpa using hi 0 (by omega)
+      simp [m3, MemState.set_hcount, this, hu2 i hi, hu0 i (fun j _ h2 => hi j h2)]
+  · refine ⟨m3, ?_, fun h => absurd h hacc⟩
+    rw [ite_cond_eq_false _ _ (eq_false hacc)]
+    by_cases hover : 32768 < kraftSum ls
+    · simp [hover]
+    · have hle : kraftSum ls ≤ 2 ^ 15 := by omega
+      have hal : allowedLengths a ls = false := by simpa [hle] using hacc
+      have hk : kraftSum ls < 32768 := by
+        rcases Nat.lt_or_ge (kraftSum ls) 32768 with h | h
+        · exact h
+        · simp [allowedLengths, show kraftSum ls = 32768 by omega] at hal
+      cases a <;> simp [allowedLengths, f1, f0, show kraftSum ls ≠ 32768 by omega, hk, hover, kindW, k0, k1, k2, k20, k21, k12, k10] at hal ⊢
+      all_goals (rw [ite_cond_eq_true _ _ (eq_true (by omega))])
+
 end Proofs.ZlibInflate
