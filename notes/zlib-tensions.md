@@ -221,6 +221,11 @@ its own frame record, because each layer leaves a slightly different set alone.
 `f m ... = some (r, m') → m'.x = m.x` for every `mem` `x` that `f` and its callees never
 assign. Then frame conditions would cost nothing to state and nothing to prove.
 
+It happened again after the audit. Proving that `BAD` means "invalid" needed one more fact on
+every too-big branch, that the `full` cell is set. That meant edits to `put_full`, `copy_full`,
+two `close_err` lemmas, `codes_loop`, `codes_spec`, `stored_spec`, `Agr`, `agr_big`,
+`blocks_spec`, the raw proof and the zlib proof: eleven places for one bit of state.
+
 ## 17. The tail of a function can't be named, so proofs of it are copied
 
 **What hurt.** `zlib_decompress` has two ways into the same tail: with a preset dictionary
