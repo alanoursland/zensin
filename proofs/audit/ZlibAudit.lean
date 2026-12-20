@@ -9,6 +9,8 @@ open Gen.ZlibInflate Proofs.ZlibInflate Deflate Deflate.Zlib
 #print axioms Proofs.ZlibInflate.zlib_ok_is_right
 #print axioms Proofs.ZlibInflate.zlib_accepts_what_spec_accepts
 #print axioms Proofs.ZlibInflate.zlib_rejects_what_spec_rejects
+#print axioms Proofs.ZlibInflate.inflate_raw_bad_is_invalid
+#print axioms Proofs.ZlibInflate.zlib_bad_is_invalid
 
 namespace Audit
 
@@ -76,11 +78,12 @@ theorem spec_hi : decompress none hiZ = .ok { output := [104, 105], consumed := 
 /-- The headline theorem instantiated: on the concrete junk-filled state, the model says OK and
     the bytes from out_start to out_len are "hi". -/
 example : ∃ m', zlib_decompress (mkMem hiZ []) (w hiZ.length) 0#64 0#64 (2 ^ 25) = some (OK, m') ∧
-    ∃ hl o, OutIs m' o ∧ o.toList.drop hl = [104, 105] ∧ m'.out_start 0#64 = w hl := by
-  obtain ⟨m', hl, o, h1, h2, h3, -, h5, -⟩ :=
+    ∃ o, OutIs m' o ∧ o.toList.drop (historyLength none hiZ) = [104, 105] ∧
+      m'.out_start 0#64 = w (historyLength none hiZ) := by
+  obtain ⟨m', o, h1, h2, h3, -, h5, -⟩ :=
     zlib_accepts_what_spec_accepts (by decide) (mkMem_hbyte hiZ [] (by decide)) (mkMem_nodict hiZ)
       (fuel := 2 ^ 25) (by decide) spec_hi (by decide)
-  exact ⟨m', h1, hl, o, h2, h3, h5⟩
+  exact ⟨m', h1, o, h2, h3, h5⟩
 end Audit
 
 -- Run the model itself (compiled evaluation, evidence only).
@@ -100,29 +103,7 @@ theorem inflate_raw_ok_out_start {m m' : MemState} {inp : List UInt8} (hsmall : 
     (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
     {fuel : Nat} (hf : 8 * inp.length + 70000 < fuel)
     (h : inflate_raw m (w inp.length) fuel = some (OK, m')) : m'.out_start 0#64 = 0#64 := by
-  have hR : Reading ((fresh m (w inp.length)).set_bitpos 0#64 0#64) inp 0 ⟨bitsOf inp, 0⟩ :=
-    ⟨⟨hsmall, by simp [MemState.set_bitpos, MemState.set_out_start, MemState.set_out_len,
-        MemState.set_full, MemState.set_in_len], hbyte⟩,
-      by simp, by simp [MemState.set_bitpos], by simp⟩
-  have hO : OutIs (fresh m (w inp.length)) #[] :=
-    ⟨by simp [MemState.set_out_start, MemState.set_out_len], by simp,
-      fun i h => absurd h (by simp)⟩
-  have hl := length_bitsOf inp
-  obtain ⟨hok, herr⟩ := blocks_spec (base := 0) (by decide) hR hO (fuel := fuel)
-    (by simp only [hl]; omega)
-  obtain ⟨d, hd, hOd, -⟩ := inflate_raw_ok_is_right hsmall hbyte hf h
-  unfold Deflate.inflate inflateAfter at hd
-  rw [show ([] : List UInt8).toArray = #[] from rfl] at hd
-  cases hb : Deflate.blocks huffman #[] ⟨bitsOf inp, 0⟩ with
-  | error e => rw [hb] at hd; cases hd
-  | ok p =>
-    obtain ⟨out, r'⟩ := p
-    rw [hb] at hd; simp only [Except.ok.injEq] at hd; subst hd
-    have hsz : out.size ≤ 2 ^ 23 := by have := hOd.cap; simpa using this
-    obtain ⟨m₂, hm₂, -, -, hS⟩ := (hok out r' hb).1 hsz
-    unfold inflate_raw at h
-    simp only [hm₂, ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true, ite_false,
-      Option.some.injEq, Prod.mk.injEq] at h
-    rw [← h.2]
-    simp [MemState.set_consumed, hS, MemState.set_out_start]
+  -- After the audit, `inflate_raw_ok_is_right` states this itself (finding 1, fixed).
+  obtain ⟨_, -, -, hS, -⟩ := inflate_raw_ok_is_right hsmall hbyte hf h
+  exact hS
 end Audit

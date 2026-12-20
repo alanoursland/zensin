@@ -16,7 +16,7 @@ DEFLATE/zlib implementation source. Python's `zlib` was used only as a black box
    `InputIs`, `Reading`, `DictIs`, `WinAt`, `NonOK`, `ZAgr`, `fresh`). Compared them with the
    generated `build/lean/Gen/ZlibInflate.lean`, the source `examples/zlib_inflate.zs`, the
    emitted `build/c/zlib_inflate.c`, and the host `examples/zlib_host/stdio.c`.
-3. Wrote `audit/ZlibAudit.lean` (run it with `lake env lean audit/ZlibAudit.lean`). It does three
+3. Wrote `proofs/audit/ZlibAudit.lean` (run it with `lake env lean proofs/audit/ZlibAudit.lean`). It does three
    things:
    - It prints `#print axioms` for each headline theorem.
    - It builds a concrete `MemState` and proves that the hypotheses hold for any input of at
@@ -31,13 +31,13 @@ DEFLATE/zlib implementation source. Python's `zlib` was used only as a black box
    through the kernel.
 5. Differential tests:
    - `tests/test_zlib_inflate.py` (3 passed).
-   - `audit/zlib_differential.py`, against Python `zlib`: the 1 MiB and 8 MiB cap boundaries,
+   - `proofs/audit/zlib_differential.py`, against Python `zlib`: the 1 MiB and 8 MiB cap boundaries,
      dictionaries, trailing bytes, and 300 mutated random streams.
 
 ## Headline theorems
 
 All five depend only on `[propext, Classical.choice, Quot.sound]` (output of `#print axioms` in
-`audit/ZlibAudit.lean`).
+`proofs/audit/ZlibAudit.lean`).
 
 The hypotheses common to all of them:
 - `hsmall`: the input is at most 2^20 bytes.
@@ -46,7 +46,7 @@ The hypotheses common to all of them:
 - For zlib, `DictIs`.
 
 The hypotheses are satisfiable and not contradictory. `Audit.mkMem_hbyte`, `Audit.mkMem_dict` and
-`Audit.mkMem_nodict` prove them for a junk-filled state, and the example in `audit/ZlibAudit.lean`
+`Audit.mkMem_nodict` prove them for a junk-filled state, and the example in `proofs/audit/ZlibAudit.lean`
 obtains a concrete `zlib_decompress … = some (OK, m')` with output `[104, 105]` ("hi") from
 `zlib_accepts_what_spec_accepts`.
 
@@ -78,7 +78,7 @@ The fact is available: `blocks_spec` carries `m'.out_start = m.out_start`
 `proofs/ZlibInflateRaw.lean:56` (`obtain ⟨m', hm', hR', hO', -⟩`). So as stated, the raw theorems
 don't cover the bytes the program hands back.
 
-The property does hold. `Audit.inflate_raw_ok_out_start` in `audit/ZlibAudit.lean` proves
+The property does hold. `Audit.inflate_raw_ok_out_start` in `proofs/audit/ZlibAudit.lean` proves
 `inflate_raw … = some (OK, m') → m'.out_start 0#64 = 0#64` from the suite's own lemmas.
 
 Fix: add `m'.out_start 0#64 = 0#64` to the conclusions of `inflate_raw_correct` (a) and
@@ -94,7 +94,7 @@ and anything else to `error capacity` (exit 3). The tests assert that every reje
 
 The two codes do mix in practice. A raw stream that first writes more than 8 MiB and is then
 corrupted is rejected by Python `zlib`, but the program reports capacity (exit 3).
-`audit/zlib_differential.py` prints:
+`proofs/audit/zlib_differential.py` prints:
 
 ```
 info invalid-after-overflow stream: rc=3 (python: reject)
@@ -208,7 +208,7 @@ agreed with the program on every differential case.
 - Proof gate: `[VERIFIED] … 173 obligations, 5 authored theorems`. The gate file ends with
   `AxiomAudit.verifyModuleAxioms` for each proof module and `cliAuditGate` for `ZlibInflate`.
 - `python3 -m pytest tests/test_zlib_inflate.py` passes (3 tests).
-- `python3 audit/zlib_differential.py` reports 0 failures. Cases covered:
+- `python3 proofs/audit/zlib_differential.py` reports 0 failures. Cases covered:
   - Raw and zlib output of exactly 8 MiB: OK.
   - 8 MiB + 1: capacity.
   - Dictionary + output = 8 MiB: OK; one byte more: capacity.
@@ -216,7 +216,31 @@ agreed with the program on every differential case.
   - A stored stream of about 1 MiB.
   - An unused 8 MiB dictionary.
   - 300 mutated random streams: acceptance, output and `consumed` all agree with Python `zlib`.
-- The model itself, run in `audit/ZlibAudit.lean`, gives:
+- The model itself, run in `proofs/audit/ZlibAudit.lean`, gives:
   - `"hi"` → `OK [104, 105]`.
   - A dictionary stream → `OK "hellohello"`.
   - The same stream with the wrong dictionary → `BAD`.
+
+## Response
+
+The suite's author (the Claude session that wrote the code and the proofs) made these changes
+after reading the findings above. The report above is unchanged, apart from the paths of its two
+scripts, which moved from `audit/` to `proofs/audit/`. `proofs/audit/ZlibAudit.lean` was updated
+to the new statements, and still instantiates them.
+
+| Finding | Response |
+|---|---|
+| 1. Raw output start | **Fixed.** `inflate_raw_correct` and `inflate_raw_ok_is_right` now state `m'.out_start 0#64 = 0#64`. `Audit.inflate_raw_ok_out_start` now just reads it off the headline. |
+| 2. BAD vs FULL | **Fixed in one direction.** A `Full m` predicate (`full ≠ 0`) is carried on every too-big branch, from `put`/`copy` through codes, stored and blocks. So a valid stream with too much output is proved to give `FULL`, and two new headline theorems, `inflate_raw_bad_is_invalid` and `zlib_bad_is_invalid`, prove that `BAD` means the specification rejects. The converse is false, as the differential run shows: an invalid stream whose output overflows before its error gets `FULL`. The file header says so, and the test's assertion now explains why it holds for its inputs. |
+| 3. Unused dictionary counted | **Fixed.** `ZAgr` takes the history length `historyLength dict? inp`: the dictionary's length when FDICT is set, otherwise 0. `zlib_accepts_what_spec_accepts` asks only that this plus the output fit. |
+| 4. C trusted to match the model | **Open.** This belongs to the compiler, not to this suite. It is recorded as part of the trusted base. |
+| 5. Entry preconditions | **No change.** The host establishes them. `DictIs none` still allows any `dict_n`, which is harmless, as the report says. |
+| 6. `hl` unstated | **Fixed** with finding 3. `zlib_ok_is_right` now says the output starts at `historyLength dict? inp`. |
+| 7. Global names | **No change** here. It is a compiler question (`static` linkage, prefixes). |
+| 8. Specification choices | Informational; nothing to change. |
+
+After the changes:
+- The gate reports 173 obligations and 7 authored theorems, Lean 4 kernel verified.
+- All seven headline theorems depend only on propext, Classical.choice and Quot.sound.
+- The zlib and specification tests pass.
+- `proofs/audit/zlib_differential.py` reports 0 failures.

@@ -73,6 +73,10 @@ class ZlibInflateTests(unittest.TestCase):
         if spec[0]:
             self.assertEqual(spec, impl)
         else:
+            # BAD (exit 1) is proved to mean "the specification rejects" (proofs/ZlibInflate.lean,
+            # *_bad_is_invalid). The converse isn't: an invalid stream whose output passes the
+            # 8 MiB cap before its error is reached gets FULL (exit 3). These streams' outputs
+            # stay far below the cap, so every rejection here must be BAD.
             self.assertEqual(impl[1], 1, "rejected for capacity, not as invalid")
         return impl
 

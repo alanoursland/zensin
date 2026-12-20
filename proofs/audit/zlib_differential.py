@@ -4,7 +4,7 @@ Run: python3 audit/zlib_differential.py"""
 import os, random, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
-IMPL = Path(__file__).resolve().parent.parent / "build" / "zlib" / "zlib-inflate"
+IMPL = Path(__file__).resolve().parent.parent.parent / "build" / "zlib" / "zlib-inflate"
 
 def run(stream, zmode, dictionary=None):
     args = [str(IMPL)]

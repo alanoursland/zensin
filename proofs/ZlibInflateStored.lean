@@ -162,12 +162,13 @@ theorem stored_loop {m₀ : MemState} {inp : List UInt8} (hi : InputIs m₀ inp)
 /-- A function that rejects: the specification rejects too, or its output is too big. -/
 theorem close_err' {spec : Except Error (Array UInt8 × Reader)} {impl : Option (Word × MemState)}
     {P : MemState → Array UInt8 → Reader → Prop} (m' : MemState) (hi : impl = some (ERR, m'))
-    (hs : ∀ o r', spec = .ok (o, r') → 2 ^ 23 < o.size) :
+    (hs : ∀ o r', spec = .ok (o, r') → 2 ^ 23 < o.size ∧ Full m') :
     (∀ o r', spec = .ok (o, r') →
       (o.size ≤ 2 ^ 23 → ∃ m', impl = some (0#64, m') ∧ P m' o r') ∧
-      (2 ^ 23 < o.size → ∃ m', impl = some (ERR, m'))) ∧
+      (2 ^ 23 < o.size → ∃ m', impl = some (ERR, m') ∧ Full m')) ∧
     (∀ e, spec = .error e → ∃ m', impl = some (ERR, m')) :=
-  ⟨fun o r' h => ⟨fun ho => absurd (hs o r' h) (by omega), fun _ => ⟨m', hi⟩⟩, fun _ _ => ⟨m', hi⟩⟩
+  ⟨fun o r' h => ⟨fun ho => absurd (hs o r' h).1 (by omega), fun _ => ⟨m', hi, (hs o r' h).2⟩⟩,
+    fun _ _ => ⟨m', hi⟩⟩
 
 theorem stored_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader} {out : Array UInt8}
     {fuel : Nat} (hb8 : base % 8 = 0) (hR : Reading m inp base r) (hO : OutIs m out)
@@ -175,7 +176,7 @@ theorem stored_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader} 
     (∀ o r', (storedBlock out).run r = .ok (o, r') →
       (o.size ≤ 2 ^ 23 →
         ∃ m', stored m fuel = some (0#64, m') ∧ Reading m' inp base r' ∧ OutIs m' o ∧ Keeps' m m') ∧
-      (2 ^ 23 < o.size → ∃ m', stored m fuel = some (ERR, m'))) ∧
+      (2 ^ 23 < o.size → ∃ m', stored m fuel = some (ERR, m') ∧ Full m')) ∧
     (∀ e, (storedBlock out).run r = .error e → ∃ m', stored m fuel = some (ERR, m')) := by
   obtain ⟨bits, pos⟩ := r
   have hb : bits = (bitsOf inp).drop (base + pos) := hR.bits
@@ -305,9 +306,9 @@ theorem stored_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader} 
                 w_toNat (by omega), w_toNat (by omega)]
               omega
             simp only [hc2, decide_true, Bool.or_true, ite_true]
-            exact close_err' _ rfl (fun o r' h => by
+            exact close_err' _ rfl (fun o r' h => ⟨by
               simp only [Except.ok.injEq, Prod.mk.injEq] at h
-              rw [← h.1]; simp; omega)
+              rw [← h.1]; simp; omega, full_set _⟩)
       · have hb1 : (w nlen != w (65535 - len)) = true := by
           simp [bne, w_beq (show nlen < 2 ^ 64 by omega) (show 65535 - len < 2 ^ 64 by omega), hn]
         have hb2 : (nlen != 65535 - len) = true := by simp [hn]

@@ -15,6 +15,12 @@ theorem failure_ne_OK (m : MemState) : ∃ c, Gen.ZlibInflate.failure m = some (
   · exact ⟨_, rfl, by decide⟩
   · exact ⟨_, rfl, by decide⟩
 
+/-- When the output ran out of room, `failure` says so. -/
+theorem failure_full {m : MemState} (h : Full m) : Gen.ZlibInflate.failure m = some (FULL, m) := by
+  unfold Gen.ZlibInflate.failure
+  have : (m.full 0#64 != 0#64) = true := by simpa [bne, Full] using h
+  simp only [this, ite_true]
+
 /-- The state `inflate_raw` and `zlib_decompress` start from, with `n` bytes of input. -/
 abbrev fresh (m : MemState) (n : Word) : MemState :=
   (((m.set_in_len 0#64 n).set_full 0#64 0#64).set_out_len 0#64 0#64).set_out_start 0#64 0#64
@@ -26,7 +32,7 @@ theorem inflate_raw_spec {m : MemState} {inp : List UInt8} (hsmall : inp.length 
       ∃ m', inflate_raw m (w inp.length) fuel = some (OK, m') ∧ OutIs m' d.output.toArray ∧
         m'.out_start 0#64 = 0#64 ∧ m'.consumed 0#64 = w d.consumed) ∧
     (∀ d, Deflate.inflate inp = .ok d → 2 ^ 23 < d.output.length →
-      ∃ c m', inflate_raw m (w inp.length) fuel = some (c, m') ∧ c ≠ OK) ∧
+      ∃ m', inflate_raw m (w inp.length) fuel = some (FULL, m')) ∧
     (∀ e, Deflate.inflate inp = .error e →
       ∃ c m', inflate_raw m (w inp.length) fuel = some (c, m') ∧ c ≠ OK) := by
   have hR : Reading ((fresh m (w inp.length)).set_bitpos 0#64 0#64) inp 0 ⟨bitsOf inp, 0⟩ :=
@@ -66,10 +72,9 @@ theorem inflate_raw_spec {m : MemState} {inp : List UInt8} (hsmall : inp.length 
     · simp only [Except.ok.injEq] at h
       subst h
       simp only [Array.length_toList] at hd
-      obtain ⟨m', hm'⟩ := (hok out r' hb).2 hd
-      obtain ⟨c, hc, hne⟩ := failure_ne_OK m'
-      simp only [hm', beq_self_eq_true, ite_true, hc]
-      exact ⟨c, m', rfl, hne⟩
+      obtain ⟨m', hm', hF⟩ := (hok out r' hb).2 hd
+      simp only [hm', beq_self_eq_true, ite_true, failure_full hF]
+      exact ⟨m', rfl⟩
 
 /-- What `inflate_raw` reports as decoded is what the specification decodes: an `OK` result
     is always right. -/
@@ -89,7 +94,30 @@ theorem inflate_raw_sound {m m' : MemState} {inp : List UInt8} (hsmall : inp.len
     · obtain ⟨m'', hc, hO, hS, hcons⟩ := hok d hi hd
       rw [h] at hc; cases hc
       exact ⟨d, rfl, hO, hS, hcons⟩
-    · obtain ⟨c, m'', hc, hne⟩ := hbig d hi (by omega)
-      rw [h] at hc; cases hc; exact absurd rfl hne
+    · obtain ⟨m'', hc⟩ := hbig d hi (by omega)
+      rw [h] at hc
+      simp only [Option.some.injEq, Prod.mk.injEq] at hc
+      exact absurd hc.1 (by decide)
+
+/-- `BAD` from `inflate_raw` means the specification rejects the stream. (`FULL` means the
+    output ran out of room; the stream may be valid or not.) -/
+theorem inflate_raw_bad {m m' : MemState} {inp : List UInt8} (hsmall : inp.length ≤ 2 ^ 20)
+    (hbyte : ∀ i (h : i < inp.length), m.input (w i) &&& 255#64 = w inp[i].toNat)
+    {fuel : Nat} (hf : 8 * inp.length + 70000 < fuel)
+    (h : inflate_raw m (w inp.length) fuel = some (BAD, m')) :
+    ∃ e, Deflate.inflate inp = .error e := by
+  obtain ⟨hok, hbig, -⟩ := inflate_raw_spec hsmall hbyte hf
+  cases hi : Deflate.inflate inp with
+  | error e => exact ⟨e, rfl⟩
+  | ok d =>
+    by_cases hd : d.output.length ≤ 2 ^ 23
+    · obtain ⟨m'', hc, -⟩ := hok d hi hd
+      rw [h] at hc
+      simp only [Option.some.injEq, Prod.mk.injEq] at hc
+      exact absurd hc.1 (by decide)
+    · obtain ⟨m'', hc⟩ := hbig d hi (by omega)
+      rw [h] at hc
+      simp only [Option.some.injEq, Prod.mk.injEq] at hc
+      exact absurd hc.1 (by decide)
 
 end Proofs.ZlibInflate

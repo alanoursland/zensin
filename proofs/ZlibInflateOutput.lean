@@ -84,13 +84,19 @@ theorem put_ok {m : MemState} {out : Array UInt8} {v : Nat} (h : OutIs m out) (h
       have : w i ≠ w out.size := w_ne (by omega) (by have := h.cap; omega) hi'
       simp [MemState.set_out_len, MemState.set_window, this, Array.getElem_push_lt hlt, h.win i hlt]
 
+/-- The output ran out of room: `failure` will report `FULL`. -/
+def Full (m : MemState) : Prop := m.full 0#64 ≠ 0#64
+
+theorem full_set (m : MemState) : Full (m.set_full 0#64 1#64) := by
+  simp [Full, MemState.set_full]
+
 theorem put_full {m : MemState} {out : Array UInt8} {v : Nat} (h : OutIs m out)
-    (hc : 2 ^ 23 ≤ out.size) : ∃ m', put m (w v) = some (ERR, m') := by
+    (hc : 2 ^ 23 ≤ out.size) : ∃ m', put m (w v) = some (ERR, m') ∧ Full m' := by
   have hcap : OUT_CAP ≤ w out.size := by
     rw [show OUT_CAP = w (2 ^ 23) from rfl, BitVec.le_def, w_toNat (by omega),
       w_toNat (by have := h.cap; omega)]
     omega
-  refine ⟨m.set_full 0#64 1#64, ?_⟩
+  refine ⟨m.set_full 0#64 1#64, ?_, full_set m⟩
   unfold put
   simp only [h.len, hcap, decide_true, ite_true]
 
@@ -194,7 +200,7 @@ theorem copy_ok {m : MemState} {out : Array UInt8} {d len fuel : Nat} (h : OutIs
 
 theorem copy_full {m : MemState} {out : Array UInt8} {d len fuel : Nat} (h : OutIs m out)
     (hd1 : 1 ≤ d) (hd : d ≤ out.size) (hl : len < 2 ^ 64) (hcap : 2 ^ 23 < out.size + len) :
-    ∃ m', copy m (w d) (w len) fuel = some (ERR, m') := by
+    ∃ m', copy m (w d) (w len) fuel = some (ERR, m') ∧ Full m' := by
   have hc := h.cap
   have h0 : (w d == 0#64) = false := by
     rw [show (0#64) = w 0 from rfl, w_beq (by omega) (by omega)]; simp; omega
@@ -204,7 +210,7 @@ theorem copy_full {m : MemState} {out : Array UInt8} {d len fuel : Nat} (h : Out
     rw [show OUT_CAP = w (2 ^ 23) from rfl, w_sub (by omega) (by omega), BitVec.lt_def,
       w_toNat (by omega), w_toNat hl]
     omega
-  refine ⟨m.set_full 0#64 1#64, ?_⟩
+  refine ⟨m.set_full 0#64 1#64, ?_, full_set m⟩
   unfold copy
   simp only [h.len, h0, hnf, hl', Bool.false_or, Bool.or_true, decide_false, decide_true,
     Bool.false_eq_true, ite_false, ite_true, ite_False_eq_True]
