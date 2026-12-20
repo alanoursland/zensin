@@ -162,15 +162,19 @@ theorem stored_loop {m₀ : MemState} {inp : List UInt8} (hi : InputIs m₀ inp)
 theorem close_err' {spec : Except Error (Array UInt8 × Reader)} {impl : Option (Word × MemState)}
     {P : MemState → Array UInt8 → Reader → Prop} (m' : MemState) (hi : impl = some (ERR, m'))
     (hs : ∀ o r', spec = .ok (o, r') → 2 ^ 23 < o.size) :
-    (∀ o r', spec = .ok (o, r') → o.size ≤ 2 ^ 23 → ∃ m', impl = some (0#64, m') ∧ P m' o r') ∧
+    (∀ o r', spec = .ok (o, r') →
+      (o.size ≤ 2 ^ 23 → ∃ m', impl = some (0#64, m') ∧ P m' o r') ∧
+      (2 ^ 23 < o.size → ∃ m', impl = some (ERR, m'))) ∧
     (∀ e, spec = .error e → ∃ m', impl = some (ERR, m')) :=
-  ⟨fun o r' h ho => absurd (hs o r' h) (by omega), fun _ _ => ⟨m', hi⟩⟩
+  ⟨fun o r' h => ⟨fun ho => absurd (hs o r' h) (by omega), fun _ => ⟨m', hi⟩⟩, fun _ _ => ⟨m', hi⟩⟩
 
 theorem stored_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader} {out : Array UInt8}
     {fuel : Nat} (hb8 : base % 8 = 0) (hR : Reading m inp base r) (hO : OutIs m out)
     (hf : 65536 < fuel) :
-    (∀ o r', (storedBlock out).run r = .ok (o, r') → o.size ≤ 2 ^ 23 →
-      ∃ m', stored m fuel = some (0#64, m') ∧ Reading m' inp base r' ∧ OutIs m' o ∧ Keeps' m m') ∧
+    (∀ o r', (storedBlock out).run r = .ok (o, r') →
+      (o.size ≤ 2 ^ 23 →
+        ∃ m', stored m fuel = some (0#64, m') ∧ Reading m' inp base r' ∧ OutIs m' o ∧ Keeps' m m') ∧
+      (2 ^ 23 < o.size → ∃ m', stored m fuel = some (ERR, m'))) ∧
     (∀ e, (storedBlock out).run r = .error e → ∃ m', stored m fuel = some (ERR, m')) := by
   obtain ⟨bits, pos⟩ := r
   have hb : bits = (bitsOf inp).drop (base + pos) := hR.bits
@@ -273,10 +277,11 @@ theorem stored_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader} 
                   rw [e]; exact hO.win)
             rw [show (0#64) = w 0 from rfl] at hloop ⊢
             rw [hloop]
-            refine ⟨fun o r' h _ => ?_, fun e h => absurd h (by simp)⟩
+            refine ⟨fun o r' h => ?_, fun e h => absurd h (by simp)⟩
             simp only [Except.ok.injEq, Prod.mk.injEq] at h
             obtain ⟨h1', h2'⟩ := h
             subst h1'; subst h2'
+            refine ⟨fun _ => ?_, fun hbig => absurd hbig (by simp; omega)⟩
             have hlb : (List.flatMap (fun b => lsbBits 8 b.toNat) ((inp.drop S).take len)).length =
                 8 * len := by
               have := length_bitsOf ((inp.drop S).take len); rw [hd] at this; exact this

@@ -220,17 +220,19 @@ theorem close_err {spec : Except Error (Array UInt8 × Reader)}
     {impl : Option (ExecStep (Word × MemState) MemState)} {P : MemState → Array UInt8 → Reader → Prop}
     (m' : MemState) (hi : impl = some (.done (ERR, m')))
     (hs : ∀ o r', spec = .ok (o, r') → 2 ^ 23 < o.size) :
-    (∀ o r', spec = .ok (o, r') → o.size ≤ 2 ^ 23 →
-      ∃ m', impl = some (.done (0#64, m')) ∧ P m' o r') ∧
+    (∀ o r', spec = .ok (o, r') →
+      (o.size ≤ 2 ^ 23 → ∃ m', impl = some (.done (0#64, m')) ∧ P m' o r') ∧
+      (2 ^ 23 < o.size → ∃ m', impl = some (.done (ERR, m')))) ∧
     (∀ e, spec = .error e → ∃ m', impl = some (.done (ERR, m'))) :=
-  ⟨fun o r' h ho => absurd (hs o r' h) (by omega), fun _ _ => ⟨m', hi⟩⟩
+  ⟨fun o r' h => ⟨fun ho => absurd (hs o r' h) (by omega), fun _ => ⟨m', hi⟩⟩, fun _ _ => ⟨m', hi⟩⟩
 
 theorem codes_loop {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : Usable lit)
     (hud : Usable dist) : ∀ n (r : Reader) (out : Array UInt8) (m : MemState) (fuel : Nat),
     r.bits.length ≤ n → r.bits.length + 300 < fuel → CodesAt m inp base r out lit dist →
     (∀ o r', compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .ok (o, r') →
-      o.size ≤ 2 ^ 23 →
-      ∃ m', codes.__loop_0 fuel m = some (.done (0#64, m')) ∧ CodesAt m' inp base r' o lit dist) ∧
+      (o.size ≤ 2 ^ 23 →
+        ∃ m', codes.__loop_0 fuel m = some (.done (0#64, m')) ∧ CodesAt m' inp base r' o lit dist) ∧
+      (2 ^ 23 < o.size → ∃ m', codes.__loop_0 fuel m = some (.done (ERR, m')))) ∧
     (∀ e, compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .error e →
       ∃ m', codes.__loop_0 fuel m = some (.done (ERR, m'))) := by
   intro n
@@ -269,7 +271,7 @@ theorem codes_loop {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : 
         exact ih r₁.bits.length (by omega) r₁ _ m₂ f (Nat.le_refl _) (by omega) (hc₁.keeps hk hO₂)
       · obtain ⟨m₂, hp⟩ := put_full (v := sym) hc₁.out (by omega)
         simp only [hp, beq_self_eq_true, ite_true]
-        refine ⟨fun o r' h ho => ?_, fun _ _ => ⟨m₂, rfl⟩⟩
+        refine ⟨fun o r' h => ⟨fun ho => ?_, fun _ => ⟨m₂, rfl⟩⟩, fun _ _ => ⟨m₂, rfl⟩⟩
         have := compressedData_grows _ _ _ _ _ _ _ (Nat.le_refl _) h
         simp at this; omega
     · have hnlt : ¬ (w sym < 0x100#64) := by
@@ -279,11 +281,11 @@ theorem codes_loop {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : 
       by_cases he : sym = 256
       · subst he
         simp only [show (256#64) = w 256 from rfl, beq_self_eq_true, ite_true]
-        refine ⟨fun o r' h _ => ?_, fun e h => absurd h (by simp)⟩
+        refine ⟨fun o r' h => ?_, fun e h => absurd h (by simp)⟩
         simp only [beq_self_eq_true, ite_true, Except.ok.injEq, Prod.mk.injEq] at h
         obtain ⟨h1, h2⟩ := h
         subst h1; subst h2
-        exact ⟨_, rfl, hc₁⟩
+        exact ⟨fun _ => ⟨_, rfl, hc₁⟩, fun hbig => absurd hc₁.out.cap (by omega)⟩
       · have h257 : 257 ≤ sym := by omega
         have hneq : (w sym == 256#64) = false := by
           rw [show (256#64) = w 256 from rfl, w_beq (by omega) (by omega)]; simp; omega
@@ -387,13 +389,16 @@ theorem codes_spec {inp : List UInt8} {base : Nat} {lit dist : List Nat} (hul : 
     (hud : Usable dist) {r : Reader} {out : Array UInt8} {m : MemState} {fuel : Nat}
     (hf : r.bits.length + 300 < fuel) (hc : CodesAt m inp base r out lit dist) :
     (∀ o r', compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .ok (o, r') →
-      o.size ≤ 2 ^ 23 → ∃ m', codes m fuel = some (0#64, m') ∧ CodesAt m' inp base r' o lit dist) ∧
+      (o.size ≤ 2 ^ 23 → ∃ m', codes m fuel = some (0#64, m') ∧ CodesAt m' inp base r' o lit dist) ∧
+      (2 ^ 23 < o.size → ∃ m', codes m fuel = some (ERR, m'))) ∧
     (∀ e, compressedData huffman (Code.ofLens lit) (Code.ofLens dist) out r = .error e →
       ∃ m', codes m fuel = some (ERR, m')) := by
   obtain ⟨hok, herr⟩ := codes_loop hul hud r.bits.length r out m fuel (Nat.le_refl _) hf hc
-  refine ⟨fun o r' h ho => ?_, fun e h => ?_⟩
-  · obtain ⟨m', hl, hc'⟩ := hok o r' h ho
+  refine ⟨fun o r' h => ⟨fun ho => ?_, fun ho => ?_⟩, fun e h => ?_⟩
+  · obtain ⟨m', hl, hc'⟩ := (hok o r' h).1 ho
     exact ⟨m', by unfold codes; rw [hl], hc'⟩
+  · obtain ⟨m', hl⟩ := (hok o r' h).2 ho
+    exact ⟨m', by unfold codes; rw [hl]⟩
   · obtain ⟨m', hl⟩ := herr e h
     exact ⟨m', by unfold codes; rw [hl]⟩
 
