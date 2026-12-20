@@ -661,4 +661,214 @@ theorem dyn_loop9 {inp : List UInt8} {base : Nat} {cl : List Nat} (hu : Usable c
                   rw [cons_replicate, show (11 + x) - 2 + 1 + 1 = (11 + x) by omega]
                 rw [this]; exact hL''
 
+/-! ## The header -/
+
+theorem codeLengthLengths_lt8 : ∀ (order : List Nat) (A : Array Nat) (r : Reader) A' r',
+    (∀ x ∈ A.toList, x < 8) → A.size = 19 →
+    (codeLengthLengths A order).run r = .ok (A', r') → (∀ x ∈ A'.toList, x < 8) ∧ A'.size = 19
+  | [], A, r, A', r', h8, hs, h => by
+    simp only [codeLengthLengths, Pure.pure, StateT.pure, Except.pure, StateT.run,
+      Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨h8, hs⟩
+  | j :: rest, A, r, A', r', h8, hs, h => by
+    simp only [codeLengthLengths, run_bind] at h
+    split at h
+    · rename_i v r₁ hv
+      have hv8 := readBits_lt hv
+      refine codeLengthLengths_lt8 rest _ r₁ A' r' (fun x hx => ?_) (by simp [hs]) h
+      simp only [Array.set!, Array.toList_setIfInBounds] at hx
+      rcases List.mem_or_eq_of_mem_set hx with hx | hx
+      · exact h8 x hx
+      · rw [hx]; simpa using hv8
+    · cases h
+
+theorem checkedCode_run (a : Alphabet) (ls : List Nat) (r : Reader) :
+    (checkedCode a ls).run r =
+      if kraftSum ls ≤ 2 ^ 15 ∧ allowedLengths a ls = true then .ok (Code.ofLens ls, r)
+      else .error (if kraftSum ls > 2 ^ 15 then .oversubscribedCode else .incompleteCode) := by
+  unfold checkedCode
+  by_cases h1 : kraftSum ls > 2 ^ 15
+  · simp only [h1, ite_true, show ¬ kraftSum ls ≤ 2 ^ 15 by omega, false_and, ite_false]; rfl
+  · by_cases h2 : allowedLengths a ls = true
+    · simp only [h1, h2, ite_false, ite_true, show kraftSum ls ≤ 2 ^ 15 by omega, and_self]; rfl
+    · have h2' : allowedLengths a ls = false := by simpa using h2
+      simp only [h1, h2', ite_false, Bool.false_eq_true, and_false]; rfl
+
+theorem w_lt_iff {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : (w a < w b) ↔ a < b := by
+  rw [BitVec.lt_def, w_toNat ha, w_toNat hb]
+
+/-- `dynamic` reads a dynamic block's header as `dynamicCodes` does, and leaves the tables of
+    its two codes in rows 0 and 1. -/
+theorem dynamic_spec {m : MemState} {inp : List UInt8} {base : Nat} {r : Reader}
+    (hR : Reading m inp base r) {fuel : Nat} (hf : 700 < fuel) :
+    (∀ lit dist r', (dynamicCodes huffman).run r = .ok ((lit, dist), r') →
+      ∃ m' litL distL, dynamic m fuel = some (0#64, m') ∧ lit = Code.ofLens litL ∧
+        dist = Code.ofLens distL ∧ Usable litL ∧ Usable distL ∧ TableFor m' 0 litL ∧
+        TableFor m' 1 distL ∧ Reading m' inp base r' ∧ SameIO m m') ∧
+    (∀ e, (dynamicCodes huffman).run r = .error e → ∃ m', dynamic m fuel = some (ERR, m')) := by
+  unfold dynamic
+  simp only [dynamicCodes, codeLengthCode, run_bind]
+  cases h1 : (readBits 5).run r with
+  | error e =>
+    rw [show (5#64) = w 5 from rfl, read_bits_fail hR (by decide) (show 5 < fuel by omega) h1]
+    simp only [beq_self_eq_true, ite_true]
+    exact ⟨fun _ _ _ h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+  | ok p =>
+  obtain ⟨a, r₁⟩ := p
+  obtain ⟨hrb1, hR₁⟩ := read_bits_ok hR (by decide) (show 5 < fuel by omega) h1
+  have ha := readBits_lt h1
+  simp only [show (5#64) = w 5 from rfl, hrb1, ne_ERR (show a < 2 ^ 63 by omega),
+    Bool.false_eq_true, ite_false]
+  cases h2 : (readBits 5).run r₁ with
+  | error e =>
+    rw [read_bits_fail hR₁ (by decide) (show 5 < fuel by omega) h2]
+    simp only [beq_self_eq_true, ite_true]
+    exact ⟨fun _ _ _ h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+  | ok p =>
+  obtain ⟨b, r₂⟩ := p
+  obtain ⟨hrb2, hR₂⟩ := read_bits_ok hR₁ (by decide) (show 5 < fuel by omega) h2
+  have hb := readBits_lt h2
+  simp only [hrb2, ne_ERR (show b < 2 ^ 63 by omega), Bool.false_eq_true, ite_false]
+  cases h3 : (readBits 4).run r₂ with
+  | error e =>
+    rw [show (4#64) = w 4 from rfl, read_bits_fail hR₂ (by decide) (show 4 < fuel by omega) h3]
+    simp only [beq_self_eq_true, ite_true]
+    exact ⟨fun _ _ _ h => by simp at h, fun _ _ => ⟨_, rfl⟩⟩
+  | ok p =>
+  obtain ⟨c, r₃⟩ := p
+  obtain ⟨hrb3, hR₃⟩ := read_bits_ok hR₂ (by decide) (show 4 < fuel by omega) h3
+  have hc := readBits_lt h3
+  simp only [show (4#64) = w 4 from rfl, hrb3, ne_ERR (show c < 2 ^ 63 by omega),
+    Bool.false_eq_true, ite_false, show (0x101#64) = w 257 from rfl, show (1#64) = w 1 from rfl,
+    w_add, show (0x11e#64) = w 286 from rfl, show (0x1e#64) = w 30 from rfl]
+  by_cases hlit : a + 257 > 286
+  · have : w 286 < w (a + 257) := (w_lt_iff (by omega) (by omega)).mpr hlit
+    simp only [this, ite_True_eq_True, hlit, ite_true]
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  have : ¬ (w 286 < w (a + 257)) := fun h => hlit ((w_lt_iff (by omega) (by omega)).mp h)
+  simp only [this, ite_False_eq_True, hlit, ite_false]
+  by_cases hdist : b + 1 > 30
+  · have : w 30 < w (b + 1) := (w_lt_iff (by omega) (by omega)).mpr hdist
+    simp only [this, ite_True_eq_True, hdist, ite_true]
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  have : ¬ (w 30 < w (b + 1)) := fun h => hdist ((w_lt_iff (by omega) (by omega)).mp h)
+  simp only [this, ite_False_eq_True, hdist, ite_false]
+  -- The code-length code's lengths.
+  obtain ⟨L0, hl3, hL0⟩ := dyn_loop3 19 0 fuel (((m.set_bitpos 0#64 (w (base + r₁.pos))).set_bitpos
+    0#64 (w (base + r₂.pos))).set_bitpos 0#64 (w (base + r₃.pos))) (by omega) (by omega)
+    (fun s h => absurd h (by omega))
+  simp only [show (0#64) = w 0 from rfl, hl3]
+  have hz : ∀ s, s < 19 → L0 (w s) = w ((Array.replicate 19 0).toList.getD s 0) := by
+    intro s hs; rw [hL0 s hs]; congr 1
+    rw [Array.toList_replicate, List.getD_eq_getElem?_getD, List.getElem?_replicate]; simp [hs]
+  obtain ⟨hok5, herr5⟩ := dyn_loop5 (c + 4) (by omega) (c + 4) 0 fuel ({ (((m.set_bitpos 0#64 (w (base + r₁.pos))).set_bitpos
+    0#64 (w (base + r₂.pos))).set_bitpos 0#64 (w (base + r₃.pos))) with lens := L0 } : MemState)
+    (Array.replicate 19 0) r₃
+    (by omega) (by omega) (by simp) hz ⟨hR₃.input.of_eq rfl rfl, hR₃.bits, hR₃.pos, hR₃.le⟩
+  rw [List.drop_zero] at hok5 herr5
+  simp only [run_bind]
+  cases h5 : (codeLengthLengths (Array.replicate 19 0) (List.take (c + 4) codeLengthOrder)).run r₃ with
+  | error e =>
+    obtain ⟨m', hm'⟩ := herr5 e h5
+    simp only [hm']
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  | ok p =>
+  obtain ⟨A, r₄⟩ := p
+  obtain ⟨m₅, hl5, hsz, hA, hR₄, hio5⟩ := hok5 A r₄ h5
+  obtain ⟨h8, -⟩ := codeLengthLengths_lt8 _ _ r₃ A r₄ (by simp) (by simp) h5
+  simp only [hl5]
+  have hlenA : A.toList.length = 19 := by simp [hsz]
+  have hLensA : LensAt m₅ 0 A.toList := by
+    intro s h
+    rw [Nat.zero_add, hA s (by omega), List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h,
+      Option.getD_some]
+  obtain ⟨m₆, hb6, hT6⟩ := build_spec (m := m₅) (c := 2) (base := 0) (ls := A.toList) .codeLength
+    (by decide) (by omega) (by omega) (fun l hl => by have := h8 l hl; omega) hLensA
+    (fuel := fuel) (by omega)
+  rw [hlenA] at hb6
+  have hb6' : build m₅ (w 2) (w 0) 0x13#64 KIND_CL fuel = _ := hb6
+  simp only [hb6', checkedCode_run]
+  by_cases hrej : ¬ (kraftSum A.toList ≤ 2 ^ 15 ∧ allowedLengths .codeLength A.toList = true)
+  · simp only [hrej, ite_false, beq_self_eq_true, ite_true]
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  have hacc := Decidable.of_not_not hrej
+  simp only [hacc, and_self, ite_true, ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true,
+    ite_false]
+  obtain ⟨H6, N6, Y6, rfl, hT6', hH6, hY6⟩ := hT6 hacc
+  -- The code lengths of the two codes.
+  have hu : Usable A.toList := ⟨fun l hl => by have := h8 l hl; omega, hacc.1, by omega⟩
+  have hL6 : LoopAt { m₅ with hcount := H6, next := N6, hsym := Y6 } inp base r₄ A.toList [] :=
+    ⟨⟨hR₄.input.of_eq rfl rfl, hR₄.bits, hR₄.pos, hR₄.le⟩, hT6', fun s h => absurd h (by simp),
+      fun l hl => by simp at hl⟩
+  obtain ⟨hok9, herr9⟩ := dyn_loop9 hu hlenA (a + 257 + (b + 1)) (by omega) (a + 257 + (b + 1)) []
+    r₄ _ fuel (by simp) (by omega) hL6
+  simp only [List.getLast?_nil, List.length_nil, List.nil_append] at hok9 herr9
+  cases h9 : (codeLengths huffman (Code.ofLens A.toList) none (a + 257 + (b + 1)) 0 0).run r₄ with
+  | error e =>
+    obtain ⟨m', hm'⟩ := herr9 e h9
+    simp only [hm']
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  | ok p =>
+  obtain ⟨Ls, r₅⟩ := p
+  obtain ⟨m₇, hl9, hL7, hF7⟩ := hok9 Ls r₅ h9
+  simp only [hl9]
+  have hLs : Ls.length = a + 257 + (b + 1) := codeLengths_length huffman _ _ _ _ _ _ _ _ h9
+  -- The literal/length code.
+  have hLensLit : LensAt m₇ 0 (Ls.take (a + 257)) := by
+    intro s h
+    simp only [List.length_take] at h
+    rw [List.getElem_take]; exact hL7.lens s (by omega)
+  obtain ⟨m₈, hb8, hT8⟩ := build_spec (m := m₇) (c := 0) (base := 0) (ls := Ls.take (a + 257))
+    .literalLength (by decide) (by simp; omega) (by simp; omega)
+    (fun l hl => hL7.le15 l (List.mem_of_mem_take hl)) hLensLit (fuel := fuel) (by omega)
+  have hlt : (Ls.take (a + 257)).length = a + 257 := by simp; omega
+  rw [hlt] at hb8
+  have hb8' : build m₇ (w 0) (w 0) (w (a + 257)) (w 1) fuel = _ := hb8
+  simp only [hb8']
+  by_cases hrejL : ¬ (kraftSum (Ls.take (a + 257)) ≤ 2 ^ 15 ∧
+      allowedLengths .literalLength (Ls.take (a + 257)) = true)
+  · simp only [hrejL, ite_false, beq_self_eq_true, ite_true]
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  have haccL := Decidable.of_not_not hrejL
+  simp only [haccL, and_self, ite_true, ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true,
+    ite_false]
+  obtain ⟨H8, N8, Y8, rfl, hT8', hH8, hY8⟩ := hT8 haccL
+  -- The distance code.
+  have hLensDist : LensAt { m₇ with hcount := H8, next := N8, hsym := Y8 } (a + 257)
+      (Ls.drop (a + 257)) := by
+    intro s h
+    show m₇.lens _ = _
+    rw [List.getElem_drop]
+    have := hL7.lens (a + 257 + s) (by simp at h; omega)
+    rwa [Nat.zero_add] at this
+  obtain ⟨m₉, hb9, hT9⟩ := build_spec (m := { m₇ with hcount := H8, next := N8, hsym := Y8 })
+    (c := 1) (base := a + 257) (ls := Ls.drop (a + 257)) .distance (by decide) (by simp; omega)
+    (by simp; omega) (fun l hl => hL7.le15 l (List.mem_of_mem_drop hl)) hLensDist (fuel := fuel)
+    (by omega)
+  have hld : (Ls.drop (a + 257)).length = b + 1 := by simp; omega
+  rw [hld] at hb9
+  have hb9' : build { m₇ with hcount := H8, next := N8, hsym := Y8 } (w 1) (w (a + 257)) (w (b + 1))
+      KIND_DIST fuel = _ := hb9
+  simp only [hb9']
+  by_cases hrejD : ¬ (kraftSum (Ls.drop (a + 257)) ≤ 2 ^ 15 ∧
+      allowedLengths .distance (Ls.drop (a + 257)) = true)
+  · simp only [hrejD, ite_false, beq_self_eq_true, ite_true]
+    exact ⟨fun _ _ _ h => (nomatch h), fun _ _ => ⟨_, rfl⟩⟩
+  have haccD := Decidable.of_not_not hrejD
+  simp only [haccD, and_self, ite_true, ne_ERR (show 0 < 2 ^ 63 by omega), Bool.false_eq_true,
+    ite_false]
+  obtain ⟨H9, N9, Y9, rfl, hT9', hH9, hY9⟩ := hT9 haccD
+  refine ⟨fun lit dist r' h => ?_, fun e h => (nomatch h)⟩
+  simp only [StateT.run_pure, Pure.pure, Except.pure, run_StateT_pure, Except.ok.injEq,
+    Prod.mk.injEq] at h
+  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := h
+  refine ⟨_, Ls.take (a + 257), Ls.drop (a + 257), rfl, rfl, rfl,
+    ⟨fun l hl => hL7.le15 l (List.mem_of_mem_take hl), haccL.1, by omega⟩,
+    ⟨fun l hl => hL7.le15 l (List.mem_of_mem_drop hl), haccD.1, by omega⟩,
+    hT8'.of_frame (by decide) (by omega) (c' := 1) (by decide) (by decide) hH9 hY9, hT9',
+    ⟨hL7.read.input.of_eq rfl rfl, hL7.read.bits, hL7.read.pos, hL7.read.le⟩,
+    ⟨hF7.io.input.trans hio5.input, hF7.io.in_len.trans hio5.in_len,
+      hF7.io.window.trans hio5.window, hF7.io.out_len.trans hio5.out_len⟩⟩
+
 end Proofs.ZlibInflate
