@@ -2,7 +2,7 @@
 
 This folder holds Zensin translations of code from [Rattle](https://github.com/anthropics/rattle), and Lean proof suites for that code that are written independently of Rattle. Only Rattle's code is ported. Rattle's proofs are not.
 
-Nothing has been ported yet.
+Ported so far: exprc, Rattle's compiler from expressions to x86-64 Linux programs. See [the ported files table](#ported-files).
 
 ## Layout and licenses
 
@@ -70,7 +70,8 @@ If a proof turns out to have drawn on any of the sources that aren't allowed, do
 
 | Zensin file | Rattle source | Upstream commit | Outside notices |
 |---|---|---|---|
-| | | | |
+| `zsrc/rattle_exprc.zs` | `rattle/examples/exprc/src/{lib,expr,evaluate,assembler,link,elf}.rt`, `rattle/examples/exprc/cli/src/parse.rt` | `3237c1496bb7` | None |
+| `zsrc/rattle_exprc_cli.c` | `rattle/examples/exprc/cli/src/main.rt` | `3237c1496bb7` | None |
 
 ## Naming
 
