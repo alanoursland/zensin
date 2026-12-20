@@ -19,12 +19,13 @@
      marked.
 
    Choices about behavior that the RFC leaves open are substantive
-   changes, and each is marked `DECISION` where `Inflate.lean`,
-   `Huffman.lean` or `Tables.lean` makes it. The rules here use those
-   files' tables, canonical codes (`codeOf`) and rules for code lengths
-   (`allowedLengths`), and so make the same decisions.
+   changes, and each is marked `DECISION`, both where `Bits.lean`,
+   `Inflate.lean`, `Huffman.lean` or `Tables.lean` makes it and here, at
+   the rule that makes the same choice. The rules use those files'
+   tables, canonical codes (`codeOf`) and rules for code lengths
+   (`allowedLengths`).
 -/
-import Deflate.Inflate
+import Deflate.Tables
 
 /-!
 `Inflate.lean` says what a stream decodes to by decoding it, a bit at a time. This file says
@@ -34,6 +35,13 @@ the rules can build it, and invalid if they can't.
 
 The rules are meant to be read beside the RFC. `Proofs/Soundness.lean` and
 `Proofs/Completeness.lean` prove that they and `inflate` agree: `inflateAfter_iff`.
+
+The rules don't use the decoder, but they share these definitions with it: `bitsOf`,
+`codeOf`, `allowedLengths`, `lengthRanges`, `distanceRanges`, `fixedLiteralLengths`,
+`fixedDistanceLengths` and `codeLengthOrder`. A mistake in one of them would be the same
+mistake on both sides, so the agreement theorems can't find it. They are checked against
+the RFC by the theorems in `Tables.lean` and `Huffman.lean`, by `audit/tables.py`, and by
+the tests against zlib.
 -/
 
 namespace Deflate.Relation
@@ -59,7 +67,16 @@ def copied (out : List UInt8) (distance : Nat) : Nat → List UInt8
     o ++ [o.getD (o.length - distance) 0]
 
 /-- §3.2.5: `bits` are a length or distance symbol's extra bits, and `value` is what they
-    give with that symbol's range. -/
+    give with that symbol's range: the low end of the range, plus the number the bits spell.
+
+    DECISION: the extra bits are read least-significant bit first, like every data element
+    in §3.1.1, as RFC 1951 erratum 7764 (reported, not verified) proposes. §3.2.5 says they
+    are "stored with the most-significant bit first", which contradicts §3.1.1. `readBits`
+    in `Bits.lean` makes the same choice.
+
+    DECISION (zlib): every value of the extra bits is allowed, and the range's `high` isn't
+    read. For length symbol 284 with extra bits 31, this gives length 258, which the RFC's
+    table doesn't list for 284. See `lengthRanges`. -/
 def RangeValue (r : Range) (value : Nat) (bits : List Bool) : Prop :=
   ∃ v, v < 2 ^ r.extra ∧ value = r.low + v ∧ bits = lsbBits r.extra v
 
@@ -67,15 +84,16 @@ def RangeValue (r : Range) (value : Nat) (bits : List Bool) : Prop :=
     and distance code lengths `dist`. `Symbols lit dist out bits out'` says that the symbols in
     `bits`, ending with end-of-block, turn the output `out` into `out'`. -/
 inductive Symbols (lit dist : List Nat) : List UInt8 → List Bool → List UInt8 → Prop
-  /-- "if value = end of block (256) break from loop". -/
+  /-- "if value = end of block (256) break from loop". Every block ends with symbol 256, so
+      a literal/length code without one has no derivation. -/
   | endOfBlock {out w} : CodeWord lit 256 w → Symbols lit dist out w out
   /-- "if value < 256 copy value (literal byte) to output stream". -/
   | literal {out w rest out'} (b : Nat) : b < 256 → CodeWord lit b w →
       Symbols lit dist (out ++ [b.toUInt8]) rest out' →
       Symbols lit dist out (w ++ rest) out'
-  /-- "otherwise (value = 257..285) decode distance from input stream, move backwards
+  /-- "otherwise (value = 257..285)", "decode distance from input stream", "move backwards
       distance bytes in the output stream, and copy length bytes from this position to the
-      output stream". "a distance cannot refer past the beginning of the output stream". -/
+      output stream." "a distance cannot refer past the beginning of the output stream". -/
   | copy {out w lr length lbits dw dr distance dbits rest out'} (s d : Nat) :
       CodeWord lit s w → lengthRanges[s - 257]? = some lr → 257 ≤ s → RangeValue lr length lbits →
       CodeWord dist d dw → distanceRanges[d]? = some dr → RangeValue dr distance dbits →
@@ -111,22 +129,28 @@ def clLensOf (vals : List Nat) : List Nat :=
   (codeLengthOrder.zip vals).foldl (fun lens (s, v) => lens.set s v) (List.replicate 19 0)
 
 /-- §3.2.7: the header of a dynamic block, which gives literal/length code lengths `lit` and
-    distance code lengths `dist`. -/
+    distance code lengths `dist`.
+
+    `nlit` and `ndist` are the numbers of literal/length and distance code lengths, HLIT + 257
+    and HDIST + 1. The header's 5-bit fields hold `nlit - 257` and `ndist - 1`. -/
 inductive Header : List Nat → List Nat → List Bool → Prop
-  | mk {vals lens seq} (hlit hdist : Nat) :
-      -- "HLIT, # of Literal/Length codes - 257 (257 - 286)"
-      257 ≤ hlit → hlit ≤ 286 →
+  | mk {vals lens seq} (nlit ndist : Nat) :
+      -- "HLIT, # of Literal/Length codes - 257 (257 - 286)". DECISION: at most 286.
+      257 ≤ nlit → nlit ≤ 286 →
       -- "HDIST, # of Distance codes - 1 (1 - 32)". DECISION (zlib): at most 30.
-      1 ≤ hdist → hdist ≤ 30 →
+      1 ≤ ndist → ndist ≤ 30 →
       -- "HCLEN, # of Code Length codes - 4 (4 - 19)", and "(HCLEN + 4) x 3 bits".
       4 ≤ vals.length → vals.length ≤ 19 → (∀ v ∈ vals, v < 8) →
+      -- DECISION (zlib): which incomplete codes are allowed; see `allowedLengths`.
       allowedLengths .codeLength (clLensOf vals) →
-      -- "all code lengths form a single sequence of HLIT + HDIST + 258 values".
-      LengthSeq (clLensOf vals) none lens seq → lens.length = hlit + hdist →
-      allowedLengths .literalLength (lens.take hlit) →
-      allowedLengths .distance (lens.drop hlit) →
-      Header (lens.take hlit) (lens.drop hlit)
-        (lsbBits 5 (hlit - 257) ++ lsbBits 5 (hdist - 1) ++ lsbBits 4 (vals.length - 4) ++
+      -- "all code lengths form a single sequence of HLIT + HDIST + 258 values", that is,
+      -- nlit + ndist of them. DECISION: exactly that many, so a repeat can't run past the
+      -- last one.
+      LengthSeq (clLensOf vals) none lens seq → lens.length = nlit + ndist →
+      allowedLengths .literalLength (lens.take nlit) →
+      allowedLengths .distance (lens.drop nlit) →
+      Header (lens.take nlit) (lens.drop nlit)
+        (lsbBits 5 (nlit - 257) ++ lsbBits 5 (ndist - 1) ++ lsbBits 4 (vals.length - 4) ++
           vals.flatMap (lsbBits 3) ++ seq)
 
 /-- §3.2.3: one block, which starts `pos` bits into the stream. `Block pos final out bits out'`

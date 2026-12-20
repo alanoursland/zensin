@@ -3,6 +3,7 @@
 
    Copyright (c) 2026 Alan Oursland. MIT License, see LICENSE at the repository root.
    Written from the definitions in specs/Deflate; see specs/Deflate/README.md. -/
+import Deflate.Inflate
 import Deflate.Relation
 
 namespace Deflate.Proofs

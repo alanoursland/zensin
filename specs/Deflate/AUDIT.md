@@ -88,6 +88,29 @@ By a separate Claude session on 2026-12-19, at commit `a64d137`, under the same 
 | F5 | Under reading (b) of F2, row 284 should be marked as departing from the RFC, like HDIST | Disagreed: §3.3 requires accepting every valid stream, so accepting more can't break compliance; only rejecting can | The README says which rows break compliance under which reading, and why 284 doesn't |
 | F6 | `truncated` is also the error when the input ends inside bits that start no code, which its description didn't say | Confirmed; the reason needn't match zlib's | `Error.truncated`'s description says so |
 
-It also confirmed that every quotation is accurate, that the tables match the RFC, that the theorems in `PrefixCode.lean` and `Adler.lean` say what the README says, and that the proofs use only Lean's standard axioms.
+It also confirmed that every quotation then in the specification was accurate, that the tables match the RFC, that the theorems in `PrefixCode.lean` and `Adler.lean` say what the README says, and that the proofs use only Lean's standard axioms.
 
 It could not check other zlib versions or forks, raw DEFLATE with a preset dictionary (the executable doesn't offer it), `windowBits` 9–14, or streams far above 100 KB.
+
+## Third audit: the relational form
+
+By a separate Claude session on 2026-12-20, at commit `9bb2f4c`, under the same clean-room rule. It audited `Relation.lean` against RFC 1951 §3.1.1 and §3.2.2–3.2.7, and the proofs that the rules and the decoder agree (`Soundness.lean`, `Completeness.lean`). It found no rule that departs from the RFC or the documented decisions.
+
+Its evidence:
+- **Mutations.** It made 36 wrong changes to the rules and 10 to the decoder, and each one broke a proof. Many of them change a rule's arguments, so they would break a proof whatever they meant. But the proofs use each premise on substance: the copy case needs the distance bound, for example, and the end-of-block case needs `257 ≤ s`.
+- **Hand derivations.** It derived a dynamic block from the rules by hand, with a repeat code 16 that crosses into the distance lengths. It also proved that a block of type 11 has no derivation.
+- **zlib.** It compared 24 hand-built streams with zlib: on acceptance, output and `consumed`, they all agree.
+
+Its findings, each checked again before acting on it:
+
+| | Finding | Verdict | Done |
+|---|---|---|---|
+| F1 | `RangeValue` cites §3.2.5 but reads extra bits least-significant bit first, which §3.2.5 contradicts, with no `DECISION` mark. The file's header listed the files that mark decisions, but not `Bits.lean`, where this one is made | Confirmed | `RangeValue` marks the decision and cites erratum 7764. The header lists `Bits.lean`, and says each decision is marked both where the decoder makes it and at the rule |
+| F2 | The agreement theorems can't find a mistake in a definition the rules share with the decoder. Swapping 8 and 7 in `codeLengthOrder`, or changing three length rows so they still fit together, built every proof. The comment in `Tables.lean` that a typing mistake fails the build was wrong | Confirmed | The README and `Relation.lean` say which definitions are trusted, and how each is checked. `Tables.lean` states the tables' columns and `codeLengthOrder` a second time, typed from the RFC's text (`lengthRanges_columns`, `distanceRanges_columns`, `codeLengthOrder_eq`), and its comment says what those checks can and can't catch. `audit/tables.py` now checks `codeLengthOrder` and the fixed lengths too, and exits with status 1 if any row differs. Both of the auditor's edits now fail |
+| F3 | Other decisions are only implied by the rules: 284 with extra bits 31 means 258; which incomplete codes are allowed; a repeat past the last length; every block needs symbol 256 | Confirmed | Each premise that makes one of these choices now carries a `DECISION` comment or a note in its doc comment |
+| F4 | One quotation of §3.2.3's pseudocode joined lines with a comma that isn't in the RFC. `audit/quotes.py` flagged it, but hadn't been run since `Relation.lean` was added | Confirmed | The fragments are quoted separately, and `quotes.py` finds no misquotation |
+| F5 | `hlit` and `hdist` meant HLIT + 257 and HDIST + 1, beside quotations where HLIT is the 5-bit field | Agreed | Renamed `nlit` and `ndist`, and the rule's doc comment explains them |
+| F6 | `Relation.lean` imported the decoder, which it doesn't need | Agreed | It imports only `Tables.lean`, so the rules can't use the decoder by accident |
+| F7 | Two corollaries the README relied on weren't stated: the rules derive at most one result, and a rejected stream has no derivation | Agreed | `decodes_unique` and `not_decodes_of_error` |
+
+It could not check other zlib versions, window sizes other than 15, or raw DEFLATE with history through the executable. It relied on the build, the axioms and the mutations, not a line-by-line reading of every internal lemma.

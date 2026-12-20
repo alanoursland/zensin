@@ -104,7 +104,7 @@ The one **(zlib)** row accepts streams that the strict reading rejects. zlib's c
 
 zlib's behavior can change between versions, and forks such as zlib-ng may differ. These rows, in both tables, describe zlib 1.3, used with `windowBits` 15, or −15 for raw streams: Python's defaults. With `windowBits` 0, which takes the window size from the zlib header, zlib does enforce CINFO, but whether it rejects a stream then depends on how the caller buffers the output: a stream with CINFO 0 and a copy from 300 bytes back is accepted if decompressed in one call, and rejected as "too far back" if read 64 output bytes at a time. That isn't a property of the stream, so no specification can match it. The tests refuse to run against any zlib whose version isn't 1.3.x, and say why, so a different zlib can't produce misleading failures. To move to another version, check each **(zlib)** row against it, then update `ORACLE_VERSION` in the tests.
 
-## What is proved, and what isn't yet
+## What is proved, and what is trusted
 
 Proved now, in the files above. The proofs use no axioms beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`).
 
@@ -127,6 +127,13 @@ These are the facts every decoder proof builds on.
 **What `inflate` decodes, the rules allow.** [`Relation.lean`](Relation.lean) states what a valid stream is as rules over blocks and symbols, with no loops or state, meant to be read beside the RFC: `Relation.Decodes history input output consumed`. In [`Proofs/Soundness.lean`](Proofs/Soundness.lean), `inflateAfter_sound` proves that whenever `inflateAfter history input` succeeds, the rules derive the same output and the same `consumed` (`inflate_sound` for no history). The proof follows the decoder step by step: each step's bits are shown to be the ones its rule names, from the block header bits to each symbol's code word and extra bits. Changing the stored-block padding rule to count from the block's start rather than after its 3 header bits breaks it.
 
 **What the rules allow, `inflate` decodes.** In [`Proofs/Completeness.lean`](Proofs/Completeness.lean), `inflateAfter_complete` proves the converse: if `Relation.Decodes history input output consumed`, then `inflateAfter history input` returns exactly that output and `consumed`. Together, `inflateAfter_iff` and `inflate_iff` say that the decoder and the rules define the same thing: a stream is accepted exactly when the rules derive it, with the same result. Where the rules name a symbol's code word, the decoder reads that symbol because the code is a prefix code (`decodeSymbol_ofLens`). Every code the rules use is one it covers: the fixed codes, and in a dynamic block the codes that `allowedLengths` allows, whose Kraft sum is at most 2^15 (`allowedLengths_kraftSum`), with lengths of at most 15 (`LengthSeq.le_15`). Weakening the copy rule to let a distance reach one byte before the start of the output breaks the proof, though soundness still holds.
+
+Two corollaries make the "exactly" precise. The rules derive at most one output and one `consumed` for a stream (`decodes_unique`), and when `inflateAfter` rejects a stream, the rules derive nothing for it (`not_decodes_of_error`).
+
+**What the agreement can't check.** The rules don't use the decoder, but they share some definitions with it: `bitsOf`, `codeOf`, `allowedLengths`, the length and distance tables, the fixed code lengths and `codeLengthOrder`. A mistake in one of them would be the same mistake on both sides, so `inflateAfter_iff` would still hold. The independent audit showed this: swapping 8 and 7 in `codeLengthOrder` built every proof. These definitions are trusted, and checked in other ways:
+- the theorems in `Tables.lean` and `Huffman.lean`. Some state the RFC's columns and order a second time (`lengthRanges_columns`, `distanceRanges_columns`, `codeLengthOrder_eq`), so that a change to one copy alone fails the build. Others check §3.2.2's worked examples and §3.2.6's fixed codes.
+- [`audit/tables.py`](audit/tables.py), which compares every table with the RFC's text and fails if any row differs, other than the documented row for 284.
+- the tests against zlib.
 
 **Bytes after the stream don't matter.** `inflateAfter_append`: if `inflateAfter history input` succeeds, then `inflateAfter history (input ++ extra)` gives the same output and the same `consumed`, whatever `extra` is. It follows from the two directions, since the rules never look past the stream's last bit.
 

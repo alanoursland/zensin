@@ -76,8 +76,43 @@ def fixedDistanceLengths : List Nat := List.replicate 32 5
 def codeLengthOrder : List Nat :=
   [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-/-! Checks of the tables. They restate what the RFC's tables show, so that a typing
-    mistake in a table above fails the build. -/
+/-! Checks of the tables.
+
+    The decoder and the rules in `Relation.lean` share these tables, so the theorems that
+    they agree can't find a mistake in one: it would be the same mistake on both sides. The
+    tables are trusted, and checked three ways:
+    - the theorems below. Some state the RFC's columns a second time, separately from the
+      definitions above, so that editing one copy alone fails the build. The others check
+      that the rows fit together. A mistake made the same way in both copies, or one that
+      keeps the rows fitting together, still builds.
+    - `audit/tables.py`, which compares the tables with the RFC's text.
+    - the tests against zlib. -/
+
+/-- §3.2.5's columns for the length symbols, typed a second time from the RFC: the extra
+    bits, and the lowest length, of symbols 257 to 285. -/
+theorem lengthRanges_columns :
+    lengthRanges.map (·.extra) =
+      [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0] ∧
+    lengthRanges.map (·.low) =
+      [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258] := by
+  decide
+
+/-- §3.2.5's columns for the distance symbols, typed a second time from the RFC: the extra
+    bits, and the lowest distance, of symbols 0 to 29. -/
+theorem distanceRanges_columns :
+    distanceRanges.map (·.extra) =
+      [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13] ∧
+    distanceRanges.map (·.low) =
+      [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+        1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577] := by
+  decide
+
+/-- §3.2.7's order of the code-length code lengths, typed a second time from the RFC. -/
+theorem codeLengthOrder_eq :
+    codeLengthOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15] := by
+  decide
 
 theorem lengthRanges_count : lengthRanges.length = 29 := by decide
 theorem distanceRanges_count : distanceRanges.length = 30 := by decide

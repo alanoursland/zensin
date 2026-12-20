@@ -414,7 +414,7 @@ theorem codeLengthCode_parses {vals : List Nat} (h19 : vals.length ≤ 19)
 theorem header_good {ll dl : List Nat} {w : List Bool} (hh : Header ll dl w) :
     GoodLens ll ∧ GoodLens dl := by
   cases hh with
-  | @mk vals lens seq hlit hdist _ _ _ _ _ _ _ _ hseq _ hll hdl =>
+  | @mk vals lens seq nlit ndist _ _ _ _ _ _ _ _ hseq _ hll hdl =>
     have hle := LengthSeq.le_15 hseq (by intro p hp; cases hp)
     exact ⟨⟨fun l hl => hle l (List.mem_of_mem_take hl), allowedLengths_kraftSum hll⟩,
       ⟨fun l hl => hle l (List.mem_of_mem_drop hl), allowedLengths_kraftSum hdl⟩⟩
@@ -422,26 +422,26 @@ theorem header_good {ll dl : List Nat} {w : List Bool} (hh : Header ll dl w) :
 theorem dynamicCodes_parses {ll dl : List Nat} {hbits : List Bool} (hh : Header ll dl hbits) :
     Parses (dynamicCodes huffman) hbits (Code.ofLens ll, Code.ofLens dl) := by
   cases hh with
-  | @mk vals lens seq hlit hdist h1 h2 h3 h4 h5 h6 h8 hal hseq hlen hll hdl =>
+  | @mk vals lens seq nlit ndist h1 h2 h3 h4 h5 h6 h8 hal hseq hlen hll hdl =>
     have hcl : GoodLens (clLensOf vals) := ⟨clLensOf_le h8, allowedLengths_kraftSum hal⟩
     intro r rest h
     unfold dynamicCodes
-    rw [(readBits_parses 5 (hlit - 257) (by omega)).bind_run
-      (rest := lsbBits 5 (hdist - 1) ++ lsbBits 4 (vals.length - 4) ++
+    rw [(readBits_parses 5 (nlit - 257) (by omega)).bind_run
+      (rest := lsbBits 5 (ndist - 1) ++ lsbBits 4 (vals.length - 4) ++
         vals.flatMap (lsbBits 3) ++ seq ++ rest) (by rw [h]; simp only [List.append_assoc])]
     dsimp only
-    rw [(readBits_parses 5 (hdist - 1) (by omega)).bind_run
+    rw [(readBits_parses 5 (ndist - 1) (by omega)).bind_run
       (rest := lsbBits 4 (vals.length - 4) ++ vals.flatMap (lsbBits 3) ++ seq ++ rest)
       (by simp only [List.append_assoc])]
     dsimp only
     rw [(readBits_parses 4 (vals.length - 4) (by omega)).bind_run
       (rest := vals.flatMap (lsbBits 3) ++ seq ++ rest) (by simp only [List.append_assoc])]
     dsimp only
-    rw [show hlit - 257 + 257 = hlit by omega, show hdist - 1 + 1 = hdist by omega,
+    rw [show nlit - 257 + 257 = nlit by omega, show ndist - 1 + 1 = ndist by omega,
       show vals.length - 4 + 4 = vals.length by omega, ite_of_not (by omega), ite_of_not (by omega)]
     rw [(codeLengthCode_parses h6 h8 hal).bind_run (rest := seq ++ rest)
       (by simp only [List.append_assoc])]
-    rw [(codeLengths_parses (clLensOf vals) hcl (hlit + hdist) none 0 0 lens seq
+    rw [(codeLengths_parses (clLensOf vals) hcl (nlit + ndist) none 0 0 lens seq
       (by simpa using hseq) (by simpa using hlen)).bind_run (rest := rest) rfl]
     simp only [List.replicate_zero, List.nil_append]
     rw [(checkedCode_parses hll).bind_run (rest := rest) rfl,
@@ -594,6 +594,21 @@ theorem inflateAfter_iff (history input : List UInt8) (d : Decoded) :
 theorem inflate_iff (input : List UInt8) (d : Decoded) :
     inflate input = .ok d ↔ Decodes [] input d.output d.consumed :=
   inflateAfter_iff [] input d
+
+/-- The rules derive at most one output and one `consumed` for a stream. -/
+theorem decodes_unique {history input o o' : List UInt8} {c c' : Nat}
+    (h : Decodes history input o c) (h' : Decodes history input o' c') : o = o' ∧ c = c' := by
+  have e := (inflateAfter_complete h).symm.trans (inflateAfter_complete h')
+  simp only [Except.ok.injEq, Decoded.mk.injEq] at e
+  exact e
+
+/-- When `inflateAfter` rejects a stream, the rules derive nothing for it. -/
+theorem not_decodes_of_error {history input : List UInt8} {e : Error}
+    (he : inflateAfter history input = .error e) (output : List UInt8) (consumed : Nat) :
+    ¬ Decodes history input output consumed := by
+  intro h
+  rw [inflateAfter_complete h] at he
+  cases he
 
 /-- Bytes after a stream don't change what it decodes to, or how many bytes it takes up. -/
 theorem inflateAfter_append (history input extra : List UInt8) (d : Decoded)
