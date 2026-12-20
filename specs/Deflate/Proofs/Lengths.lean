@@ -106,29 +106,29 @@ theorem repeatOf_le (prev : Option Nat) (sym : Nat) (hp : ∀ p, prev = some p �
 
 /-- Every code length that `codeLengths` gives is at most 15: it is a code-length symbol
     below 16, a repeat of an earlier one, or a zero. -/
-theorem codeLengths_le (clCode : Code) :
+theorem codeLengths_le (sr : SymbolReader) (clCode : Code) :
     ∀ (n : Nat) (prev : Option Nat) (value owed : Nat),
       (∀ p, prev = some p → p ≤ 15) → value ≤ 15 →
-      Ensures (codeLengths clCode prev n value owed) fun lens => ∀ l ∈ lens, l ≤ 15
+      Ensures (codeLengths sr clCode prev n value owed) fun lens => ∀ l ∈ lens, l ≤ 15
   | 0, _, _, 0, _, _ => Ensures.pure (by simp)
   | 0, _, _, _ + 1, _, _ => Ensures.fail _
   | n + 1, _, value, owed + 1, _, hv => by
     unfold codeLengths
-    refine (codeLengths_le clCode n _ value owed (by simp [hv]) hv).bind fun rest hr => ?_
+    refine (codeLengths_le sr clCode n _ value owed (by simp [hv]) hv).bind fun rest hr => ?_
     exact Ensures.pure (by simp only [List.mem_cons]; rintro l (rfl | hl) <;> simp_all)
   | n + 1, prev, value, 0, hp, hv => by
     unfold codeLengths
     refine (Ensures.trivial _).bind fun sym _ => ?_
     split
     · rename_i hs
-      refine (codeLengths_le clCode n _ 0 0 (by simp; omega) (Nat.zero_le _)).bind
+      refine (codeLengths_le sr clCode n _ 0 0 (by simp; omega) (Nat.zero_le _)).bind
         fun rest hr => Ensures.pure ?_
       simp only [List.mem_cons]; rintro l (rfl | hl)
       · omega
       · exact hr l hl
     · refine (repeatOf_le prev sym hp).bind fun vc hvc => ?_
       obtain ⟨v, c⟩ := vc
-      refine (codeLengths_le clCode n _ v (c - 1) (by simpa using hvc) hvc).bind
+      refine (codeLengths_le sr clCode n _ v (c - 1) (by simpa using hvc) hvc).bind
         fun rest hr => Ensures.pure ?_
       simp only [List.mem_cons]; rintro l (rfl | hl)
       · exact hvc
@@ -141,8 +141,8 @@ theorem codeLengthCode_wellFormed (hclen : Nat) : Ensures (codeLengthCode hclen)
     checkedCode_wellFormed _ fun l hl => Nat.le_trans (h l hl) (by decide)
 
 /-- Both codes that a dynamic block defines are well formed. -/
-theorem dynamicCodes_wellFormed :
-    Ensures dynamicCodes fun c => WellFormed c.1 ∧ WellFormed c.2 := by
+theorem dynamicCodes_wellFormed (sr : SymbolReader) :
+    Ensures (dynamicCodes sr) fun c => WellFormed c.1 ∧ WellFormed c.2 := by
   unfold dynamicCodes
   refine (Ensures.trivial _).bind fun _ _ => (Ensures.trivial _).bind fun _ _ =>
     (Ensures.trivial _).bind fun _ _ => ?_
@@ -151,7 +151,7 @@ theorem dynamicCodes_wellFormed :
   · split
     · exact Ensures.fail _
     · refine (Ensures.trivial _).bind fun clCode _ => ?_
-      refine (codeLengths_le clCode _ none 0 0 (by simp) (Nat.zero_le _)).bind
+      refine (codeLengths_le sr clCode _ none 0 0 (by simp) (Nat.zero_le _)).bind
         fun lens hl => ?_
       refine (checkedCode_wellFormed _ fun l h => hl l (List.mem_of_mem_take h)).bind
         fun lit hlit => ?_
@@ -160,9 +160,9 @@ theorem dynamicCodes_wellFormed :
       exact Ensures.pure ⟨hlit, hdist⟩
 
 /-- For a well-formed code, every code word the decoder can be given decodes to its own
-    symbol: the hypotheses of `decodeSymbol_ofLens`, discharged by `WellFormed`. Together
-    with `fixedLiteral_wellFormed`, `fixedDistance_wellFormed`, `codeLengthCode_wellFormed`
-    and `dynamicCodes_wellFormed`, this covers every code that `inflate` decodes with. -/
+    symbol: the hypotheses of `decodeSymbol_ofLens`, discharged by `WellFormed`.
+    `inflateAfter_wellFormed` in `WellFormedCodes.lean` shows that `inflate` reads every
+    symbol with a well-formed code. -/
 theorem WellFormed.decodeSymbol {c : Code} (hc : WellFormed c) :
     ∃ lens, c = Code.ofLens lens ∧
       ∀ {s code l : Nat}, codeOf lens s = some code → lens[s]? = some l →

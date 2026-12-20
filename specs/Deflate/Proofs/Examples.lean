@@ -18,7 +18,7 @@ def exampleCodeLengthCode : Code :=
     (1 + 6 + 5)". The RFC writes the extra bits as numbers, most-significant bit first, so
     11 is 3 and 10 is 2; in the stream they are least-significant bit first (§3.1.1). -/
 theorem codeLengths_example :
-    (match (codeLengths exampleCodeLengthCode none 12 0 0).run
+    (match (codeLengths huffman exampleCodeLengthCode none 12 0 0).run
         { bits := [false] ++ [true, false] ++ [true, true] ++ [true, false] ++ [false, true],
           pos := 0 } with
       | .ok (lens, r) => lens == List.replicate 12 8 && r.bits.isEmpty

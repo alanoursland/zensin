@@ -20,6 +20,7 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Inflate.lean`](Inflate.lean) | §3.2.3–3.2.7 | Blocks, and `inflate` |
 | [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean) | §3.2.2 | Theorems: the Kraft check, prefix codes, and decoding a symbol |
 | [`Proofs/Lengths.lean`](Proofs/Lengths.lean) | §3.2.6–3.2.7 | Theorems: every code the decoder uses meets the prefix-code theorems' assumptions |
+| [`Proofs/WellFormedCodes.lean`](Proofs/WellFormedCodes.lean) | §3.2.2 | Theorem: the decoder reads every symbol with a well-formed code |
 | [`Proofs/Examples.lean`](Proofs/Examples.lean) | §3.2.7 | Theorem: the RFC's example of repeat code 16 |
 | [`Zlib.lean`](Zlib.lean) | RFC 1950 §2 | The zlib header, preset dictionaries, and Adler-32 |
 | [`Proofs/Adler.lean`](Proofs/Adler.lean) | RFC 1950 §2.2 | Theorem: the Adler-32 that `decompress` computes is the RFC's definition |
@@ -116,7 +117,9 @@ In [`Proofs/PrefixCode.lean`](Proofs/PrefixCode.lean), for any code lengths of a
 
 These are the facts every decoder proof builds on.
 
-**Every code the decoder uses meets their assumptions.** In [`Proofs/Lengths.lean`](Proofs/Lengths.lean), a code is `WellFormed` when it is built from lengths of at most 15 whose Kraft sum is at most 2^15, and `WellFormed.decodeSymbol` gives `decodeSymbol_ofLens` for it with no further assumptions. Both fixed codes are well formed (`fixedLiteral_wellFormed`, `fixedDistance_wellFormed`). In a dynamic block, the code-length code that `dynamicCodes` reads with `codeLengthCode` is well formed, because its lengths are 3-bit values (`codeLengthCode_wellFormed`), and so are the literal/length and distance codes, because every length that `codeLengths` gives is a code-length symbol below 16, a repeat of one, or a zero (`codeLengths_le`, `dynamicCodes_wellFormed`). Each theorem is about a function that `inflate` calls, but no single theorem yet says that every symbol `inflate` decodes is decoded with a well-formed code.
+**Every code the decoder uses meets their assumptions.** In [`Proofs/Lengths.lean`](Proofs/Lengths.lean), a code is `WellFormed` when it is built from lengths of at most 15 whose Kraft sum is at most 2^15, and `WellFormed.decodeSymbol` gives `decodeSymbol_ofLens` for it with no further assumptions. Both fixed codes are well formed (`fixedLiteral_wellFormed`, `fixedDistance_wellFormed`). In a dynamic block, the code-length code that `dynamicCodes` reads with `codeLengthCode` is well formed, because its lengths are 3-bit values (`codeLengthCode_wellFormed`), and so are the literal/length and distance codes, because every length that `codeLengths` gives is a code-length symbol below 16, a repeat of one, or a zero (`codeLengths_le`, `dynamicCodes_wellFormed`).
+
+**Every symbol is read with a well-formed code.** The decoder takes the way it reads a symbol as a parameter, a `SymbolReader`, and `inflate` uses `huffman`, which is `decodeSymbol`. In [`Proofs/WellFormedCodes.lean`](Proofs/WellFormedCodes.lean), `blocks_wellFormed` and `inflateAfter_wellFormed` prove that any reader that agrees with `decodeSymbol` on well-formed codes gives the decoder the same result, on every input. So what `decodeSymbol` would do with any other code never affects `inflate` or `Zlib.decompress`. The theorem is about the decoder's own definitions, not a copy of them: if an edit made the decoder read with a code not known to be well formed, the proof would fail. Giving the fixed block an oversubscribed literal/length code, for example, breaks it.
 
 **Adler-32 is the RFC's.** `Zlib.adler32` computes the checksum a byte at a time, reducing modulo 65521 as it goes. In [`Proofs/Adler.lean`](Proofs/Adler.lean), `adler32_eq_sums` proves it equal to §2.2's definition taken word for word: s1 is 1 plus the sum of all bytes, s2 is the sum of all s1 values, and each is reduced modulo 65521 only at the end.
 
@@ -125,8 +128,7 @@ These are the facts every decoder proof builds on.
 To do:
 
 1. **A relational form.** A statement `Decodes input output consumed` of what a valid stream is, written as rules over blocks and symbols, and a proof that `inflate` returns exactly the streams that it describes. The executable form is what the tests check; the relational form would be what people audit.
-2. **Every symbol is decoded with a well-formed code.** One theorem about `inflate` that combines the `WellFormed` theorems above, so that an edit to the decoder can't break the connection unnoticed.
-3. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
+2. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
 
 ## Running it
 
