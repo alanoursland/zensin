@@ -12,3 +12,4 @@ import Deflate.Proofs.Lengths
 import Deflate.Proofs.WellFormedCodes
 import Deflate.Proofs.Adler
 import Deflate.Proofs.Examples
+import Deflate.Proofs.Soundness

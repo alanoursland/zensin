@@ -23,6 +23,7 @@ It accepts exactly the streams that zlib 1.3 accepts, and decodes them the same 
 | [`Proofs/Lengths.lean`](Proofs/Lengths.lean) | §3.2.6–3.2.7 | Theorems: every code the decoder uses meets the prefix-code theorems' assumptions |
 | [`Proofs/WellFormedCodes.lean`](Proofs/WellFormedCodes.lean) | §3.2.2 | Theorem: the decoder reads every symbol with a well-formed code |
 | [`Proofs/Examples.lean`](Proofs/Examples.lean) | §3.2.7 | Theorem: the RFC's example of repeat code 16 |
+| [`Proofs/Soundness.lean`](Proofs/Soundness.lean) | §3.2.3–3.2.7 | Theorem: whatever `inflate` decodes, the rules in `Relation.lean` derive |
 | [`Zlib.lean`](Zlib.lean) | RFC 1950 §2 | The zlib header, preset dictionaries, and Adler-32 |
 | [`Proofs/Adler.lean`](Proofs/Adler.lean) | RFC 1950 §2.2 | Theorem: the Adler-32 that `decompress` computes is the RFC's definition |
 | [`AUDIT.md`](AUDIT.md) | | An audit of the specification against both RFCs |
@@ -122,13 +123,15 @@ These are the facts every decoder proof builds on.
 
 **Every symbol is read with a well-formed code.** The decoder takes the way it reads a symbol as a parameter, a `SymbolReader`, and `inflate` uses `huffman`, which is `decodeSymbol`. In [`Proofs/WellFormedCodes.lean`](Proofs/WellFormedCodes.lean), `blocks_wellFormed` and `inflateAfter_wellFormed` prove that any reader that agrees with `decodeSymbol` on well-formed codes gives the decoder the same result, on every input. So what `decodeSymbol` would do with any other code never affects `inflate` or `Zlib.decompress`. The theorem is about the decoder's own definitions, not a copy of them: if an edit made the decoder read with a code not known to be well formed, the proof would fail. Giving the fixed block an oversubscribed literal/length code, for example, breaks it.
 
+**What `inflate` decodes, the rules allow.** [`Relation.lean`](Relation.lean) states what a valid stream is as rules over blocks and symbols, with no loops or state, meant to be read beside the RFC: `Relation.Decodes history input output consumed`. In [`Proofs/Soundness.lean`](Proofs/Soundness.lean), `inflateAfter_sound` proves that whenever `inflateAfter history input` succeeds, the rules derive the same output and the same `consumed` (`inflate_sound` for no history). The proof follows the decoder step by step: each step's bits are shown to be the ones its rule names, from the block header bits to each symbol's code word and extra bits. Changing the stored-block padding rule to count from the block's start rather than after its 3 header bits breaks it.
+
 **Adler-32 is the RFC's.** `Zlib.adler32` computes the checksum a byte at a time, reducing modulo 65521 as it goes. In [`Proofs/Adler.lean`](Proofs/Adler.lean), `adler32_eq_sums` proves it equal to §2.2's definition taken word for word: s1 is 1 plus the sum of all bytes, s2 is the sum of all s1 values, and each is reduced modulo 65521 only at the end.
 
 **Decoding always ends.** `inflate` is a total function with no loop bound. The block loop and the compressed-data loop recur on the bits that remain, and Lean accepts them because every symbol and every block header reads at least one bit, and no step adds bits ([`Progress.lean`](Progress.lean): `decodeSymbol_readsSome`, `block_readsSome`, `compressedData_reads`). The other loops count down.
 
 To do:
 
-1. **The relational form agrees with `inflate`.** [`Relation.lean`](Relation.lean) states what a valid stream is as rules over blocks and symbols, `Relation.Decodes history input output consumed`, meant to be read beside the RFC. So far two streams are proved to satisfy it, a stored block and §3.2.3's overlapping copy (`decodes_stored_example`, `decodes_overlap_example`). Still to prove: that `inflate` returns exactly what the rules allow, in both directions.
+1. **Every stream the rules allow, `inflate` decodes.** The other direction of `inflateAfter_sound`: if `Relation.Decodes history input output consumed`, then `inflateAfter history input` returns that output and `consumed`. With it, the rules and the decoder define the same thing. It needs `prefixFree` and `decodeSymbol_ofLens`: a code word in the rules is the only one that begins the bits, so the decoder reads that symbol. So far two streams are proved to satisfy the rules, a stored block and §3.2.3's overlapping copy (`decodes_stored_example`, `decodes_overlap_example`).
 2. **Determinism of `consumed`.** A stream followed by other bytes decodes the same way, with the same `consumed`.
 
 ## Running it

@@ -105,9 +105,10 @@ inductive LengthSeq (cl : List Nat) : Option Nat → List Nat → List Bool → 
       LengthSeq cl prev (List.replicate (11 + v) 0 ++ lens) (w ++ lsbBits 7 v ++ rest)
 
 /-- §3.2.7: the code lengths of the code-length code, from the 3-bit values `vals` given in
-    the order `codeLengthOrder`. Symbols that `vals` doesn't reach have length 0. -/
+    the order `codeLengthOrder`: each value, in turn, is the length of the next symbol in that
+    order. Symbols that `vals` doesn't reach have length 0. -/
 def clLensOf (vals : List Nat) : List Nat :=
-  (List.range 19).map fun s => ((codeLengthOrder.zip vals).lookup s).getD 0
+  (codeLengthOrder.zip vals).foldl (fun lens (s, v) => lens.set s v) (List.replicate 19 0)
 
 /-- §3.2.7: the header of a dynamic block, which gives literal/length code lengths `lit` and
     distance code lengths `dist`. -/
